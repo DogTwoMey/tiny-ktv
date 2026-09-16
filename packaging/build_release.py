@@ -116,6 +116,8 @@ def main():
     copy_tree(python_home / "Lib", python_dest / "Lib", "site-packages", "sitecustomize.py", "usercustomize.py", "test", "tests", "idlelib", "ensurepip")
     copy_tree(python_home / "tcl", python_dest / "tcl")
     copy_tree(build_env / "Lib/site-packages", python_dest / "Lib/site-packages")
+    # CUDA execution uses the CUDA provider; TensorRT has separate SDK dependencies.
+    (python_dest / "Lib/site-packages/onnxruntime/capi/onnxruntime_providers_tensorrt.dll").unlink(missing_ok=True)
     (python_dest / "python312._pth").write_text(".\nLib\nDLLs\nLib/site-packages\nimport site\n", encoding="utf-8")
     # App-local VC runtime: downstream native wheels may otherwise silently rely
     # on the build machine's globally installed redistributable.
