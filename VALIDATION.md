@@ -13,3 +13,18 @@ Validated locally on Windows, 2026-09-16.
 - Desktop: Tkinter window startup, defaults and live rendering checked. Initial height was increased after observing clipped bottom controls.
 
 User scan confirmation, authenticated high-resolution entitlements, and male/female perceptual quality on real duet recordings still need user validation. No Bilibili account credentials were requested from the user or loaded from an existing application.
+
+## Portable Windows release
+
+Release `0.1.0` was built from clean commit `b7d3a81df67f8fac960749873b95d6b823c4d191` on Windows 11 Pro x64, build 10.0.26200.
+
+- Installed 70 pinned packages into a fresh build environment; included CPython 3.12.4, Tcl/Tk, self-contained .NET, FFmpeg, VC/TBB libraries and both model weights with metadata.
+- Audited regular and delay-load imports of 665 PE executables/libraries: no missing non-system DLL dependencies. This caught and corrected dependencies that the development machine initially supplied globally.
+- Moved the bundle to a new directory containing Chinese characters and spaces. Started the real packaged `BiliKTV.exe` with developer paths removed and .NET locations set to nonexistent directories.
+- Confirmed isolated Python paths and native ML modules reside inside the bundle. Queried Windows' loaded-module paths to confirm VC and TBB runtimes were loaded from the bundle.
+- Initialized the complete Tk desktop, and exercised the self-contained bridge's ping/logout protocol without retaining a session.
+- Verified every bundled model and metadata hash. Blocked Python socket connections for the verifier and its inference children.
+- Exported real three-second synthetic videos with retained vocals, full vocal removal, male-only removal and female-only removal, each shifted +3 semitones; verified resolution, audio stream and duration.
+- All checks passed. Each bundle contains `verification.json`, `native-audit.json`, build provenance, source snapshots and per-file SHA-256 hashes.
+
+Windows 10 is the intended additional target, but was not tested on a separate Windows 10 machine or clean VM. PE dependency auditing checks DLL availability; it does not replace testing OS-specific exports and hardware requirements on target systems. The release is unsigned and uses CPU inference.
