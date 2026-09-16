@@ -22,6 +22,11 @@ services.AddLogging(b => b.ClearProviders());
 services.AddSingleton<IBilibiliCookieProvider>(cookies);
 services.AddDownKyiBilibiliInfrastructure(_ => new BilibiliNetworkOptions(
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36", true, null));
+// Upstream's general-purpose API handler otherwise keeps an implicit cookie jar.
+// Make MemoryCookies the sole credential owner and forbid automatic redirects
+// carrying the manually attached Cookie header to a different host.
+services.AddHttpClient("DownKyi.Bilibili")
+    .ConfigurePrimaryHttpMessageHandler(CredentialFreeHttpHandler.Create);
 using var provider = services.BuildServiceProvider();
 var api = provider.GetRequiredService<IBilibiliApiClient>();
 var factory = provider.GetRequiredService<IBilibiliLoginSessionFactory>();

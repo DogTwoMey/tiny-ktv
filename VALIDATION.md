@@ -3,6 +3,7 @@
 Validated locally on Windows, 2026-09-16.
 
 - .NET SDK 10.0.401 Release publish of the bridge and actual DownKyi Core / Infrastructure project references: passed with warnings treated as errors.
+- Live local HTTP regression: a server-issued synthetic session cookie is not retained for a subsequent request; a redirect is returned to the caller rather than followed automatically. This prevents hidden pooled cookies surviving logout and cross-host credential forwarding.
 - Python 3.12.4, pinned environment in `requirements.lock`: 16 tests passed, including cancellation of a real child process through the Windows virtual-environment launcher.
 - FFmpeg integration at -3, 0, +3 semitones: expected tone frequency within 3 Hz, duration within 0.08 seconds, exact SHA-256 equality of copied encoded video stream.
 - Real UVR MDX model inference on a synthetic audio fixture: passed.

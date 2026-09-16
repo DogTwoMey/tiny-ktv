@@ -64,6 +64,7 @@ git -C vendor/uvr fetch upstream
 
 ```powershell
 .\.dotnet\dotnet.exe publish bridge/BiliKtv.Bridge.csproj -c Release -o .build
+.\.dotnet\dotnet.exe run --project bridge-tests/BiliKtv.SecurityTests.csproj -c Release
 .\.venv\Scripts\python.exe -m pytest tests -q
 git diff --check
 ```
