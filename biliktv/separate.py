@@ -4,15 +4,25 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from .runtime import ROOT
-from .models import ensure_file
+from .runtime import MODEL_ROOT, PACKAGED
+from .models import ensure_file, sha256
 
 VOCAL_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
 GENDER_MODEL = "bs_roformer_male_female_by_aufr33_sdr_7.2889.ckpt"
 
 
 def prepare_models(mode="all"):
-    models = ROOT / ".models"
+    models = MODEL_ROOT
+    if PACKAGED:
+        import json
+        manifest = json.loads((models / "manifest.json").read_text(encoding="utf-8"))
+        for name, info in manifest.items():
+            if name == GENDER_MODEL and mode == "all":
+                continue
+            path = models / name
+            if not path.is_file() or path.stat().st_size != info["size"] or sha256(path) != info["sha256"]:
+                raise RuntimeError("内置模型缺失或损坏，请重新解压完整发布包")
+        return models
     models.mkdir(exist_ok=True)
     installed = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Ultimate Vocal Remover/models/MDX_Net_Models" / VOCAL_MODEL
     if installed.is_file() and not (models / VOCAL_MODEL).exists():

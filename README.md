@@ -72,3 +72,23 @@ git diff --check
 测试包含分享解析、短链接边界、Windows 文件名、取消、±3 半音的实际音高、输出时长、原始视频流 SHA-256 一致性，以及桥接协议。需要登录的高清权限和不同作品的分离听感必须人工实测。网络错误或 B 站风控会明确返回失败，不伪装为成功。
 
 来源与许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 制作 Windows 二进制发布包
+
+在已运行过 `setup.ps1` 的 Windows x64 开发机上执行：
+
+```powershell
+.\build-release.ps1
+# 可选：为另一版本指定新的目录，现有发布包不会被覆盖
+.\build-release.ps1 -Version 0.1.1 -OutputDirectory D:\BiliKTV-Releases
+```
+
+默认输出 `dist/BiliKTV-0.1.0-win-x64.zip`、同名解压目录和 `.zip.sha256`。接收者完整解压后双击 `BiliKTV.exe` 即可，不需要安装 Python、.NET、UVR、FFmpeg 或 CUDA。发布目标为 Windows 10/11 x64；不支持 32 位 Windows，也没有单独提供 ARM64 原生包。
+
+包内包含自包含的 .NET 桥接、完整 CPython 3.12 和 Tcl/Tk、锁定版本的 Python 依赖、FFmpeg、应用本地 VC/TBB 运行库、两个人声分离模型及元数据。使用 CPU 推理；本地视频处理无需联网。B 站登录、解析和下载仍需联网。
+
+发布脚本会在全新目录按锁文件安装依赖，审计所有 PE 文件的 DLL 导入，迁移到含中文和空格的路径，通过真实 `BiliKTV.exe` 验证独立运行环境、界面、桥接、模型校验，以及四种模式的离线视频导出。验证时移除开发环境 PATH，禁用 Python 的网络连接，并确认关键 VC/TBB DLL 实际来自发布包。默认任何环节失败都不发布 ZIP；`-QuickVerify` 仅用于开发迭代，会跳过模型实际推理，不能替代正式完整验证。
+
+便携包的临时文件和计算缓存位于 `%LOCALAPPDATA%\BiliKTV`，默认成品放在用户的 `Videos\BiliKTV`。无需写入程序目录。包里带有 `release.json` 构建来源、`verification.json` 实测报告、`SHA256SUMS.json` 文件校验表、许可证和本工程及两个 submodule 的源码快照；不复制登录态、开发缓存或用户媒体。
+
+构建机需具备完整版 CPython 3.12（含 Tcl/Tk）、.NET 10 SDK、Git、uv 和当前 Microsoft Visual C++ x64 运行库；通常运行现有项目的机器已具备这些条件。构建过程中可能从官方软件包源下载缺少的依赖或模型。发布包未做代码签名；系统和硬件兼容性仍应在目标 Windows 10/11 机器上验收。Windows 的厂商支持期限与软件能够运行是不同的范围。

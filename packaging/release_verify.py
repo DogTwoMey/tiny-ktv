@@ -1,0 +1,93 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import tempfile
+import sys
+import traceback
+
+
+def main(args):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--report", required=True)
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--full", action="store_true")
+    options = parser.parse_args(args)
+    report = {"ok": False, "checks": [], "offline": options.offline}
+    destination = Path(options.report)
+    try:
+        from biliktv.runtime import ROOT, DATA_ROOT, Bridge, Runner, ffmpeg_path
+        assert sys.flags.isolated, "Python must run isolated"
+        assert Path(sys.base_prefix).resolve() == (ROOT / "runtime/python").resolve()
+        for value in sys.path:
+            assert Path(value).resolve().is_relative_to(ROOT), "Unexpected external Python path"
+        import av
+        import numpy
+        import onnxruntime
+        import torch
+        import tkinter
+        import numba.np.ufunc.tbbpool
+        for module in (av, numpy, onnxruntime, torch, tkinter):
+            assert Path(module.__file__).resolve().is_relative_to(ROOT)
+        report["checks"].append("Isolated bundled CPython and native ML libraries")
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+        kernel.GetModuleHandleW.restype = ctypes.c_void_p
+        kernel.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint]
+        for dll in ("vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll", "msvcp140.dll", "tbb12.dll"):
+            handle = kernel.GetModuleHandleW(dll)
+            assert handle, f"Native runtime not loaded: {dll}"
+            location = ctypes.create_unicode_buffer(32768)
+            assert kernel.GetModuleFileNameW(handle, location, len(location))
+            assert Path(location.value).resolve().is_relative_to(ROOT), f"External native runtime: {dll}"
+        report["checks"].append("VC and TBB DLLs loaded from the bundle, not the system")
+        bridge = Bridge()
+        try:
+            assert bridge.call("ping") == {"ready": True}
+            assert bridge.call("logout") == {"authenticated": False}
+        finally:
+            bridge.close()
+        report["checks"].append("Self-contained .NET bridge without installed runtime")
+        from biliktv.app import App
+        app = App()
+        app.withdraw()
+        app.update()
+        assert app.mode.get() == "all"
+        app.destroy()
+        report["checks"].append("Tk/Tcl and complete desktop initialization")
+        from biliktv.pipeline import make_ktv
+        from biliktv.separate import prepare_models
+        prepare_models("male")
+        report["checks"].append("All bundled model weights and metadata hashes")
+        DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="release-verify-", dir=DATA_ROOT) as temporary:
+            work = Path(temporary)
+            runner = Runner()
+            source = work / "输入 test.mp4"
+            runner.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=3",
+                          "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-ac", "2",
+                          "-c:v", "libx264", "-c:a", "aac", "-t", "3", source)
+            modes = ("none", "all", "male", "female") if options.full else ("none",)
+            for mode in modes:
+                output = make_ktv(None, None, 1, mode, 3, work,
+                                  lambda text: None, runner, local_video=source)
+                with av.open(str(output)) as media:
+                    video = media.streams.video[0]
+                    assert (video.width, video.height) == (320, 180)
+                    assert abs(media.duration / 1_000_000 - 3) < 0.1
+                    assert media.streams.audio
+                report["checks"].append(f"Offline video export: {mode}, +3 semitones")
+        report["ok"] = True
+    except Exception as error:
+        report["error"] = str(error)
+        report["traceback"] = traceback.format_exc()
+    finally:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

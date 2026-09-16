@@ -4,7 +4,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
-from .runtime import ROOT, Runner, media_environment
+from .runtime import DATA_ROOT, PACKAGED, Runner, media_environment, separator_command
 
 MODES = {"all": "消除全部人声", "male": "仅消除男声（实验性）", "female": "仅消除女声（实验性）", "none": "保留人声"}
 
@@ -60,8 +60,8 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
         raise ValueError("未知人声处理模式")
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    workspace = ROOT / ".work"
-    workspace.mkdir(exist_ok=True)
+    workspace = DATA_ROOT / ".work"
+    workspace.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="job-", dir=workspace) as temp:
         work = Path(temp)
         if local_video:
@@ -86,8 +86,8 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
         runner.ffmpeg("-i", audio, "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_f32le", wav)
         processed = wav
         if mode != "none":
-            progress("正在本地分离人声；首次运行可能需要下载模型…")
-            runner.run([sys.executable, "-m", "biliktv.separate", str(wav), str(work), mode], env=media_environment())
+            progress("正在使用内置模型分离人声…" if PACKAGED else "正在本地分离人声；首次运行可能需要下载模型…")
+            runner.run(separator_command(wav, work, mode), env=media_environment())
             processed = work / "processed.wav"
             if not processed.exists():
                 raise RuntimeError("分离器未生成所需音轨")

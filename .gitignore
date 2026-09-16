@@ -22,3 +22,5 @@ test-artifacts/
 *.ckpt
 repair_uvr.py
 download_runtime.py
+.release-build/
+dist/

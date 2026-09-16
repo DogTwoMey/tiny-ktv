@@ -6,7 +6,7 @@ from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
 from .links import parse_share, resolve_short_link
 from .pipeline import MODES, make_ktv
-from .runtime import ROOT, Bridge, Runner, Cancelled
+from .runtime import ROOT, DEFAULT_OUTPUT, Bridge, Runner, Cancelled
 
 
 class App(tk.Tk):
@@ -64,7 +64,7 @@ class App(tk.Tk):
                   wraplength=780).pack(anchor="w", pady=8)
         dest = ttk.Frame(panel)
         dest.pack(fill="x", pady=8)
-        self.output = tk.StringVar(value=str(ROOT / "output"))
+        self.output = tk.StringVar(value=str(DEFAULT_OUTPUT))
         ttk.Label(dest, text="输出到 ").pack(side="left")
         ttk.Entry(dest, textvariable=self.output).pack(side="left", fill="x", expand=True)
         ttk.Button(dest, text="选择目录", command=self.choose_output).pack(side="right", padx=(8, 0))

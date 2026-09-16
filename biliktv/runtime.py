@@ -2,13 +2,20 @@ import json
 import os
 import subprocess
 import threading
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+PACKAGED = bool(os.environ.get("BILIKTV_BUNDLE_ROOT"))
+ROOT = Path(os.environ["BILIKTV_BUNDLE_ROOT"]).resolve() if PACKAGED else Path(__file__).resolve().parents[1]
+DATA_ROOT = Path(os.environ.get("BILIKTV_DATA_DIR", str(Path(os.environ.get("LOCALAPPDATA", Path.home())) / "BiliKTV"))) if PACKAGED else ROOT
+MODEL_ROOT = ROOT / ("models" if PACKAGED else ".models")
+DEFAULT_OUTPUT = Path.home() / "Videos" / "BiliKTV" if PACKAGED else ROOT / "output"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def ffmpeg_path():
+    if PACKAGED:
+        return str(ROOT / "runtime" / "ffmpeg" / "ffmpeg.exe")
     import imageio_ffmpeg
     return imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -16,8 +23,9 @@ def ffmpeg_path():
 def media_environment():
     # audio-separator expects the literal ffmpeg executable on PATH.
     import shutil
-    tools = ROOT / ".tools"
-    tools.mkdir(exist_ok=True)
+    tools = ROOT / "runtime" / "ffmpeg" if PACKAGED else ROOT / ".tools"
+    if not PACKAGED:
+        tools.mkdir(exist_ok=True)
     target = tools / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
     if not target.exists():
         shutil.copy2(ffmpeg_path(), target)
@@ -25,6 +33,13 @@ def media_environment():
     env["PATH"] = str(tools) + os.pathsep + env.get("PATH", "")
     env["PYTHONUTF8"] = "1"
     return env
+
+
+def separator_command(source, work, mode):
+    if PACKAGED:
+        return [str(ROOT / "runtime/python/python.exe"), "-I", "-B", "-X", "utf8",
+                str(ROOT / "runtime/app/bootstrap.py"), "separate", str(source), str(work), mode]
+    return [sys.executable, "-m", "biliktv.separate", str(source), str(work), mode]
 
 
 class Cancelled(Exception):
@@ -39,12 +54,12 @@ class Bridge:
     def call(self, op, **args):
         with self.lock:
             if self.process is None or self.process.poll() is not None:
-                executable = ROOT / ".build" / "BiliKtv.Bridge.exe"
+                executable = ROOT / ("runtime/bridge" if PACKAGED else ".build") / "BiliKtv.Bridge.exe"
                 if not executable.exists():
                     raise RuntimeError("请先运行 setup.ps1 构建下载组件")
                 self.process = subprocess.Popen([str(executable)], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-                    creationflags=CREATE_NO_WINDOW, env={**os.environ, "DOTNET_ROOT": str(ROOT / ".dotnet")})
+                    creationflags=CREATE_NO_WINDOW, env=os.environ.copy() if PACKAGED else {**os.environ, "DOTNET_ROOT": str(ROOT / ".dotnet")})
             self.process.stdin.write(json.dumps({"op": op, **args}) + "\n")
             self.process.stdin.flush()
             line = self.process.stdout.readline()
