@@ -7,11 +7,12 @@ from pathlib import Path
 from .runtime import DATA_ROOT, PACKAGED, Runner, media_environment, separator_command
 
 MODES = {"all": "消除全部人声", "male": "仅消除男声（实验性）", "female": "仅消除女声（实验性）", "none": "保留人声"}
+PITCH_MIN, PITCH_MAX = -6, 6
 
 
 def pitch_filter(key):
-    if isinstance(key, bool) or not isinstance(key, int) or not -3 <= key <= 3:
-        raise ValueError("升降调范围为 -3 至 +3 半音")
+    if isinstance(key, bool) or not isinstance(key, int) or not PITCH_MIN <= key <= PITCH_MAX:
+        raise ValueError(f"升降调范围为 {PITCH_MIN} 至 {PITCH_MAX:+d} 半音")
     if not key:
         return "anull"
     factor = 2 ** (key / 12)

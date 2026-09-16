@@ -54,6 +54,8 @@ def main(args):
         app.withdraw()
         app.update()
         assert app.mode.get() == "all"
+        assert tuple(app.key["values"]) == tuple(f"{key:+d}" for key in range(-6, 7))
+        assert app.key.get() == "+0"
         app.destroy()
         report["checks"].append("Tk/Tcl and complete desktop initialization")
         from biliktv.pipeline import make_ktv
@@ -69,15 +71,23 @@ def main(args):
                           "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-ac", "2",
                           "-c:v", "libx264", "-c:a", "aac", "-t", "3", source)
             modes = ("none", "all", "male", "female") if options.full else ("none",)
-            for mode in modes:
-                output = make_ktv(None, None, 1, mode, 3, work,
+            for mode, key in [("none", -6)] + [(mode, 6) for mode in modes]:
+                output = make_ktv(None, None, 1, mode, key, work,
                                   lambda text: None, runner, local_video=source)
                 with av.open(str(output)) as media:
                     video = media.streams.video[0]
                     assert (video.width, video.height) == (320, 180)
                     assert abs(media.duration / 1_000_000 - 3) < 0.1
                     assert media.streams.audio
-                report["checks"].append(f"Offline video export: {mode}, +3 semitones")
+                if mode == "none":
+                    import soundfile
+                    decoded = work / f"pitch-{key:+d}.wav"
+                    runner.ffmpeg("-i", output, "-vn", "-ac", "1", decoded)
+                    samples, rate = soundfile.read(decoded)
+                    segment = samples[rate:2 * rate]
+                    frequency = numpy.fft.rfftfreq(len(segment), 1 / rate)[numpy.argmax(abs(numpy.fft.rfft(segment)))]
+                    assert abs(frequency - 440 * 2 ** (key / 12)) < 3
+                report["checks"].append(f"Offline video export: {mode}, {key:+d} semitones")
         report["ok"] = True
     except Exception as error:
         report["error"] = str(error)

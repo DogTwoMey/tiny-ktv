@@ -8,7 +8,7 @@
 
 1. 点击“扫码登录”，使用哔哩哔哩手机 App 扫码并在手机上确认。程序不索取密码；登录态只存在下载子进程内存中。退出登录、关闭程序或取消任务后需重新登录。
 2. 粘贴分享文字、视频网址、`b23.tv` 短链接、BV 号或 av 号，点击“解析视频”。选择需要的分 P。
-3. 选择消除全部人声、保留人声、仅消除男声或仅消除女声；选择 -3 至 +3 key，每 key 为一个半音。
+3. 选择消除全部人声、保留人声、仅消除男声或仅消除女声；选择 -6 至 +6 key，每 key 为一个半音。
 4. 选择输出目录，点击“制作 KTV 视频”。也支持直接处理已有本地视频。
 
 程序选择当前账号可以访问的最高分辨率视频，复制视频流并重新编码处理后的音轨为 320 kbps AAC，输出 MP4。分辨率、帧率和原始视频编码保留；不通过放大画面伪造高清。AV1/HEVC/HDR 的播放效果取决于播放器。升降调保持时长，音频按源视频时长补齐或裁切。
@@ -69,7 +69,7 @@ git -C vendor/uvr fetch upstream
 git diff --check
 ```
 
-测试包含分享解析、短链接边界、Windows 文件名、取消、±3 半音的实际音高、输出时长、原始视频流 SHA-256 一致性，以及桥接协议。需要登录的高清权限和不同作品的分离听感必须人工实测。网络错误或 B 站风控会明确返回失败，不伪装为成功。
+测试包含分享解析、短链接边界、Windows 文件名、取消、-6 至 +6 每档半音的实际音高、输出时长、原始视频流 SHA-256 一致性，以及桥接协议。需要登录的高清权限和不同作品的分离听感必须人工实测。网络错误或 B 站风控会明确返回失败，不伪装为成功。
 
 来源与许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
@@ -80,10 +80,10 @@ git diff --check
 ```powershell
 .\build-release.ps1
 # 可选：为另一版本指定新的目录，现有发布包不会被覆盖
-.\build-release.ps1 -Version 0.1.1 -OutputDirectory D:\BiliKTV-Releases
+.\build-release.ps1 -Version 0.1.2 -OutputDirectory D:\BiliKTV-Releases
 ```
 
-默认输出 `dist/BiliKTV-0.1.0-win-x64.zip`、同名解压目录和 `.zip.sha256`。接收者完整解压后双击 `BiliKTV.exe` 即可，不需要安装 Python、.NET、UVR、FFmpeg 或 CUDA。发布目标为 Windows 10/11 x64；不支持 32 位 Windows，也没有单独提供 ARM64 原生包。
+默认输出 `dist/BiliKTV-0.1.1-win-x64.zip`、同名解压目录和 `.zip.sha256`。接收者完整解压后双击 `BiliKTV.exe` 即可，不需要安装 Python、.NET、UVR、FFmpeg 或 CUDA。发布目标为 Windows 10/11 x64；不支持 32 位 Windows，也没有单独提供 ARM64 原生包。
 
 包内包含自包含的 .NET 桥接、完整 CPython 3.12 和 Tcl/Tk、锁定版本的 Python 依赖、FFmpeg、应用本地 VC/TBB 运行库、两个人声分离模型及元数据。使用 CPU 推理；本地视频处理无需联网。B 站登录、解析和下载仍需联网。
 

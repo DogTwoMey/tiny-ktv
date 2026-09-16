@@ -27,10 +27,11 @@ def test_short_link_and_ids():
 
 
 def test_pitch_validation():
-    for key in (-4, 4, 1.5, True):
+    for key in (-7, 7, 1.5, True):
         with pytest.raises(ValueError): pitch_filter(key)
     assert pitch_filter(0) == 'anull'
-    assert 'atempo=' in pitch_filter(-3)
+    assert 'atempo=' in pitch_filter(-6)
+    assert 'atempo=' in pitch_filter(6)
 
 
 def test_windows_filename():
@@ -44,7 +45,7 @@ def test_cancelled_does_not_start_process():
     with pytest.raises(Cancelled): runner.run(['not-a-real-command'])
 
 
-@pytest.mark.parametrize('key', [-3, 0, 3])
+@pytest.mark.parametrize('key', range(-6, 7))
 def test_real_video_copy_and_duration(tmp_path, key):
     import numpy as np
     import soundfile as sf

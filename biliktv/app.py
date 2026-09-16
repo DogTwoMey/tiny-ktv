@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
 from .links import parse_share, resolve_short_link
-from .pipeline import MODES, make_ktv
+from .pipeline import MODES, PITCH_MIN, PITCH_MAX, make_ktv
 from .runtime import ROOT, DEFAULT_OUTPUT, Bridge, Runner, Cancelled
 
 
@@ -57,7 +57,7 @@ class App(tk.Tk):
         for i, (key, label) in enumerate(MODES.items()):
             ttk.Radiobutton(options, text=label, variable=self.mode, value=key).grid(row=i//2, column=i%2, sticky="w", padx=(0, 24), pady=5)
         ttk.Label(options, text="升降调（每 key = 1 半音）").grid(row=2, column=0, sticky="w", pady=(12, 0))
-        self.key = ttk.Combobox(options, state="readonly", values=[f"{n:+d}" for n in range(-3, 4)], width=8)
+        self.key = ttk.Combobox(options, state="readonly", values=[f"{n:+d}" for n in range(PITCH_MIN, PITCH_MAX + 1)], width=8)
         self.key.set("+0")
         self.key.grid(row=2, column=1, sticky="w", pady=(12, 0))
         ttk.Label(panel, text="男女声分离为实验性：合唱、假声和音色相近时可能串音。保留原视频已有的歌词画面。",
