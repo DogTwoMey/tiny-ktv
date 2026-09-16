@@ -1,0 +1,16 @@
+$ErrorActionPreference = 'Stop'
+Set-Location $PSScriptRoot
+git submodule update --init --recursive
+if ($LASTEXITCODE -ne 0) { throw 'Submodule checkout failed' }
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw 'Install uv first: https://docs.astral.sh/uv/getting-started/installation/' }
+uv venv --python 3.12 .venv
+if ($LASTEXITCODE -ne 0) { throw 'Python environment creation failed' }
+uv pip sync --python .venv/Scripts/python.exe requirements.lock
+if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+if (-not (Test-Path .dotnet/dotnet.exe)) {
+    Invoke-WebRequest https://dot.net/v1/dotnet-install.ps1 -OutFile dotnet-install.ps1
+    & ./dotnet-install.ps1 -Version 10.0.401 -InstallDir "$PSScriptRoot/.dotnet" -NoPath -AzureFeed https://builds.dotnet.microsoft.com/dotnet
+}
+& ./.dotnet/dotnet.exe publish bridge/BiliKtv.Bridge.csproj -c Release -o .build
+if ($LASTEXITCODE -ne 0) { throw 'Bridge build failed' }
+Write-Host 'Ready. Launch start.cmd.'
