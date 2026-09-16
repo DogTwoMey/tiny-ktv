@@ -28,3 +28,13 @@ Release `0.1.0` was built from clean commit `b7d3a81df67f8fac960749873b95d6b823c
 - All checks passed. Each bundle contains `verification.json`, `native-audit.json`, build provenance, source snapshots and per-file SHA-256 hashes.
 
 Windows 10 is the intended additional target, but was not tested on a separate Windows 10 machine or clean VM. PE dependency auditing checks DLL availability; it does not replace testing OS-specific exports and hardware requirements on target systems. The release is unsigned and uses CPU inference.
+
+## Version 0.1.1: pitch range extension
+
+Validated on Windows 11 x64, 2026-09-17, from clean application commit `55fa0a333dc4fc00593171a648292a9f419ade8b`.
+
+- Extended the shared UI/backend range to -6 through +6 semitones; zero remains the default. Values outside this range and noninteger values are rejected.
+- All 26 tests passed. Real FFmpeg tests cover every one of the 13 pitch settings, checking tone frequency within 3 Hz, duration within 0.08 seconds and byte-identical encoded video streams.
+- The packaged desktop exposes all 13 settings. Its isolated, relocated runtime passed native-library and model-integrity checks; all 665 native files passed dependency auditing.
+- With Python networking blocked, the packaged executable exported retained-vocal videos at both -6 and +6 and all three vocal-removal modes at +6. Boundary tone frequencies, resolution, duration and audio presence passed verification.
+- The complete Windows x64 bundle includes the same offline models and runtimes as 0.1.0. Target Windows 10 still requires separate machine validation.
