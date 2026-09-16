@@ -27,9 +27,9 @@ def main():
         entries = getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) + getattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT", [])
         for entry in entries:
             name = entry.dll.decode().lower()
-            if name not in available and not name.startswith(("api-ms-", "ext-ms-")):
+            if name not in available and name not in {"nvcuda.dll", "nvml.dll"} and not name.startswith(("api-ms-", "ext-ms-")):
                 # Installed VC redistributables are not part of Windows itself.
-                if name.startswith(("msvcp", "vcruntime", "vcomp", "concrt")) or not (system / name).exists():
+                if name.startswith(("msvcp", "vcruntime", "vcomp", "concrt", "cudart", "cudnn", "cublas", "cufft", "curand", "cusolver", "cusparse", "nvrtc", "nvjitlink")) or not (system / name).exists():
                     missing.setdefault(name, []).append(str(path.relative_to(root)))
         pe.close()
     report = {"ok": not missing, "native_files": count, "unbundled_non_system_dependencies": missing}

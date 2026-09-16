@@ -16,7 +16,10 @@ using Microsoft.Extensions.Logging;
 // request URLs, cookies, refresh tokens, account IDs or raw API responses.
 Console.InputEncoding = System.Text.Encoding.UTF8;
 Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+var store = new CookieStore(Environment.GetEnvironmentVariable("BILIKTV_DATA_DIR")
+    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BiliKTV"));
 var cookies = new MemoryCookies();
+cookies.Restore(store.Load());
 var services = new ServiceCollection();
 services.AddLogging(b => b.ClearProviders());
 services.AddSingleton<IBilibiliCookieProvider>(cookies);
@@ -44,6 +47,15 @@ try
             switch (command.GetProperty("op").GetString())
             {
                 case "ping": result = new { ready = true }; break;
+                case "session":
+                    bool restored = false;
+                    if (cookies.GetCookieHeader().Length > 0)
+                    {
+                        restored = (await api.GetUserInfoForNavigationAsync())?.IsLogin == true;
+                        if (!restored) { store.Delete(); cookies.Clear(); }
+                    }
+                    result = new { authenticated = restored };
+                    break;
                 case "login":
                     login?.Dispose();
                     login = factory.Create();
@@ -67,7 +79,8 @@ try
                         try
                         {
                             authenticated = (await api.GetUserInfoForNavigationAsync())?.IsLogin == true;
-                            if (!authenticated) cookies.Clear();
+                            if (authenticated) store.Save(cookies.GetCookieHeader());
+                            else { store.Delete(); cookies.Clear(); }
                         }
                         catch { cookies.Clear(); throw; }
                         login.Dispose(); login = null; qrKey = null;
@@ -75,7 +88,7 @@ try
                     result = new { code = data.Code, authenticated };
                     break;
                 case "logout":
-                    cookies.Clear(); login?.Dispose(); login = null; qrKey = null;
+                    store.Delete(); cookies.Clear(); login?.Dispose(); login = null; qrKey = null;
                     result = new { authenticated = false };
                     break;
                 case "resolve":
@@ -151,6 +164,7 @@ sealed class MemoryCookies : IBilibiliCookieProvider
     private string header = "";
     public string GetCookieHeader() => header;
     public void Clear() => header = "";
+    public void Restore(string saved) => header = saved;
     public void Set(IEnumerable<BilibiliLoginCookie> values)
     {
         header = string.Join("; ", values.Where(c => c.Domain.TrimStart('.').Equals("bilibili.com", StringComparison.OrdinalIgnoreCase))

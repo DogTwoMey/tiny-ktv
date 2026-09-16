@@ -38,3 +38,15 @@ Validated on Windows 11 x64, 2026-09-17, from clean application commit `55fa0a33
 - The packaged desktop exposes all 13 settings. Its isolated, relocated runtime passed native-library and model-integrity checks; all 665 native files passed dependency auditing.
 - With Python networking blocked, the packaged executable exported retained-vocal videos at both -6 and +6 and all three vocal-removal modes at +6. Boundary tone frequencies, resolution, duration and audio presence passed verification.
 - The complete Windows x64 bundle includes the same offline models and runtimes as 0.1.0. Target Windows 10 still requires separate machine validation.
+
+## GPU-first and persistent login (0.1.2)
+
+Validated on 2026-09-17 with Python 3.12.13 and .NET SDK 10.0.301:
+
+- 32 Python tests passed, including actual bridge protocol, all pitch settings, cancellation, GPU selection/error handling and Windows PowerShell split-archive extraction/corruption rejection.
+- Bridge Release build and security executable passed. Synthetic DPAPI credentials survive storage recreation, are not plaintext, recover from corruption and are deleted by logout; HTTP credentials remain scoped to the provider and redirects remain explicit.
+- Both real models ran on GPU: ONNX CUDAExecutionProvider for the vocal model and CUDA PyTorch parameters for BS Roformer. ONNX automatic execution fallback is disabled after session validation.
+- Real Bilibili source BV1DuZFBbEdE downloaded using the application bridge. Identical 30-second vocal input, three runs per backend: CPU median 152.67 seconds, CUDA median 20.70 seconds (7.38x). See BENCHMARK.md and benchmark.json for input hashes, parameters and limitations.
+- Login persistence was verified with synthetic credentials; a real account QR scan and restart remains an interactive acceptance check. No existing browser or DownKyi account was imported.
+
+The published portable bundle carries its own verification.json, verification-cpu.json and native-audit.json. These generated receipts describe that exact package's relocation, offline exports, backend selection and DLL audit.

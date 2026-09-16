@@ -35,7 +35,7 @@ numba==0.67.0
 numpy==2.5.3
 onnx-weekly==1.24.0.dev20260914
 onnx2torch-py313==1.6.0
-onnxruntime==1.30.0
+onnxruntime-gpu==1.30.0
 packaging==26.3
 pillow==12.3.0
 platformdirs==4.11.9
@@ -60,8 +60,8 @@ soundfile==0.14.0
 soxr==1.1.0
 sympy==1.14.0
 threadpoolctl==3.7.0
-torch==2.14.0
-torchvision==0.29.0
+torch @ https://download.pytorch.org/whl/cu130/torch-2.14.0%2Bcu130-cp312-cp312-win_amd64.whl#sha256=6a20371bf5af2af933a6149e5ec13f7ea7ad506276137dae9386f98d236c02ff
+torchvision @ https://download.pytorch.org/whl/cu130/torchvision-0.29.0%2Bcu130-cp312-cp312-win_amd64.whl#sha256=b33bbcaef5227b66de396163b7a8fb4d444072ffcc4d672774c7368db8f3a52a
 tqdm==4.70.1
 typing-extensions==4.16.0
 urllib3==2.8.0

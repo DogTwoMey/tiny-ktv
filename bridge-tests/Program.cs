@@ -41,3 +41,25 @@ try
     Console.WriteLine("PASS: Set-Cookie is not retained; redirects are not automatically followed.");
 }
 finally { listener.Stop(); }
+
+var cookieDirectory = Path.Combine(Path.GetTempPath(), "BiliKTV-cookie-test-" + Guid.NewGuid().ToString("N"));
+try
+{
+    var store = new CookieStore(cookieDirectory);
+    store.Delete();
+    if (store.Load() != "") throw new InvalidOperationException("Unexpected initial credential");
+    const string synthetic = "SESSDATA=synthetic-cookie-only; bili_jct=synthetic-csrf";
+    store.Save(synthetic);
+    var path = Path.Combine(cookieDirectory, "session.dat");
+    if (Encoding.UTF8.GetString(File.ReadAllBytes(path)).Contains("synthetic-cookie-only"))
+        throw new InvalidOperationException("Cookie was stored as plaintext");
+    if (new CookieStore(cookieDirectory).Load() != synthetic)
+        throw new InvalidOperationException("Saved session did not survive a new store instance");
+    File.WriteAllBytes(path, [1, 2, 3]);
+    if (store.Load() != "" || File.Exists(path)) throw new InvalidOperationException("Corrupt session was retained");
+    store.Save(synthetic);
+    store.Delete();
+    if (new CookieStore(cookieDirectory).Load() != "") throw new InvalidOperationException("Logout did not clear disk");
+    Console.WriteLine("PASS: DPAPI encryption, session restore, corruption recovery and logout deletion.");
+}
+finally { if (Directory.Exists(cookieDirectory)) Directory.Delete(cookieDirectory, true); }

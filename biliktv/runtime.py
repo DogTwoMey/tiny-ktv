@@ -59,7 +59,7 @@ class Bridge:
                     raise RuntimeError("请先运行 setup.ps1 构建下载组件")
                 self.process = subprocess.Popen([str(executable)], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-                    creationflags=CREATE_NO_WINDOW, env=os.environ.copy() if PACKAGED else {**os.environ, "DOTNET_ROOT": str(ROOT / ".dotnet")})
+                    creationflags=CREATE_NO_WINDOW, env={**os.environ, **({"DOTNET_ROOT": str(ROOT / ".dotnet")} if not PACKAGED and (ROOT / ".dotnet/dotnet.exe").exists() else {})})
             self.process.stdin.write(json.dumps({"op": op, **args}) + "\n")
             self.process.stdin.flush()
             line = self.process.stdout.readline()

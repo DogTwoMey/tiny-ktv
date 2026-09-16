@@ -24,3 +24,6 @@ repair_uvr.py
 download_runtime.py
 .release-build/
 dist/
+
+.code-review-graph/
+**/session.dat

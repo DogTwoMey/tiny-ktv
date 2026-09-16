@@ -45,6 +45,27 @@ def archive(folder, destination):
                 output.write(path, (Path(folder.name) / path.relative_to(folder)).as_posix())
 
 
+def split_archive(path, part_size=1900 * 1024 * 1024):
+    """Split a large ZIP into bounded GitHub release assets."""
+    parts = []
+    with path.open("rb") as source:
+        remaining = path.stat().st_size
+        while remaining:
+            part = path.with_name(path.name + f".{len(parts) + 1:03d}")
+            length = min(part_size, remaining)
+            with part.open("xb") as output:
+                left = length
+                while left:
+                    block = source.read(min(left, 1024 * 1024))
+                    if not block:
+                        raise EOFError("ZIP truncated while splitting")
+                    output.write(block)
+                    left -= len(block)
+            parts.append(part)
+            remaining -= length
+    return parts
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version")
@@ -62,6 +83,8 @@ def main():
     if final_zip.exists() or final_folder.exists():
         raise FileExistsError("Release already exists; choose a new version or output directory")
     dotnet = ROOT / ".dotnet/dotnet.exe"
+    if not dotnet.is_file() and shutil.which("dotnet"):
+        dotnet = Path(shutil.which("dotnet"))
     if not dotnet.is_file() or shutil.which("uv") is None:
         raise RuntimeError("Build prerequisites missing: run setup.ps1; install uv")
     for module in ("downkyicore", "uvr"):
@@ -179,6 +202,17 @@ def main():
     if result.returncode or not report.exists() or not json.loads(report.read_text(encoding="utf-8"))["ok"]:
         raise RuntimeError(f"Packaged EXE verification failed; inspect {report}. No release was published.")
     shutil.copy2(report, relocated / "verification.json")
+    if not options.quick_verify:
+        cpu_report = work / "verification-cpu.json"
+        cpu_args = [str(arg) for arg in arguments]
+        cpu_args[cpu_args.index(str(report))] = str(cpu_report)
+        result = subprocess.run(cpu_args, cwd=work, env={**verify_env, "CUDA_VISIBLE_DEVICES": "-1"}, timeout=1800)
+        if result.returncode or not cpu_report.exists():
+            raise RuntimeError("Packaged CPU fallback verification failed")
+        cpu_result = json.loads(cpu_report.read_text(encoding="utf-8"))
+        if not cpu_result["ok"] or cpu_result["compute"]["device"] != "cpu":
+            raise RuntimeError("Packaged CPU fallback did not select CPU")
+        shutil.copy2(cpu_report, relocated / "verification-cpu.json")
     print("[7/7] Hash all payload files and create the distributable ZIP", flush=True)
     manifest = {path.relative_to(relocated).as_posix(): digest(path) for path in sorted(relocated.rglob("*")) if path.is_file()}
     (relocated / "SHA256SUMS.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -189,6 +223,13 @@ def main():
     shutil.move(str(relocated), final_folder)
     checksum = digest(final_zip)
     final_zip.with_suffix(".zip.sha256").write_text(f"{checksum}  {final_zip.name}\n", encoding="ascii")
+    if final_zip.stat().st_size >= 2 * 1024 ** 3:
+        parts = split_archive(final_zip)
+        extractor = (ROOT / "packaging/extract_release.ps1").read_text(encoding="ascii")
+        extractor = extractor.replace("@ARCHIVE@", final_zip.name).replace("@CHECKSUM@", checksum).replace("@PARTS@", str(len(parts)))
+        (output / "Extract-BiliKTV.ps1").write_text(extractor, encoding="ascii")
+        (output / "Extract-BiliKTV.cmd").write_text('@echo off\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Extract-BiliKTV.ps1"\npause\n', encoding="ascii")
+        (output / "SHA256SUMS.txt").write_text("".join(f"{digest(part)}  {part.name}\n" for part in parts), encoding="ascii")
     print(json.dumps({"zip": str(final_zip), "folder": str(final_folder), "bytes": final_zip.stat().st_size,
                       "sha256": checksum, "verification": provenance["verification"]}, ensure_ascii=False), flush=True)
 

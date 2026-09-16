@@ -1,0 +1,54 @@
+{
+  "source_id": "BV1DuZFBbEdE",
+  "start_seconds": 120.0,
+  "duration_seconds": 30.0,
+  "sample_rate": 44100,
+  "channels": 2,
+  "input_sha256": "518ce0230caa791903760601840777f8ae867bebc8b1bb66b00e16f6f9b4bba3",
+  "model": "bs_roformer_male_female_by_aufr33_sdr_7.2889.ckpt",
+  "model_sha256": "3cf11736d1b42a11ae55d8299316585921477dd2a671b24b663660846ca9861b",
+  "precision": "fp32",
+  "overlap": 8,
+  "batch_size": 1,
+  "repeats": 3,
+  "results": {
+    "cpu": {
+      "device": "cpu",
+      "backend": "cpu",
+      "load_seconds": 0.8142738999995345,
+      "runs_seconds": [
+        152.66860830000041,
+        150.15796870000122,
+        154.70885029999954
+      ],
+      "median_seconds": 152.66860830000041,
+      "torch": "2.14.0+cu130",
+      "cuda": "13.0",
+      "torch_threads": 24,
+      "rtf": 5.088953610000014
+    },
+    "cuda": {
+      "device": "cuda",
+      "backend": "cuda",
+      "load_seconds": 0.7952399000005244,
+      "runs_seconds": [
+        21.421811300000627,
+        20.69660980000117,
+        20.600065599999652
+      ],
+      "median_seconds": 20.69660980000117,
+      "torch": "2.14.0+cu130",
+      "cuda": "13.0",
+      "torch_threads": 24,
+      "rtf": 0.6898869933333723
+    }
+  },
+  "speedup": 7.376503194257051,
+  "hardware": {
+    "cpu": "Intel Core Ultra 9 290HX Plus",
+    "cpu_threads": 24,
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "vram_mib": 12231,
+    "driver": "610.62"
+  }
+}

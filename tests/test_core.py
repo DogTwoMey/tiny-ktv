@@ -75,6 +75,7 @@ def test_bridge_protocol_and_no_account_files(tmp_path, monkeypatch):
         pytest.skip('Build bridge first')
     bridge = Bridge()
     monkeypatch.setenv('DOWNKYI_DATA_DIR', str(tmp_path / 'account'))
+    monkeypatch.setenv('BILIKTV_DATA_DIR', str(tmp_path / 'session'))
     try:
         assert bridge.call('ping') == {'ready': True}
         assert bridge.call('logout') == {'authenticated': False}

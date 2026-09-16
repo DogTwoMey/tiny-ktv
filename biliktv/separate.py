@@ -1,5 +1,8 @@
 """Separate in a cancellable child process. No Bilibili credentials enter this process."""
+import inspect
+import json
 import logging
+import time
 import os
 import shutil
 import sys
@@ -37,23 +40,89 @@ def prepare_models(mode="all"):
     return models
 
 
-def separate(source, work, mode):
+def select_device():
+    """Probe CUDA once; only an unavailable CUDA runtime selects CPU."""
+    import torch
+    if not torch.cuda.is_available():
+        return torch.device("cpu"), "CUDA unavailable"
+    try:
+        probe = torch.ones(1, device="cuda")
+        probe.add_(1)
+        torch.cuda.synchronize()
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except RuntimeError as error:
+        unavailable = ("driver", "initialization error", "no kernel image", "unsupported", "no cuda-capable device")
+        if not any(marker in str(error).lower() for marker in unavailable):
+            raise
+        return torch.device("cpu"), "CUDA initialization unavailable"
+    return torch.device("cuda"), None
+
+
+def verify_model_device(separator):
+    """Check the loaded backend and disable ONNX Runtime's retry on CPU."""
+    model = separator.model_instance
+    expected = separator.torch_device.type
+    if model.uses_pytorch_inference:
+        actual = next(model.model_run.parameters()).device.type
+        if actual != expected:
+            raise RuntimeError(f"Model device mismatch: expected {expected}, got {actual}")
+        return actual
+    # NOTE: audio-separator 0.47.0 retains its ORT session in model_run's closure.
+    session = inspect.getclosurevars(model.model_run).nonlocals["ort_inference_session"]
+    required = "CUDAExecutionProvider" if expected == "cuda" else "CPUExecutionProvider"
+    if session.get_providers()[0] != required:
+        raise RuntimeError("CUDA model initialization failed; check the bundled runtime and NVIDIA driver")
+    session.disable_fallback()
+    return required
+
+
+def create_separator(work, models, device):
+    """Create the shared release and benchmark separator with an explicit device."""
     from audio_separator.separator import Separator
-    import numpy as np
-    import soundfile as sf
-    models = prepare_models(mode)
-    separator = Separator(log_level=logging.ERROR, model_file_dir=str(models), output_dir=str(work),
+    separator = Separator(info_only=True, log_level=logging.ERROR, model_file_dir=str(models), output_dir=str(work),
         output_format="WAV", normalization_threshold=1.0, amplification_threshold=0.0,
         mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.25, "batch_size": 1, "enable_denoise": False},
         mdxc_params={"segment_size": 128, "override_model_segment_size": False, "overlap": 8, "batch_size": 1})
-    separator.load_model(model_filename=VOCAL_MODEL)
-    separator.separate(str(source), custom_output_names={"Instrumental": "instrumental", "Vocals": "vocals"})
+    separator.check_ffmpeg_installed()
+    if device.type == "cuda":
+        import onnxruntime as ort
+        ort.preload_dlls()
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("CUDA backend missing from ONNX Runtime; reinstall the complete release")
+    import torch
+    separator.torch_device = device
+    separator.torch_device_cpu = torch.device("cpu")
+    separator.onnx_execution_provider = ["CUDAExecutionProvider" if device.type == "cuda" else "CPUExecutionProvider"]
+
+    return separator
+
+
+def separate(source, work, mode):
+    import numpy as np
+    import soundfile as sf
+    models = prepare_models(mode)
+    device, fallback = select_device()
+    receipt = {"device": device.type, "fallback_reason": fallback, "stages": []}
+    separator = create_separator(work, models, device)
+
+    def run_model(filename, audio, names):
+        # Record actual backend and elapsed time for release verification.
+        started = time.perf_counter()
+        separator.load_model(model_filename=filename)
+        backend = verify_model_device(separator)
+        loaded = time.perf_counter()
+        separator.separate(str(audio), custom_output_names=names)
+        receipt["stages"].append({"model": filename, "backend": backend, "seconds": time.perf_counter() - started,
+                                  "load_seconds": loaded - started, "inference_seconds": time.perf_counter() - loaded})
+        (work / "inference.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+
+    run_model(VOCAL_MODEL, source, {"Instrumental": "instrumental", "Vocals": "vocals"})
     instrumental = work / "instrumental.wav"
     if mode == "all":
         shutil.copy2(instrumental, work / "processed.wav")
         return
-    separator.load_model(model_filename=GENDER_MODEL)
-    separator.separate(str(work / "vocals.wav"), custom_output_names={"Male": "male", "Female": "female"})
+    run_model(GENDER_MODEL, work / "vocals.wav", {"Male": "male", "Female": "female"})
     keep = work / ("female.wav" if mode == "male" else "male.wav")
     if not keep.exists():
         raise RuntimeError("The gender model did not return the required stem")

@@ -33,7 +33,7 @@ class App(tk.Tk):
         panel = ttk.Frame(self, padding=24)
         panel.pack(fill="both", expand=True)
         ttk.Label(panel, text="把喜欢的视频，变成你的 KTV", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(panel, text="本地人声分离 · 原画视频导出 · 登录态仅在本次运行内有效").pack(anchor="w", pady=(6, 18))
+        ttk.Label(panel, text="GPU 优先人声分离 · 原画视频导出 · 本地加密保存登录态").pack(anchor="w", pady=(6, 18))
         account = ttk.Frame(panel)
         account.pack(fill="x")
         self.account = tk.StringVar(value="未登录 · 可先解析公开视频")
@@ -83,6 +83,14 @@ class App(tk.Tk):
         ttk.Label(panel, textvariable=self.status, wraplength=780).pack(anchor="w", pady=10)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(100, self.drain)
+        if os.environ.get("BILIKTV_OFFLINE_TEST") != "1":
+            self.after(150, self.restore_session)
+
+    def restore_session(self):
+        # Validate the saved cookie without exposing it to the desktop process.
+        def restored(result):
+            self.account.set("已登录 · 已恢复本地登录态" if result["authenticated"] else "未登录 · 可扫码保存登录态")
+        self.background(lambda: self.bridge.call("session"), restored)
 
     def choose_output(self):
         path = filedialog.askdirectory()
@@ -171,7 +179,7 @@ class App(tk.Tk):
             self.login_window.title("使用哔哩哔哩手机 App 扫码")
             self.qr_image = ImageTk.PhotoImage(qrcode.make(result["qr"]).resize((280, 280)))
             ttk.Label(self.login_window, image=self.qr_image).pack(padx=20, pady=20)
-            ttk.Label(self.login_window, text="请在手机上确认登录。关闭程序后需重新扫码。").pack(padx=16, pady=(0, 20))
+            ttk.Label(self.login_window, text="请在手机上确认登录。下次启动将自动恢复登录态。").pack(padx=16, pady=(0, 20))
             self.login_window.protocol("WM_DELETE_WINDOW", self.close_qr)
             self.after(2000, lambda: self.poll_login(epoch))
         self.background(lambda: self.bridge.call("login"), show)
@@ -192,7 +200,7 @@ class App(tk.Tk):
         def polled(result):
             if epoch != self.login_epoch: return
             if result["authenticated"]:
-                self.account.set("已登录 · 凭据仅保留在内存中")
+                self.account.set("已登录 · 登录态已在本地加密保存")
                 self.close_qr()
                 self.status.set("登录成功，可以制作视频。")
             elif result["code"] == 86038:
@@ -238,7 +246,7 @@ class App(tk.Tk):
         if self.runner:
             self.runner.cancelled.set()
         self.bridge.close()
-        self.account.set("未登录 · 取消任务已清除登录态")
+        self.account.set("任务已取消 · 下次请求将复用保存的登录态")
         self.status.set("正在停止并清理临时文件…")
 
     def close(self):

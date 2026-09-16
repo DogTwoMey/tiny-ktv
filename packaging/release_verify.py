@@ -23,12 +23,19 @@ def main(args):
             assert Path(value).resolve().is_relative_to(ROOT), "Unexpected external Python path"
         import av
         import numpy
-        import onnxruntime
         import torch
+        import onnxruntime
         import tkinter
         import numba.np.ufunc.tbbpool
         for module in (av, numpy, onnxruntime, torch, tkinter):
             assert Path(module.__file__).resolve().is_relative_to(ROOT)
+        assert torch.version.cuda == "13.0", "Release must contain CUDA-enabled PyTorch"
+        onnxruntime.preload_dlls()
+        assert "CUDAExecutionProvider" in onnxruntime.get_available_providers()
+        from biliktv.separate import select_device
+        device, reason = select_device()
+        report["compute"] = {"device": device.type, "fallback_reason": reason, "torch": torch.__version__, "cuda": torch.version.cuda}
+        report["inference"] = []
         report["checks"].append("Isolated bundled CPython and native ML libraries")
         import ctypes
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -41,7 +48,14 @@ def main(args):
             location = ctypes.create_unicode_buffer(32768)
             assert kernel.GetModuleFileNameW(handle, location, len(location))
             assert Path(location.value).resolve().is_relative_to(ROOT), f"External native runtime: {dll}"
-        report["checks"].append("VC and TBB DLLs loaded from the bundle, not the system")
+        if device.type == "cuda":
+            for dll in ("cudart64_13.dll", "cublas64_13.dll", "cudnn64_9.dll"):
+                handle = kernel.GetModuleHandleW(dll)
+                assert handle, f"CUDA library not loaded: {dll}"
+                location = ctypes.create_unicode_buffer(32768)
+                assert kernel.GetModuleFileNameW(handle, location, len(location))
+                assert Path(location.value).resolve().is_relative_to(ROOT), f"External CUDA runtime: {dll}"
+        report["checks"].append("VC, TBB and active CUDA DLLs loaded from the bundle")
         bridge = Bridge()
         try:
             assert bridge.call("ping") == {"ready": True}
@@ -65,7 +79,16 @@ def main(args):
         DATA_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="release-verify-", dir=DATA_ROOT) as temporary:
             work = Path(temporary)
-            runner = Runner()
+            class VerifiedRunner(Runner):
+                def run(self, args, env=None):
+                    result = super().run(args, env=env)
+                    if "separate" in args:
+                        receipt = json.loads((Path(args[-2]) / "inference.json").read_text(encoding="utf-8"))
+                        assert receipt["device"] == device.type
+                        assert all(stage["backend"] in (("cuda", "CUDAExecutionProvider") if device.type == "cuda" else ("cpu", "CPUExecutionProvider")) for stage in receipt["stages"])
+                        report["inference"].append(receipt)
+                    return result
+            runner = VerifiedRunner()
             source = work / "输入 test.mp4"
             runner.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=3",
                           "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-ac", "2",
