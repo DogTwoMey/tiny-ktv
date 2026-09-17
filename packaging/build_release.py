@@ -158,7 +158,7 @@ def main():
     (model_dest / "whisper").mkdir()
     shutil.copy2(ROOT / ".models/whisper/large-v3-turbo.pt", model_dest / "whisper/large-v3-turbo.pt")
     print("[5/7] Include license notices, source snapshots and provenance", flush=True)
-    for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.lock", "SUBTITLES.md"):
+    for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.lock", "SUBTITLES.md", "SUBTITLE_REQUIREMENTS.md"):
         shutil.copy2(ROOT / file, bundle / file)
     shutil.copy2(ROOT / "packaging/RELEASE_README.txt", bundle / "使用说明.txt")
     licenses = bundle / "licenses"

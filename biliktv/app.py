@@ -19,6 +19,7 @@ class App(tk.Tk):
         self.events = queue.Queue()
         self.runner = None
         self.busy = False
+        self.task_owner = None
         self.link = None
         self.pages = []
         self.login_window = None
@@ -120,15 +121,26 @@ class App(tk.Tk):
         self.busy = busy
         for widget in (self.start_button, self.local_button, self.parse_button, self.login_button, self.logout_button, self.editor_button):
             widget.configure(state="disabled" if busy else "normal")
-        self.cancel_button.configure(state="normal" if busy else "disabled")
-        if busy:
+        self.cancel_button.configure(state="normal" if busy and self.task_owner is None else "disabled")
+        if self.task_owner is not None:
+            if self.task_owner.winfo_exists():
+                self.task_owner.set_search_busy(busy)
+        elif busy:
             self.progress.start(12)
         else:
             self.progress.stop()
 
-    def background(self, action, success):
+    def task_status(self, text):
+        """Route task feedback to the window that initiated it."""
+        if self.task_owner is None:
+            self.status.set(text)
+        elif self.task_owner.winfo_exists():
+            self.task_owner.status.set(text)
+
+    def background(self, action, success, *, owner=None):
         if self.busy:
             return
+        self.task_owner = owner
         self.set_busy(True)
         self.operation_cancelled = threading.Event()
         cancelled = self.operation_cancelled
@@ -137,10 +149,12 @@ class App(tk.Tk):
                 result = action()
                 if not cancelled.is_set():
                     self.events.put(("success", (success, result)))
+                else:
+                    self.events.put(("status", "任务已取消"))
             except (Exception, Cancelled) as error:
                 # Only our controlled error classes have safe human messages.
                 text = str(error) if type(error) in (ValueError, RuntimeError, Cancelled, FileExistsError) else "操作失败，请检查网络、文件权限和运行环境。"
-                self.events.put(("error", text))
+                self.events.put(("error", "任务已取消" if cancelled.is_set() else text))
             finally:
                 self.events.put(("idle", None))
         self.worker = threading.Thread(target=work, daemon=True)
@@ -150,10 +164,12 @@ class App(tk.Tk):
         try:
             while True:
                 kind, payload = self.events.get_nowait()
-                if kind == "status": self.status.set(payload)
+                if kind == "status": self.task_status(payload)
                 elif kind == "success": payload[0](payload[1])
-                elif kind == "error": self.status.set(payload)
-                elif kind == "idle": self.set_busy(False)
+                elif kind == "error": self.task_status(payload)
+                elif kind == "idle":
+                    self.set_busy(False)
+                    self.task_owner = None
         except queue.Empty:
             pass
         self.after(100, self.drain)
@@ -283,9 +299,12 @@ class App(tk.Tk):
 
     def cancel(self):
         self.operation_cancelled.set()
-        self.close_qr()
         if self.runner:
             self.runner.cancelled.set()
+        if self.task_owner is not None:
+            self.task_status("正在取消歌词检索…")
+            return
+        self.close_qr()
         self.bridge.close()
         self.account.set("任务已取消 · 下次请求将复用保存的登录态")
         self.status.set("正在停止并清理临时文件…")

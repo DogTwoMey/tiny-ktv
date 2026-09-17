@@ -1,12 +1,15 @@
 """Desktop lyric review, ruby editing and reference-provider settings."""
 import copy
+import uuid
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-import wave
+from tkinter import ttk, filedialog, messagebox, simpledialog
 import webbrowser
 from .subtitles import (load_project, save_project, validate, cue_text, notation, parse_notation,
-                        annotate, preview, export_project)
+                        annotate, preview_scene, export_project, font_path, replace_lyrics,
+                        subtitle_style, shift_cues, cue_warning, export_text)
+from .subtitle_timeline import Timeline
+from .lyric_sources import moegirl_reference
 from .lyrics_api import PROVIDERS, load_config, save_config, search_reference
 from .runtime import Runner
 
@@ -64,29 +67,75 @@ class SubtitleEditor(tk.Toplevel):
         super().__init__(app)
         self.app, self.path = app, Path(path)
         self.project = load_project(path)
+        self.saved_project = copy.deepcopy(self.project)
+        self.draft_path = self.path.with_suffix(".autosave.json")
+        if self.draft_path.exists() and self.draft_path.stat().st_mtime > self.path.stat().st_mtime:
+            try:
+                draft = load_project(self.draft_path)
+                if draft != self.project and messagebox.askyesno("恢复字幕草稿", "发现较新的自动草稿，是否恢复？", parent=self):
+                    self.project = draft
+            except (ValueError, OSError):
+                pass
+        self.undo_stack, self.redo_stack = [], []
+        self.autosave_timer = None
+        from PIL import ImageFont
+        self.lyric_font = ImageFont.truetype(str(font_path(self.project["language"])), 16).getname()[0]
         self.current = None
         self.loading = False
-        self.title("字幕审核 · " + self.project["title"])
-        self.geometry("1200x860")
+        self.title("字幕工作台 · " + self.project["title"])
+        self.geometry("1280x920")
         self.minsize(1050, 760)
         self.protocol("WM_DELETE_WINDOW", self.close)
         panel = ttk.Frame(self, padding=14)
         panel.pack(fill="both", expand=True)
         top = ttk.Frame(panel)
         top.pack(fill="x")
-        for label, command in (("保存草稿", self.save), ("拆分当前行", self.split), ("添加行", self.add),
-                               ("删除当前行", self.delete), ("审核后导出 MP4", self.export)):
+        for label, command in (("保存 Ctrl+S", self.save), ("撤销", self.undo), ("重做", self.redo),
+                               ("下一条待审", self.next_pending), ("通过并下一条", self.approve_next),
+                               ("导出 MP4", self.export), ("导出字幕文件", self.export_subtitles)):
             ttk.Button(top, text=label, command=command).pack(side="left", padx=(0, 6))
         self.status = tk.StringVar(value="修改文字、假名或时间会撤销该行审核；逐行确认后才能导出。")
         ttk.Label(panel, textvariable=self.status, wraplength=1100).pack(anchor="w", pady=8)
-        self.tree = ttk.Treeview(panel, columns=("start", "end", "text", "review"), show="headings", height=8, selectmode="browse")
-        for key, label, width in (("start", "起始秒", 80), ("end", "结束秒", 80), ("text", "歌词", 730), ("review", "审核", 80)):
+        self.progress = tk.StringVar()
+        ttk.Label(panel, textvariable=self.progress).pack(anchor="w", pady=(0, 5))
+        self.notebook = ttk.Notebook(panel)
+        self.notebook.pack(fill="both", expand=True)
+        editing, reference_tab, display_tab = (ttk.Frame(self.notebook, padding=6) for _ in range(3))
+        self.notebook.add(editing, text="校时与审核")
+        self.notebook.add(reference_tab, text="歌词母本")
+        self.notebook.add(display_tab, text="画面样式")
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _: self.playback_preview(self.timeline.position))
+        panel = editing
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(2, weight=1, minsize=60)
+        self.timeline = Timeline(panel, self.path.parent / "review.wav", lambda: self.project,
+                                 self.mark_time, self.playback_preview, self.status.set)
+        self.timeline.grid(row=0, column=0, sticky="ew")
+        operations = ttk.Frame(panel)
+        operations.grid(row=1, column=0, sticky="ew", pady=3)
+        for label, command in (("拆分当前行", self.split), ("合并所选行", self.merge), ("添加行", self.add),
+                               ("删除当前行", self.delete), ("全选", self.select_all), ("批量审核通过", self.approve_selected),
+                               ("提前 0.1 秒", lambda: self.shift(-.1)), ("延后 0.1 秒", lambda: self.shift(.1))):
+            ttk.Button(operations, text=label, command=command).pack(side="left", padx=2)
+        table = ttk.Frame(panel)
+        table.grid(row=2, column=0, sticky="nsew")
+        self.tree = ttk.Treeview(table, columns=("start", "end", "text", "review", "warning"), show="headings", height=6, selectmode="extended")
+        style = f"Lyrics{id(self)}.Treeview"
+        ttk.Style(self).configure(style, font=(self.lyric_font, 11), rowheight=28)
+        self.tree.configure(style=style)
+        for key, label, width in (("start", "起始秒", 75), ("end", "结束秒", 75), ("text", "歌词", 610), ("review", "审核", 75), ("warning", "校对提示", 105)):
             self.tree.heading(key, text=label)
             self.tree.column(key, width=width, stretch=key == "text")
-        self.tree.pack(fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(table, command=self.tree.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.tag_configure("approved", foreground="#277356")
+        self.tree.tag_configure("warning", foreground="#9b5d11")
         self.tree.bind("<<TreeviewSelect>>", self.selected)
+        self.tree.bind("<Control-a>", self.select_all)
         row = ttk.Frame(panel)
-        row.pack(fill="x", pady=8)
+        row.grid(row=3, column=0, sticky="ew", pady=8)
         self.start, self.end, self.text = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.reviewed = tk.BooleanVar()
         for label, variable in (("起始秒", self.start), ("结束秒", self.end)):
@@ -95,26 +144,54 @@ class SubtitleEditor(tk.Toplevel):
         ttk.Checkbutton(row, text="已核对歌词、读音与时间", variable=self.reviewed).pack(side="left", padx=8)
         ttk.Button(row, text="试听当前行", command=self.listen).pack(side="left")
         ttk.Button(row, text="更新排版预览", command=self.show_preview).pack(side="left", padx=6)
-        ttk.Label(panel, text="歌词 / 假名：使用 {漢字|かんじ} 标注词组读音；例如 {未来|あした} 可保留歌曲特有读法。").pack(anchor="w")
-        ttk.Entry(panel, textvariable=self.text, font=("Yu Gothic", 13)).pack(fill="x", pady=5)
+        ttk.Button(row, text="此刻为起点", command=lambda: self.mark_time("start", self.timeline.position)).pack(side="left", padx=3)
+        ttk.Button(row, text="此刻为终点", command=lambda: self.mark_time("end", self.timeline.position)).pack(side="left", padx=3)
+        ttk.Label(panel, text="歌词 / 假名：使用 {漢字|かんじ} 标注词组读音；例如 {未来|あした} 可保留歌曲特有读法。").grid(row=4, column=0, sticky="w")
+        self.lyric_entry = ttk.Entry(panel, textvariable=self.text, font=(self.lyric_font, 13))
+        self.lyric_entry.grid(row=5, column=0, sticky="ew", pady=5)
         self.preview_label = ttk.Label(panel)
-        self.preview_label.pack(fill="x")
+        self.preview_label.grid(row=6, column=0, sticky="ew")
+        ttk.Label(panel, text="Ctrl+空格 播放/暂停 · Ctrl+[ / ] 起止打点 · Ctrl+Enter 通过并下一条 · 拖动波形黄色边界校时",
+                  foreground="#536477").grid(row=7, column=0, sticky="w", pady=4)
+        display_tab.columnconfigure(0, weight=1)
+        display_tab.rowconfigure(1, weight=1)
+        style_controls = ttk.Frame(display_tab)
+        style_controls.grid(row=0, column=0, sticky="ew")
+        self.build_style_controls(style_controls)
+        self.frame_label = ttk.Label(display_tab)
+        self.frame_label.grid(row=1, column=0, sticky="nsew", pady=8)
+        self.frame_label.bind("<Configure>", lambda _: self.playback_preview(self.timeline.position))
+        ttk.Label(display_tab, text="16:9 字幕位置预览；背景为示意色。切回校时页定位，或用 Ctrl+空格播放查看动态效果。",
+                  foreground="#536477").grid(row=2, column=0, sticky="w")
         for variable in (self.start, self.end, self.text):
             variable.trace_add("write", self.edited)
-        reference = ttk.LabelFrame(panel, text="歌词母本 · 核对版本与来源后选取歌词，应用到当前字幕行", padding=8)
+        reference = ttk.LabelFrame(reference_tab, text="歌词母本 · 核对版本后整首替换，或选中文字替换当前行", padding=8)
         reference.pack(fill="both", expand=True, pady=8)
         search = ttk.Frame(reference)
         search.pack(fill="x")
         existing = self.project.get("reference") or {}
         self.song = tk.StringVar(value=existing.get("song", self.project["title"]))
         self.artist = tk.StringVar(value=existing.get("artist", ""))
+        self.reference_actions = []
         for label, variable, width in (("歌名", self.song, 28), ("歌手", self.artist, 18)):
             ttk.Label(search, text=label).pack(side="left")
             ttk.Entry(search, textvariable=variable, width=width).pack(side="left", padx=5)
         for label, command in (("API 设置", lambda: ApiSettings(self)), ("联网检索", self.search),
                                ("导入 TXT", self.import_reference), ("采用选中文字", self.adopt)):
-            ttk.Button(search, text=label, command=command).pack(side="left", padx=3)
-        self.reference_text = tk.Text(reference, height=7, wrap="word", font=("Yu Gothic", 11), undo=True)
+            button = ttk.Button(search, text=label, command=command)
+            button.pack(side="left", padx=3)
+            self.reference_actions.append(button)
+        actions = ttk.Frame(reference)
+        actions.pack(fill="x", pady=(5, 0))
+        for label, command in (("从萌娘百科链接导入歌词", self.import_url), ("确认版本并整首替换", self.adopt_all)):
+            button = ttk.Button(actions, text=label, command=command)
+            button.pack(side="left", padx=(0, 6))
+            self.reference_actions.append(button)
+        self.search_progress = ttk.Progressbar(actions, mode="indeterminate", length=130)
+        self.search_progress.pack(side="left", padx=6)
+        self.search_cancel = ttk.Button(actions, text="取消检索", command=self.app.cancel, state="disabled")
+        self.search_cancel.pack(side="left", padx=6)
+        self.reference_text = tk.Text(reference, height=7, wrap="word", font=(self.lyric_font, 11), undo=True)
         self.reference_text.pack(fill="both", expand=True, pady=6)
         self.reference_text.insert("1.0", existing.get("text", ""))
         self.sources = tk.Listbox(reference, height=2)
@@ -123,23 +200,273 @@ class SubtitleEditor(tk.Toplevel):
         ttk.Button(reference, text="浏览器查看完整检索结果与来源", command=self.open_reference).pack(anchor="w")
         self.refresh_sources()
         self.refresh()
+        for shortcut, action in (("<Control-s>", self.save), ("<Control-z>", self.undo),
+                                 ("<Control-Shift-Z>", self.redo), ("<Control-space>", self.timeline.toggle),
+                                 ("<Control-Return>", self.approve_next),
+                                 ("<Control-bracketleft>", lambda: self.mark_time("start", self.timeline.position)),
+                                 ("<Control-bracketright>", lambda: self.mark_time("end", self.timeline.position))):
+            self.bind(shortcut, lambda event, action=action: (action(), "break")[1])
+        self.autosave_timer = self.after(15000, self.autosave)
+
+    # region Timing and display
+    def build_style_controls(self, panel):
+        """Expose persisted KTV presets without changing timing approvals."""
+        style = subtitle_style(self.project)
+        row = ttk.Frame(panel)
+        row.pack(fill="x", pady=4)
+        self.effect = tk.StringVar(value="匀速扫色" if style["mode"] == "sweep" else "整句")
+        self.font_size = tk.IntVar(value=style["font_size"])
+        self.bottom = tk.IntVar(value=style["bottom"])
+        self.highlight = tk.StringVar(value=style["color"])
+        self.next_line = tk.BooleanVar(value=style["next_line"])
+        self.countdown = tk.BooleanVar(value=style["countdown"])
+        ttk.Label(row, text="KTV 样式").pack(side="left")
+        ttk.Combobox(row, textvariable=self.effect, values=("整句", "匀速扫色"), state="readonly", width=10).pack(side="left", padx=4)
+        for label, variable, low, high in (("字号", self.font_size, 24, 80), ("底距", self.bottom, 60, 240)):
+            ttk.Label(row, text=label).pack(side="left")
+            ttk.Spinbox(row, textvariable=variable, from_=low, to=high, width=5).pack(side="left", padx=4)
+        ttk.Combobox(row, textvariable=self.highlight, values=("#FFD54F", "#59D9FF", "#FF8CB9"), width=9, state="readonly").pack(side="left", padx=4)
+        ttk.Checkbutton(row, text="下一句", variable=self.next_line).pack(side="left")
+        ttk.Checkbutton(row, text="起唱倒计时", variable=self.countdown).pack(side="left")
+        ttk.Button(row, text="应用样式", command=self.apply_style).pack(side="left", padx=4)
+        ttk.Label(panel, text="匀速扫色按句内时间推进；灰色提示行显示下一句。字号和底距以 1280×720 排版基准计。",
+                  foreground="#536477").pack(anchor="w")
+
+    def apply_style(self):
+        try:
+            candidate = copy.deepcopy(self.project)
+            candidate["subtitle_style"] = {"mode": "sweep" if self.effect.get() == "匀速扫色" else "static",
+                "font_size": self.font_size.get(), "bottom": self.bottom.get(), "color": self.highlight.get(),
+                "next_line": self.next_line.get(), "countdown": self.countdown.get()}
+            validate(candidate)
+            self.checkpoint()
+            self.project = candidate
+            self.show_preview()
+        except (ValueError, tk.TclError) as error:
+            self.status.set(str(error))
+
+    def playback_preview(self, seconds):
+        """Preview the actual playhead without committing in-progress text edits."""
+        from PIL import ImageTk
+        try:
+            if self.notebook.index(self.notebook.select()) == 2:
+                width = max(16, min(960, self.frame_label.winfo_width() - 4, (self.frame_label.winfo_height() - 4) * 16 // 9))
+                self.frame_image = ImageTk.PhotoImage(preview_scene(self.project, seconds, full_frame=True).resize((width, width * 9 // 16)))
+                self.frame_label.configure(image=self.frame_image, text="")
+            else:
+                self.image = ImageTk.PhotoImage(preview_scene(self.project, seconds).resize((800, 150)))
+                self.preview_label.configure(image=self.image, text="")
+        except (ValueError, RuntimeError) as error:
+            self.status.set(str(error))
+            for label in (self.preview_label, self.frame_label):
+                label.configure(image="", text=f"当前字幕无法预览：{error}\n可在歌词母本中分行后整首替换，或拆分当前行。")
+
+    def mark_time(self, boundary, value):
+        if self.current is None or not self.guard_commit():
+            return
+        candidate = copy.deepcopy(self.project)
+        candidate["cues"][self.current][boundary] = round(value, 3)
+        candidate["cues"][self.current]["reviewed"] = False
+        try:
+            validate(candidate)
+            self.checkpoint()
+            self.project = candidate
+            self.refresh(self.current)
+        except ValueError as error:
+            self.status.set(str(error))
+
+    def shift(self, seconds):
+        if not self.guard_commit():
+            return
+        indices = [int(i) for i in self.tree.selection()]
+        if not indices:
+            return
+        try:
+            candidate = shift_cues(self.project, indices, seconds)
+            self.checkpoint()
+            self.project = candidate
+            self.refresh(indices[0])
+            self.tree.selection_set(tuple(str(i) for i in indices))
+        except ValueError as error:
+            self.status.set(str(error))
+
+    def merge(self):
+        if not self.guard_commit():
+            return
+        indices = sorted(int(i) for i in self.tree.selection())
+        if len(indices) < 2 or indices != list(range(indices[0], indices[-1] + 1)):
+            self.status.set("请选择至少两行连续字幕再合并。")
+            return
+        candidate = copy.deepcopy(self.project)
+        cues = candidate["cues"]
+        merged = {"start": cues[indices[0]]["start"], "end": cues[indices[-1]]["end"],
+                  "tokens": [], "reviewed": False}
+        for i in indices:
+            if merged["tokens"]:
+                merged["tokens"].append({"text": " ", "ruby": ""})
+            merged["tokens"].extend(cues[i]["tokens"])
+        cues[indices[0]:indices[-1] + 1] = [merged]
+        try:
+            validate(candidate)
+            self.checkpoint()
+            self.project = candidate
+            self.refresh(indices[0])
+        except ValueError as error:
+            self.status.set(str(error))
+    # endregion
+
+    # region Recovery and review
+    def checkpoint(self):
+        """Keep bounded, in-memory undo states before a project mutation."""
+        if not self.undo_stack or self.undo_stack[-1] != self.project:
+            self.undo_stack.append(copy.deepcopy(self.project))
+            self.undo_stack = self.undo_stack[-50:]
+        self.redo_stack.clear()
+
+    def restore_history(self, source, destination):
+        if not source:
+            self.status.set("没有可恢复的操作。")
+            return
+        self.timeline.stop()
+        destination.append(copy.deepcopy(self.project))
+        self.project = source.pop()
+        self.reference_text.delete("1.0", "end")
+        self.reference_text.insert("1.0", (self.project.get("reference") or {}).get("text", ""))
+        style = subtitle_style(self.project)
+        self.effect.set("匀速扫色" if style["mode"] == "sweep" else "整句")
+        for name, variable in (("font_size", self.font_size), ("bottom", self.bottom), ("color", self.highlight),
+                               ("next_line", self.next_line), ("countdown", self.countdown)):
+            variable.set(style[name])
+        self.refresh_sources()
+        self.refresh()
+
+    def undo(self):
+        if not self.guard_commit():
+            self.refresh(self.current or 0)
+            self.status.set("已恢复当前行上一次有效内容。")
+            return
+        self.restore_history(self.undo_stack, self.redo_stack)
+
+    def redo(self):
+        if self.guard_commit():
+            self.restore_history(self.redo_stack, self.undo_stack)
+
+    def sync_reference(self):
+        """Capture edited mother-text without erasing its original retrieval."""
+        text = self.reference_text.get("1.0", "end-1c")
+        current = self.project.get("reference")
+        if text and not current:
+            self.checkpoint()
+            self.project["reference"] = {"song": self.song.get(), "artist": self.artist.get(), "provider": "manual",
+                                         "text": text, "sources": [], "reviewed": False}
+        elif current and current["text"] != text:
+            self.checkpoint()
+            current.update(text=text, reviewed=False)
+
+    def autosave(self):
+        """Store recoverable valid edits separately from the explicit project save."""
+        try:
+            if not self.app.busy and self.guard_commit():
+                self.sync_reference()
+                if self.project != self.saved_project:
+                    save_project(self.draft_path, self.project)
+                else:
+                    self.draft_path.unlink(missing_ok=True)
+        except (OSError, ValueError) as error:
+            self.status.set(f"自动草稿保存失败：{error}")
+        self.autosave_timer = self.after(15000, self.autosave)
+
+    def update_progress(self):
+        cues = self.project["cues"]
+        approved = sum(c.get("reviewed", False) for c in cues)
+        self.progress.set(f"已审核 {approved} / {len(cues)} 行 · 待审核 {len(cues)-approved} 行 · 可读性提示 {sum(bool(cue_warning(c)) for c in cues)} 行")
+        for i, cue in enumerate(cues):
+            if self.tree.exists(str(i)):
+                self.tree.set(str(i), "warning", cue_warning(cue))
+                self.tree.item(str(i), tags=("approved" if cue.get("reviewed") else "warning" if cue_warning(cue) else "",))
+        self.timeline.current = self.current
+        self.timeline.draw()
+
+    def next_pending(self):
+        if not self.guard_commit():
+            return
+        cues = self.project["cues"]
+        start = self.current + 1 if self.current is not None else 0
+        for index in list(range(start, len(cues))) + list(range(start)):
+            if not cues[index].get("reviewed"):
+                self.tree.selection_set(str(index))
+                self.tree.focus(str(index))
+                self.tree.see(str(index))
+                return
+        self.status.set("全部字幕已审核，可以导出。")
+
+    def approve_next(self):
+        if self.current is not None and self.guard_commit():
+            self.checkpoint()
+            self.reviewed.set(True)
+            self.commit()
+            self.next_pending()
+
+    def export_subtitles(self):
+        if not self.save():
+            return
+        try:
+            validate(self.project, reviewed=True)
+            path = filedialog.asksaveasfilename(parent=self, defaultextension=".ass",
+                filetypes=[("ASS 排版与扫色", "*.ass"), ("SRT 文本字幕", "*.srt"), ("LRC 歌词时间", "*.lrc")])
+            if path:
+                export_text(self.project, path)
+                self.status.set(f"字幕文件已导出：{path}")
+        except (ValueError, OSError) as error:
+            self.status.set(str(error))
+    # endregion
 
     def edited(self, *_):
         """Invalidate approval when editable subtitle content changes."""
         if not self.loading:
             self.reviewed.set(False)
 
+    def select_all(self, _=None):
+        """Select all subtitle rows for a batch review action."""
+        self.tree.selection_set(self.tree.get_children())
+        return "break"
+
+    def approve_selected(self):
+        """Approve the selected rows after validating and confirming the batch."""
+        if not self.guard_commit():
+            return
+        selected = self.tree.selection()
+        if not selected:
+            self.status.set("请先选择字幕行；支持 Ctrl / Shift 多选或点击“全选”。")
+            return
+        if not messagebox.askyesno("批量审核", f"确认已核对所选 {len(selected)} 行的歌词、注音和时间？\n通过后仍可修改；修改会撤销对应行的审核。", parent=self):
+            return
+        self.checkpoint()
+        for item in selected:
+            cue = self.project["cues"][int(item)]
+            cue["reviewed"] = True
+            self.tree.set(item, "review", "已审核")
+        if self.current is not None and str(self.current) in selected:
+            self.reviewed.set(True)
+        if self.save():
+            self.status.set(f"已审核并保存 {len(selected)} 行；修改后需重新审核对应行。")
+
     def commit(self):
         """Apply the current row only when the complete timeline stays valid."""
         if self.current is None:
             return
+        original = self.project["cues"][self.current]
+        tokens = original["tokens"] if self.text.get() == notation(original["tokens"]) else parse_notation(self.text.get())
         cue = {"start": float(self.start.get()), "end": float(self.end.get()),
-               "tokens": parse_notation(self.text.get()), "reviewed": self.reviewed.get()}
+               "tokens": copy.deepcopy(tokens), "reviewed": self.reviewed.get()}
         candidate = copy.deepcopy(self.project)
         candidate["cues"][self.current] = cue
         validate(candidate)
-        self.project = candidate
+        if candidate != self.project:
+            self.checkpoint()
+            self.project = candidate
         self.tree.item(str(self.current), values=(cue["start"], cue["end"], cue_text(cue), "已审核" if cue["reviewed"] else "待审核"))
+        self.update_progress()
 
     def guard_commit(self):
         """Report invalid edits without discarding the user's current input."""
@@ -155,7 +482,8 @@ class SubtitleEditor(tk.Toplevel):
         selection = self.tree.selection()
         if not selection or self.loading:
             return
-        index = int(selection[0])
+        focus = self.tree.focus()
+        index = int(focus if focus in selection else selection[0])
         if index == self.current:
             return
         if not self.guard_commit():
@@ -170,6 +498,9 @@ class SubtitleEditor(tk.Toplevel):
         self.text.set(notation(cue["tokens"]))
         self.reviewed.set(cue.get("reviewed", False))
         self.loading = False
+        self.timeline.current = index
+        if not self.timeline.playing:
+            self.timeline.seek(cue["start"])
         self.show_preview()
 
     def refresh(self, index=0):
@@ -179,18 +510,25 @@ class SubtitleEditor(tk.Toplevel):
         for i, cue in enumerate(self.project["cues"]):
             self.tree.insert("", "end", iid=str(i), values=(cue["start"], cue["end"], cue_text(cue), "已审核" if cue.get("reviewed") else "待审核"))
         if self.project["cues"]:
-            self.tree.selection_set(str(min(index, len(self.project["cues"]) - 1)))
+            key = str(min(index, len(self.project["cues"]) - 1))
+            self.tree.selection_set(key)
+            self.tree.focus(key)
+            self.tree.see(key)
         else:
             self.text.set("")
+            self.playback_preview(self.timeline.position)
+        self.update_progress()
 
     def show_preview(self):
         """Display ruby positioning for the currently edited sentence."""
         if not self.guard_commit() or self.current is None:
             return
         try:
-            from PIL import ImageTk
-            self.image = ImageTk.PhotoImage(preview(self.project["cues"][self.current]).resize((960, 135)))
-            self.preview_label.configure(image=self.image)
+            seconds = self.timeline.position
+            cue = self.project["cues"][self.current]
+            if not cue["start"] <= seconds < cue["end"]:
+                seconds = cue["start"]
+            self.playback_preview(seconds)
         except (ValueError, RuntimeError) as error:
             self.status.set(str(error))
 
@@ -203,8 +541,25 @@ class SubtitleEditor(tk.Toplevel):
         if cue["end"] - cue["start"] < 0.02:
             self.status.set("当前字幕时间过短，无法继续拆分。")
             return
+        raw = self.text.get()
+        caret = self.lyric_entry.index(tk.INSERT)
+        if not 0 < caret < len(raw):
+            caret = len(raw) // 2
+        try:
+            first_tokens, second_tokens = parse_notation(raw[:caret]), parse_notation(raw[caret:])
+            if not first_tokens or not second_tokens:
+                raise ValueError("请将光标放在要拆分的两段歌词之间")
+        except ValueError:
+            self.status.set("请将歌词输入光标放在词组之间；不能拆开一组假名标记。")
+            return
+        self.checkpoint()
         second = copy.deepcopy(cue)
-        second["start"] = cue["end"] = round((cue["start"] + cue["end"]) / 2, 3)
+        position = self.timeline.position
+        if not cue["start"] + .01 < position < cue["end"] - .01:
+            position = cue["start"] + (cue["end"] - cue["start"]) * caret / len(raw)
+        position = max(cue["start"] + .01, min(cue["end"] - .01, position))
+        second["start"] = cue["end"] = round(position, 3)
+        cue["tokens"], second["tokens"] = first_tokens, second_tokens
         cue["reviewed"] = second["reviewed"] = False
         self.project["cues"].insert(index + 1, second)
         self.refresh(index)
@@ -221,6 +576,7 @@ class SubtitleEditor(tk.Toplevel):
             start = cues[index - 1]["end"] if index else 0
             end = min(start + 3, cues[index]["start"] if index < len(cues) else self.project["duration"])
             if end > start:
+                self.checkpoint()
                 cues.insert(index, {"start": start, "end": end, "tokens": [{"text": "新字幕", "ruby": ""}], "reviewed": False})
                 self.refresh(index)
                 return
@@ -230,6 +586,7 @@ class SubtitleEditor(tk.Toplevel):
         """Remove a selected lyric cue after preserving valid pending edits."""
         if self.current is not None and self.guard_commit():
             index = self.current
+            self.checkpoint()
             del self.project["cues"][index]
             self.refresh(index)
 
@@ -237,14 +594,11 @@ class SubtitleEditor(tk.Toplevel):
         """Save review progress and the editable lyric reference."""
         if not self.guard_commit():
             return False
-        text = self.reference_text.get("1.0", "end-1c")
-        if text and not self.project.get("reference"):
-            self.project["reference"] = {"song": self.song.get(), "artist": self.artist.get(), "provider": "manual",
-                                         "text": text, "sources": [], "reviewed": False}
-        elif self.project.get("reference"):
-            self.project["reference"]["text"] = text
+        self.sync_reference()
         try:
             save_project(self.path, self.project)
+            self.saved_project = copy.deepcopy(self.project)
+            self.draft_path.unlink(missing_ok=True)
             self.status.set(f"已保存：{self.path}")
             return True
         except (OSError, ValueError) as error:
@@ -269,20 +623,10 @@ class SubtitleEditor(tk.Toplevel):
         """Audition the selected original-vocal interval using Windows audio playback."""
         if not self.guard_commit() or self.current is None:
             return
-        import winsound
-        winsound.PlaySound(None, 0)
         cue = self.project["cues"][self.current]
-        target = self.path.parent / ".preview.wav"
-        try:
-            with wave.open(str(self.path.parent / "review.wav"), "rb") as source:
-                source.setpos(min(int(cue["start"] * source.getframerate()), source.getnframes()))
-                frames = source.readframes(int((cue["end"] - cue["start"]) * source.getframerate()))
-                with wave.open(str(target), "wb") as output:
-                    output.setparams(source.getparams())
-                    output.writeframes(frames)
-            winsound.PlaySound(str(target), winsound.SND_FILENAME | winsound.SND_ASYNC)
-        except (OSError, wave.Error, RuntimeError):
-            self.status.set("试听失败，请检查工程中的 review.wav")
+        self.timeline.stop()
+        self.timeline.seek(cue["start"])
+        self.timeline.toggle(end=cue["end"])
 
     def refresh_sources(self):
         """Show source titles and URLs for manual verification."""
@@ -311,12 +655,17 @@ class SubtitleEditor(tk.Toplevel):
         """Install a reference candidate while keeping the subtitle timeline intact."""
         if not self.winfo_exists():
             return
+        self.checkpoint()
         self.project["reference"] = reference
         self.reference_text.delete("1.0", "end")
         self.reference_text.insert("1.0", reference["text"])
         self.refresh_sources()
         self.save()
-        self.status.set("母本已载入，请核对版本和来源；选取一行歌词后点“采用选中文字”。")
+        status = reference.get("status", "lyrics_found")
+        self.status.set({"lyrics_found": "歌词候选已载入；核对版本后可整首替换，也可选中文字替换当前行。",
+                         "page_found": "已找到歌曲页面，但未取得歌词；可从页面链接或 TXT 导入。",
+                         "not_found": "本次检索未取得歌词。可输入准确歌名，或从页面链接、TXT 导入。",
+                         "unverified": "已显示检索回复；尚未确认取得歌词，请核对来源后通过 TXT 导入。"}.get(status, "请核对检索结果。"))
         if reference.get("grounding", {}).get("searchEntryPoint"):
             self.open_reference()
 
@@ -332,8 +681,18 @@ class SubtitleEditor(tk.Toplevel):
         song, artist = self.song.get(), self.artist.get()
         self.app.runner = Runner()
         runner = self.app.runner
-        self.app.status.set("正在联网检索歌词母本…")
-        self.app.background(lambda: search_reference(config, song, artist, runner.check), self.set_reference)
+        self.status.set("正在联网检索歌词母本…")
+        self.app.background(lambda: search_reference(config, song, artist, runner.check), self.set_reference, owner=self)
+
+    def set_search_busy(self, busy):
+        """Keep lyric retrieval controls and progress inside the subtitle window."""
+        for button in self.reference_actions:
+            button.configure(state="disabled" if busy else "normal")
+        self.search_cancel.configure(state="normal" if busy else "disabled")
+        if busy:
+            self.search_progress.start(12)
+        else:
+            self.search_progress.stop()
 
     def import_reference(self):
         """Load a user-supplied lyric text as a manually sourced reference."""
@@ -347,9 +706,55 @@ class SubtitleEditor(tk.Toplevel):
             except (OSError, ValueError) as error:
                 self.status.set(str(error))
 
+    def import_url(self):
+        """Import the lyrics section from a user-specified public wiki page."""
+        if self.app.busy:
+            return
+        url = simpledialog.askstring("歌词来源", "萌娘百科词条 HTTPS 地址：", parent=self)
+        if not url:
+            return
+        song, artist = self.song.get().strip(), self.artist.get().strip()
+        self.app.runner = Runner()
+        runner = self.app.runner
+        self.status.set("正在读取歌词来源页面…")
+        self.app.background(lambda: moegirl_reference(song, artist, url.strip(), runner.check), self.set_reference, owner=self)
+
+    def adopt_all(self):
+        """Replace all recognized lyrics after confirmation, keeping a project backup."""
+        if self.app.busy or not self.guard_commit():
+            return
+        text = self.reference_text.get("1.0", "end-1c").strip()
+        try:
+            candidate, similarity = replace_lyrics(self.project, text)
+            if not messagebox.askyesno("整首替换歌词",
+                f"确认母本是当前歌曲的正确演唱版本，且正文只包含需要导入的歌词？\n\n"
+                f"将替换全部 {len(self.project['cues'])} 行，生成 {len(candidate['cues'])} 行。\n"
+                f"文本匹配度约 {similarity:.0%}；按母本换行生成字幕，参考识别时间估算分句起止。\n"
+                "请重新试听核对时间和注音。\n"
+                "替换前会保存工程备份，替换后所有行恢复待审核。", parent=self):
+                return
+            if not candidate.get("reference"):
+                candidate["reference"] = {"song": self.song.get(), "artist": self.artist.get(),
+                                          "provider": "manual", "sources": []}
+            candidate["reference"].update(text=text, reviewed=True, status="lyrics_found")
+            backup = self.path.with_name(f"{self.path.stem}.before-reference-{uuid.uuid4().hex[:8]}.json")
+            save_project(backup, self.project)
+            save_project(self.path, candidate)
+            self.checkpoint()
+            self.project = candidate
+            self.saved_project = copy.deepcopy(candidate)
+            self.refresh()
+            self.notebook.select(0)
+            self.status.set(f"已整首替换并保存 {len(candidate['cues'])} 行，请核对时间；备份：{backup.name}")
+        except (ValueError, OSError, RuntimeError) as error:
+            self.status.set(str(error))
+
     def adopt(self):
         """Apply selected mother-text to one timed cue and regenerate editable ruby."""
         if self.current is None:
+            return
+        if (self.project.get("reference") or {}).get("status", "lyrics_found") != "lyrics_found":
+            self.status.set("当前检索结果尚未取得可用歌词，请从页面链接或 TXT 导入后再采用。")
             return
         try:
             text = self.reference_text.get("sel.first", "sel.last").strip()
@@ -367,6 +772,18 @@ class SubtitleEditor(tk.Toplevel):
         decision = messagebox.askyesnocancel("关闭字幕编辑器", "保存当前字幕审核进度？", parent=self)
         if decision is None or decision and not self.save():
             return
-        import winsound
-        winsound.PlaySound(None, 0)
+        if decision is False:
+            self.draft_path.unlink(missing_ok=True)
         self.destroy()
+
+    def destroy(self):
+        if self.app.task_owner is self:
+            self.app.cancel()
+        if self.autosave_timer:
+            self.after_cancel(self.autosave_timer)
+            self.autosave_timer = None
+        if hasattr(self, "timeline"):
+            self.timeline.stop()
+            if self.timeline.audio:
+                self.timeline.audio.close()
+        super().destroy()

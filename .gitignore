@@ -27,3 +27,5 @@ dist/
 
 .code-review-graph/
 **/session.dat
+/.local/
+**/lyrics-api.dat

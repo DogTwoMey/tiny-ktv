@@ -4,10 +4,17 @@ import math
 import os
 import re
 import uuid
+import copy
+import unicodedata
+from difflib import SequenceMatcher
 from pathlib import Path
+from functools import lru_cache
+from bisect import bisect_left, bisect_right
 
 MODELS = ("turbo", "large-v3", "small")
 LANGUAGES = {"自动": None, "日语": "ja", "中文": "zh", "英语": "en"}
+STYLE_DEFAULTS = {"mode": "static", "font_size": 48, "color": "#FFD54F", "bottom": 110,
+                  "next_line": False, "countdown": False}
 
 
 def save_project(path, project):
@@ -44,6 +51,7 @@ def validate(project, reviewed=False):
             raise ValueError("字幕工程缺少标题、语言或媒体信息")
     from .pipeline import pitch_filter
     pitch_filter(project.get("key"))
+    subtitle_style(project)
     duration = project.get("duration")
     if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
         raise ValueError("字幕工程时长无效")
@@ -99,6 +107,78 @@ def annotate(text, language):
             for item in kakasi().convert(text) if item["orig"]]
 
 
+def replace_lyrics(project, text):
+    """Preserve reference lines and estimate their times from aligned ASR intervals."""
+    validate(project)
+    if not project["cues"]:
+        raise ValueError("请先生成带时间轴的字幕，再整首替换歌词")
+    if (project.get("reference") or {}).get("status", "lyrics_found") != "lyrics_found":
+        raise ValueError("当前检索结果尚未取得歌词，请先导入正确版本的歌词")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    text = "\n".join(lines)
+    if not text or len(text) > 10000:
+        raise ValueError("母本需要包含歌词，整首最多 10000 字")
+    if any(len(line) > 500 for line in lines):
+        raise ValueError("母本单行超过 500 字，请先在歌词母本中换行")
+
+    def units(value):
+        return [(index, char) for index, original in enumerate(value)
+                for char in unicodedata.normalize("NFKC", original).casefold() if char.isalnum()]
+
+    old_lines = ["".join(char for _, char in units(cue_text(cue))) for cue in project["cues"]]
+    old = "".join(old_lines)
+    target = units(text)
+    if not old or len(old) > 10000 or not target:
+        raise ValueError("识别文本或母本缺少可匹配文字，或超过 10000 字")
+    matcher = SequenceMatcher(None, old, "".join(char for _, char in target), autojunk=False)
+    offsets = [0] * (len(old) + 1)
+    for _, a, b, c, d in matcher.get_opcodes():
+        if a == b:
+            offsets[a] = d
+        else:
+            for index in range(a, b + 1):
+                offsets[index] = c + round((index - a) * (d - c) / (b - a))
+    boundaries, cursor = [0], 0
+    for line in old_lines[:-1]:
+        cursor += len(line)
+        index = offsets[cursor]
+        position = target[index][0] if index < len(target) else len(text)
+        previous = target[index - 1][0] + 1 if index else 0
+        newline = text.rfind("\n", previous, position)
+        boundaries.append(newline + 1 if newline >= 0 else position)
+    boundaries.append(len(text))
+
+    # Map each reference line to the ASR intervals covering its text.
+    starts, ends, cursor = [], [], 0
+    for line in lines:
+        starts.append(cursor)
+        ends.append(cursor + len(line))
+        cursor += len(line) + 1
+    timings = [None] * len(lines)
+    for cue, start, end in zip(project["cues"], boundaries, boundaries[1:]):
+        if end <= start:
+            continue
+        parts = [(i, max(1, len(units(text[max(start, starts[i]):min(end, ends[i])]))))
+                 for i in range(bisect_right(ends, start), bisect_left(starts, end))]
+        total = sum(weight for _, weight in parts)
+        elapsed = 0
+        for i, weight in parts:
+            a = cue["start"] + (cue["end"] - cue["start"]) * elapsed / total
+            elapsed += weight
+            b = cue["start"] + (cue["end"] - cue["start"]) * elapsed / total
+            timings[i] = (timings[i][0] if timings[i] else a, b)
+
+    result = copy.deepcopy(project)
+    result["cues"] = []
+    for line, timing in zip(lines, timings):
+        if timing is None or round(timing[0], 3) >= round(timing[1], 3):
+            raise ValueError("母本分行过密，无法分配有效时间，请合并短行后重试")
+        result["cues"].append({"start": round(timing[0], 3), "end": round(timing[1], 3),
+                               "tokens": annotate(line, project["language"]), "reviewed": False})
+    validate(result)
+    return result, matcher.ratio()
+
+
 def notation(tokens):
     """Format ruby groups as editable text such as {漢字|かんじ}."""
     return "".join("{" + t["text"] + "|" + t["ruby"] + "}" if t.get("ruby") else t["text"] for t in tokens)
@@ -120,42 +200,142 @@ def parse_notation(text):
     return tokens
 
 
-def font_path():
-    """Use an installed CJK font with Japanese glyph coverage."""
+def font_path(language="ja"):
+    """Select an installed CJK font for the recognized subtitle language."""
     fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-    for name in ("meiryo.ttc", "YuGothM.ttc", "msgothic.ttc", "msyh.ttc"):
+    names = ("msyh.ttc", "simhei.ttf", "simsun.ttc") if language.startswith("zh") else ("meiryo.ttc", "YuGothM.ttc", "msgothic.ttc", "msyh.ttc")
+    for name in names:
         if (fonts / name).exists():
             return fonts / name
-    raise RuntimeError("请安装 Windows 日语补充字体后再预览或导出字幕")
+    raise RuntimeError("请安装 Windows 中文字体" if language.startswith("zh") else "请安装 Windows 日语补充字体后再预览或导出字幕")
 
 
-def layout(cue, width=1280, height=720):
-    """Lay out centered lyric groups with readings directly above each group."""
+def subtitle_style(project):
+    """Read compatible subtitle settings and reject invalid ASS parameters."""
+    supplied = project.get("subtitle_style", {})
+    if not isinstance(supplied, dict):
+        raise ValueError("字幕样式格式无效")
+    style = {**STYLE_DEFAULTS, **supplied}
+    if style["mode"] not in ("static", "sweep") or not isinstance(style["color"], str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", style["color"]):
+        raise ValueError("字幕模式或颜色无效")
+    for field, low, high in (("font_size", 24, 80), ("bottom", 60, 240)):
+        if type(style[field]) is not int or not low <= style[field] <= high:
+            raise ValueError("字幕字号或底部距离超出范围")
+    if any(type(style[field]) is not bool for field in ("next_line", "countdown")):
+        raise ValueError("字幕提示设置无效")
+    return style
+
+
+@lru_cache(maxsize=64)
+def load_font(path, size):
+    """Reuse measured fonts during playback previews."""
     from PIL import ImageFont
-    size = 48
+    return ImageFont.truetype(str(path), size)
+
+
+def layout(cue, width=1280, height=720, language="ja", style=None):
+    """Lay out centered lyric groups with readings directly above each group."""
+    style = style or STYLE_DEFAULTS
+    size = style["font_size"]
     while size >= 16:
-        base = ImageFont.truetype(str(font_path()), size)
-        ruby = ImageFont.truetype(str(font_path()), max(9, size // 2))
+        base = load_font(font_path(language), size)
+        ruby = load_font(font_path(language), max(9, size // 2))
         widths = [max(base.getlength(t["text"]), ruby.getlength(t.get("ruby", ""))) + 3 for t in cue["tokens"]]
         if sum(widths) <= width * 0.92:
             break
         size -= 2
     if sum(widths) > width * 0.92:
         raise ValueError("字幕行过长，请拆分为多行并调整时间")
-    x, y = (width - sum(widths)) / 2, height - 110
+    gap = max(80, style["font_size"] + 40) if style["next_line"] else 0
+    x, y = (width - sum(widths)) / 2, height - max(style["bottom"], size + 30) - gap
     return base, ruby, [(t, (x := x + w) - w / 2, y) for t, w in zip(cue["tokens"], widths)]
 
 
-def preview(cue):
+def preview(cue, language="ja", style=None, progress=0, full_frame=False):
     """Render a ruby layout preview using the same text measurements as export."""
     from PIL import Image, ImageDraw
-    picture = Image.new("RGB", (1280, 180), "#17202d")
+    picture = Image.new("RGB", (1280, 720 if full_frame else 180), "#17202d")
     draw = ImageDraw.Draw(picture)
-    base, ruby, groups = layout(cue)
-    for token, x, _ in groups:
-        draw.text((x, 90), token["text"], font=base, fill="white", anchor="mt", stroke_width=2, stroke_fill="black")
-        draw.text((x, 55), token.get("ruby", ""), font=ruby, fill="white", anchor="mt", stroke_width=1, stroke_fill="black")
+    style = style or STYLE_DEFAULTS
+    base, ruby, groups = layout(cue, language=language, style=style)
+    for token, x, y in groups:
+        top = y if full_frame else 90
+        draw.text((x, top), token["text"], font=base, fill="white", anchor="mt", stroke_width=2, stroke_fill="black")
+        draw.text((x, top - ruby.size - 8), token.get("ruby", ""), font=ruby, fill="white", anchor="mt", stroke_width=1, stroke_fill="black")
+    if style["mode"] == "sweep" and groups:
+        overlay = picture.copy()
+        paint = ImageDraw.Draw(overlay)
+        for token, x, y in groups:
+            top = y if full_frame else 90
+            paint.text((x, top), token["text"], font=base, fill=style["color"], anchor="mt", stroke_width=2, stroke_fill="black")
+            paint.text((x, top - ruby.size - 8), token.get("ruby", ""), font=ruby, fill=style["color"], anchor="mt", stroke_width=1, stroke_fill="black")
+        left, right = lyric_bounds(base, ruby, groups)
+        edge = max(0, min(1280, round(left + (right - left) * max(0, min(1, progress)))))
+        picture.paste(overlay.crop((0, 0, edge, picture.height)), (0, 0))
     return picture
+
+
+def lyric_bounds(base, ruby, groups):
+    """Return the full horizontal lyric extent used by the sweep mask."""
+    spans = [(x - max(base.getlength(t["text"]), ruby.getlength(t.get("ruby", ""))) / 2 - 3,
+              x + max(base.getlength(t["text"]), ruby.getlength(t.get("ruby", ""))) / 2 + 3) for t, x, _ in groups]
+    return min(a for a, _ in spans), max(b for _, b in spans)
+
+
+def preview_scene(project, position, full_frame=False):
+    """Render the active lyric, approaching line and gap countdown at a playhead."""
+    from PIL import Image, ImageDraw
+    style = subtitle_style(project)
+    picture = Image.new("RGB", (1280, 720 if full_frame else 240), "#17202d")
+    current = next((c for c in project["cues"] if c["start"] <= position < c["end"]), None)
+    upcoming = next((c for c in project["cues"] if c["start"] > position), None)
+    if current:
+        picture.paste(preview(current, project["language"], style, (position - current["start"]) / (current["end"] - current["start"]), full_frame), (0, 0))
+    draw = ImageDraw.Draw(picture)
+    if upcoming and upcoming["start"] - position <= 3:
+        if style["next_line"]:
+            font, _, _ = layout(upcoming, language=project["language"], style={**style, "font_size": 32})
+            draw.text((640, 720 - style["bottom"] if full_frame else 195), cue_text(upcoming), font=font,
+                      fill="#acb9ca", anchor="mt", stroke_width=2, stroke_fill="black")
+        if style["countdown"] and current is None:
+            top = 720 - style["bottom"] - 80 if full_frame else 90
+            draw.text((110, top), str(math.ceil(upcoming["start"] - position)), font=load_font(font_path(project["language"]), 48), fill=style["color"], anchor="mt")
+    return picture
+
+
+def cue_warning(cue):
+    """Describe timing/readability risks that deserve a listening pass."""
+    length = len(cue_text(cue).replace(" ", ""))
+    duration = cue["end"] - cue["start"]
+    return "、".join(label for yes, label in ((duration < .6, "过短"), (length > 45, "长句"), (length / max(duration, .001) > 12, "偏快")) if yes)
+
+
+def shift_cues(project, indices, seconds):
+    """Move selected timings atomically, preserving gaps and invalidating review."""
+    result = copy.deepcopy(project)
+    for index in indices:
+        cue = result["cues"][index]
+        cue.update(start=round(cue["start"] + seconds, 3), end=round(cue["end"] + seconds, 3), reviewed=False)
+    validate(result)
+    return result
+
+
+def export_text(project, path):
+    """Export reviewed ASS, SRT or LRC with original line order and repetitions."""
+    validate(project, reviewed=True)
+    path = Path(path)
+    if path.suffix.lower() == ".ass":
+        return write_ass(project, path)
+    def stamp(seconds):
+        ms = round(seconds * 1000)
+        return f"{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02},{ms%1000:03}"
+    if path.suffix.lower() == ".srt":
+        body = "\n\n".join(f"{i}\n{stamp(c['start'])} --> {stamp(c['end'])}\n{cue_text(c)}" for i, c in enumerate(project["cues"], 1))
+    elif path.suffix.lower() == ".lrc":
+        body = "\n".join(f"[{round(c['start']*100)//6000:02}:{round(c['start']*100)//100%60:02}.{round(c['start']*100)%100:02}]{cue_text(c)}" for c in project["cues"])
+    else:
+        raise ValueError("请选择 ASS、SRT 或 LRC 格式")
+    path.write_text(body + "\n", encoding="utf-8-sig")
 
 
 def ass_text(text):
@@ -173,21 +353,44 @@ def write_ass(project, path):
     """Build positioned ASS events for approved lyrics and ruby readings."""
     validate(project, reviewed=True)
     from PIL import ImageFont
-    family = ImageFont.truetype(str(font_path()), 48).getname()[0]
+    family = ImageFont.truetype(str(font_path(project["language"])), 48).getname()[0]
+    style = subtitle_style(project)
+    rgb = style["color"][1:]
+    color = "&H" + rgb[4:6] + rgb[2:4] + rgb[:2] + "&"
     lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1280", "PlayResY: 720", "WrapStyle: 2", "",
              "[V4+ Styles]", "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
              f"Style: Default,{family},48,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,8,0,0,0,1", "",
              "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
-    for cue in project["cues"]:
-        base, ruby, groups = layout(cue)
+    def event(start, end, text, tags, layer=0):
+        lines.append(f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{{{tags}}}" + ass_text(text))
+    for index, cue in enumerate(project["cues"]):
+        base, ruby, groups = layout(cue, language=project["language"], style=style)
+        left, right = lyric_bounds(base, ruby, groups)
+        milliseconds = round((cue["end"] - cue["start"]) * 1000)
         for token, x, y in groups:
             for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
                 if text:
                     # NOTE: libass sizes the font by line height; Pillow uses em pixels.
                     size = sum(font.getmetrics())
                     top -= font.getbbox(text)[1]
-                    lines.append(f"Dialogue: 0,{ass_time(cue['start'])},{ass_time(cue['end'])},Default,,0,0,0,,"
-                                 + f"{{\\an8\\pos({x:.2f},{top})\\fs{size}}}" + ass_text(text))
+                    tags = f"\\an8\\pos({x:.2f},{top})\\fs{size}"
+                    event(cue["start"], cue["end"], text, tags)
+                    if style["mode"] == "sweep":
+                        sweep = f"\\1c{color}\\clip({int(left)},0,{int(left)},720)\\t(0,{milliseconds},\\clip({int(left)},0,{math.ceil(right)},720))"
+                        event(cue["start"], cue["end"], text, tags + sweep, 1)
+        lead = max(project["cues"][index - 1]["start"] if index else 0, cue["start"] - 3)
+        if style["next_line"] and lead < cue["start"]:
+            font, _, _ = layout(cue, language=project["language"], style={**style, "font_size": 32})
+            top = 720 - style["bottom"] - font.getbbox(cue_text(cue))[1]
+            event(lead, cue["start"], cue_text(cue), f"\\an8\\pos(640,{top})\\fs{sum(font.getmetrics())}\\1c&HCAB9AC&")
+        if style["countdown"]:
+            lead = max(lead, project["cues"][index - 1]["end"] if index else 0)
+            for count in (3, 2, 1):
+                start, end = max(lead, cue["start"] - count), cue["start"] - count + 1
+                if start < end:
+                    font = load_font(font_path(project["language"]), 48)
+                    top = 720 - style["bottom"] - 80 - font.getbbox(str(count))[1]
+                    event(start, end, str(count), f"\\an8\\pos(110,{top})\\fs{sum(font.getmetrics())}\\1c{color}")
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
 
 

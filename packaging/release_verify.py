@@ -111,7 +111,8 @@ def main(args):
                     frequency = numpy.fft.rfftfreq(len(segment), 1 / rate)[numpy.argmax(abs(numpy.fft.rfft(segment)))]
                     assert abs(frequency - 440 * 2 ** (key / 12)) < 3
                 report["checks"].append(f"Offline video export: {mode}, {key:+d} semitones")
-            from biliktv.subtitles import annotate, save_project, export_project
+            from biliktv.subtitles import annotate, save_project, export_project, replace_lyrics, cue_text
+            from biliktv.subtitle_timeline import WaveAudio, waveform
             from biliktv.lyrics_api import default_config, save_config, load_config
             from biliktv.subtitle_editor import SubtitleEditor
             from biliktv.transcribe import prepare_model
@@ -122,9 +123,22 @@ def main(args):
             assert any(token["ruby"] for token in tokens)
             audio = work / "audio.wav"
             runner.ffmpeg("-i", source, "-vn", "-ac", "1", "-ar", "22050", audio)
+            (work / "review.wav").write_bytes(audio.read_bytes())
+            assert waveform(audio)
+            transport = WaveAudio(audio)
+            try:
+                assert abs(transport.duration() - 3) < .1
+                transport.play(.5, 1)
+                transport.pause()
+                assert .5 <= transport.position() <= 1
+            finally:
+                transport.close()
             project = {"version": 1, "title": "Subtitle verification", "language": "ja", "duration": 3.0,
                        "key": 0, "video": source.name, "audio": audio.name, "reference": None,
+                       "subtitle_style": {"mode": "sweep", "next_line": True, "countdown": True},
                        "cues": [{"start": 0.5, "end": 2.5, "tokens": tokens, "reviewed": True}]}
+            reflowed, _ = replace_lyrics(project, "未来へ\n歌おう")
+            assert [cue_text(cue) for cue in reflowed["cues"]] == ["未来へ", "歌おう"]
             project_path = work / "subtitles.json"
             save_project(project_path, project)
             subtitle_video = export_project(project_path, runner)
@@ -135,6 +149,12 @@ def main(args):
             editor = SubtitleEditor(gui, project_path)
             editor.withdraw()
             gui.update()
+            main_status = gui.status.get()
+            gui.background(lambda: "Retrieval completed", editor.status.set, owner=editor)
+            gui.worker.join(2)
+            gui.drain()
+            assert editor.status.get() == "Retrieval completed" and gui.status.get() == main_status
+            assert not gui.busy and gui.task_owner is None
             assert editor.reviewed.get()
             editor.text.set("{未来|あした}へ")
             assert not editor.reviewed.get()
@@ -148,6 +168,7 @@ def main(args):
             assert load_config(config_path) == config
             assert b"release-verification-not-a-real-key" not in config_path.read_bytes()
             report["checks"].append("Offline ruby dictionary, subtitle editor, ASS burn-in and encrypted API settings")
+            report["checks"].append("Waveform, native audio transport, reference line breaks, sweep style and editor-scoped retrieval status")
             if options.full:
                 draft = work / "transcribed.json"
                 runner.run(transcription_command(audio, draft, "turbo", "ja"), env=media_environment())
