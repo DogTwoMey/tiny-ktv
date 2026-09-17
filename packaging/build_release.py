@@ -158,6 +158,7 @@ def main():
     (model_dest / "manifest.json").write_text(json.dumps(model_manifest, indent=2), encoding="utf-8")
     (model_dest / "whisper").mkdir()
     shutil.copy2(ROOT / ".models/whisper/large-v3-turbo.pt", model_dest / "whisper/large-v3-turbo.pt")
+    copy_tree(ROOT / ".models/kana-asr", model_dest / "kana-asr")
     print("[5/7] Include license notices, source snapshots and provenance", flush=True)
     for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.lock", "SUBTITLES.md", "SUBTITLE_REQUIREMENTS.md"):
         shutil.copy2(ROOT / file, bundle / file)

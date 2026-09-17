@@ -2,12 +2,71 @@
 import copy
 import json
 import math
+from statistics import median
 from pathlib import Path
 import sys
 import tempfile
 import time
 from .runtime import Runner, alignment_command, media_environment, separator_command
 from .subtitles import annotate, cue_text, load_project, save_project, validate
+
+ALIGN_OPTIONS = {"original_split": True, "token_step": 400, "verbose": None, "vad": False,
+                 "q_levels": 100, "k_size": 3, "remove_instant_words": False}
+
+
+def timing_quality(words):
+    """Flag unreliable boundaries and isolated timings for manual listening."""
+    words = [w for w in words if any(c.isalnum() for c in w["word"])]
+    probability = sum(w.get("probability", 0) for w in words) / max(1, len(words))
+    lengths = [w["end"] - w["start"] for w in words]
+    typical = median([t for t in lengths if t > 0] or [0])
+    gap_limit = max(3, 6 * typical)
+    # NOTE: Long sustained notes can also trigger a listening hint.
+    uncertain = (not words or probability < .35 or lengths[0] <= 0 or lengths[-1] <= 0
+                 or sum(t <= 0 for t in lengths) / len(words) > .25
+                 or max(lengths) > gap_limit
+                 or any(b["start"] - a["end"] > gap_limit for a, b in zip(words, words[1:])))
+    return {"uncertain": bool(uncertain), "probability": round(float(probability), 3)}
+
+
+def repair_trailing_outliers(model, source, segments, language):
+    """Recheck a low-confidence final word stranded across a long instrumental gap."""
+    import whisper
+    result, repairs, audio = copy.deepcopy(segments), 0, None
+    for segment in result:
+        words = [w for w in segment.get("words", []) if any(c.isalnum() for c in w["word"])]
+        if len(words) < 3:
+            continue
+        previous, last = words[-2:]
+        typical = median(max(0, w["end"] - w["start"]) for w in words[:-1])
+        if last.get("probability", 0) >= .35 or last["start"] - previous["end"] <= max(3, 6 * typical):
+            continue
+        if audio is None:
+            audio = whisper.load_audio(str(source))
+        start, end = max(0, segment["start"] - .5), min(last["start"], previous["end"] + 2)
+        retry = model.align(audio[int(start * 16000):int(end * 16000)], segment["text"],
+                            language=language, **ALIGN_OPTIONS)
+        if retry is None:
+            continue
+        candidates = [w for s in retry.to_dict()["segments"] for w in s.get("words", [])
+                      if any(c.isalnum() for c in w["word"])]
+        if not candidates or "".join(w["word"] for w in candidates).split() != "".join(w["word"] for w in words).split():
+            continue
+        candidate = candidates[-1]
+        a, b = max(previous["end"], candidate["start"] + start), candidate["end"] + start
+        if (candidate.get("probability", 0) < .5 or candidate.get("probability", 0) < last.get("probability", 0) + .2
+                or not previous["end"] - .25 <= candidate["start"] + start <= previous["end"] + .5
+                or not a < b < end - .1):
+            continue
+        old_end = last["end"]
+        last.update(candidate, start=round(a, 3), end=round(b, 3))
+        # Move attached punctuation with the repaired final word.
+        for word in segment.get("words", []):
+            if word is not last and word["start"] >= old_end and not any(c.isalnum() for c in word["word"]):
+                word.update(start=round(b, 3), end=round(b, 3))
+        segment["end"] = round(b, 3)
+        repairs += 1
+    return result, repairs
 
 
 def reference_project(project, text):
@@ -38,11 +97,8 @@ def apply_alignment(project, segments):
         start, end = float(segment["start"]), float(segment["end"])
         if not math.isfinite(start) or not math.isfinite(end) or end - start < .02:
             raise ValueError("部分歌词未能定位到音频，请核对版本或使用听一遍打点")
-        words = [w for w in segment.get("words", []) if any(c.isalnum() for c in w["word"])]
-        probability = sum(w.get("probability", 0) for w in words) / max(1, len(words))
-        uncertain = bool(words) and (probability < .35 or sum(w["end"] <= w["start"] for w in words) / len(words) > .25)
         cue.update(start=round(start, 3), end=round(min(end, project["duration"]), 3), reviewed=False,
-                   alignment={"uncertain": bool(uncertain), "probability": round(float(probability), 3)})
+                   alignment=timing_quality(segment.get("words", [])))
     validate(result)
     return result
 
@@ -58,14 +114,15 @@ def align_audio(source, project_path, target):
     model = stable_whisper.load_model(str(model_path), device=device)
     started = time.perf_counter()
     aligned = model.align(str(source), "\n".join(cue_text(c) for c in project["cues"]),
-                          language=project["language"], original_split=True, token_step=400,
-                          verbose=None, vad=False, q_levels=100, k_size=3, remove_instant_words=False)
+                          language=project["language"], **ALIGN_OPTIONS)
     if aligned is None:
         raise ValueError("音频与歌词对齐失败，请核对版本或使用听一遍打点")
-    result = apply_alignment(project, aligned.to_dict()["segments"])
+    segments, repairs = repair_trailing_outliers(model, source, aligned.to_dict()["segments"], project["language"])
+    result = apply_alignment(project, segments)
     result["alignment"] = {"method": "stable-ts", "version": stable_whisper.__version__, "model": "turbo",
                            "model_sha256": digest, "device": device.type, "fallback_reason": fallback,
                            "token_step": 400, "q_levels": 100, "k_size": 3,
+                           "tail_repairs": repairs,
                            "seconds": round(time.perf_counter() - started, 3)}
     save_project(target, result)
 

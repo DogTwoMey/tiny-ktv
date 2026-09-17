@@ -36,5 +36,8 @@ if __name__ == "__main__":
     elif action == "align":
         from biliktv.alignment import main
         main(sys.argv[2:])
+    elif action == "kana-check":
+        from biliktv.kana_check import check_audio
+        check_audio(*sys.argv[2:])
     else:
         raise ValueError("Unknown release entry point")

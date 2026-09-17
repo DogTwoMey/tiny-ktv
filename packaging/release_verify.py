@@ -7,6 +7,48 @@ import sys
 import traceback
 
 
+def verify_chinese_timing(fixture, work, runner, device):
+    """Check Mandarin onset/offset accuracy, repetition and shifted audio."""
+    import numpy as np
+    import soundfile as sf
+    from biliktv.runtime import transcription_command, alignment_command, media_environment
+    from biliktv.alignment import reference_project
+    from biliktv.subtitles import cue_text, save_project, load_project
+    lines = ["晨光照在窗前，我们一起唱歌。", "晚风吹过山岗，明天又是晴天。", "晨光照在窗前，我们一起唱歌。"]
+    expected = [(2.111, 5.359), (14.146, 17.469), (32.111, 35.359)]
+    source, target = work / "zh-request.json", work / "zh-result.json"
+    runner.run(transcription_command(fixture, target, "turbo", "zh"), env=media_environment())
+    draft = json.loads(target.read_text(encoding="utf-8"))
+    normalize = lambda text: "".join(c for c in text if c.isalnum())
+    assert draft["language"] == "zh" and draft["generator"]["device"] == device
+    assert [normalize(cue_text(c)) for c in draft["cues"]] == [normalize(line) for line in lines]
+    def error(cues, offset=0):
+        assert len(cues) == 3
+        return max(abs(c[key] - time - offset) for c, span in zip(cues, expected)
+                   for key, time in zip(("start", "end"), span))
+    asr_error = error(draft["cues"])
+    assert asr_error < .35, f"Mandarin ASR boundary error: {asr_error}"
+    project = dict(draft, version=1, title="中文时间验证", duration=40, key=0,
+                   video="video.mp4", audio="audio.wav", reference=None)
+    project = reference_project(project, "\n".join(lines))
+    save_project(source, project)
+    runner.run(alignment_command(fixture, source, target), env=media_environment())
+    aligned = load_project(target)
+    aligned_error = error(aligned["cues"])
+    assert aligned_error < .35, f"Mandarin alignment boundary error: {aligned_error}"
+    samples, rate = sf.read(fixture)
+    shifted_audio = work / "zh-shifted.wav"
+    sf.write(shifted_audio, np.concatenate([np.zeros(rate), samples]), rate)
+    project["duration"] += 1
+    save_project(source, project)
+    runner.run(alignment_command(shifted_audio, source, target), env=media_environment())
+    shifted = load_project(target)
+    shifted_error = error(shifted["cues"], offset=1)
+    assert shifted_error < .35, f"Shifted Mandarin boundary error: {shifted_error}"
+    return {"device": device, "asr_max_error": round(asr_error, 3),
+            "alignment_max_error": round(aligned_error, 3), "shifted_max_error": round(shifted_error, 3)}
+
+
 def main(args):
     parser = argparse.ArgumentParser()
     parser.add_argument("--report", required=True)
@@ -207,6 +249,26 @@ def main(args):
                 assert tap.apply(alignment_project)["cues"][1]["end"] == 9
                 report["alignment_inference"] = aligned["alignment"]
                 report["checks"].append("Offline forced alignment: known speech, leading silence, one-second audio shift and one-play timing")
+                report["chinese_timing"] = verify_chinese_timing(
+                    ROOT / "runtime/app/fixtures/alignment-zh.wav", work, runner, device.type)
+                report["checks"].append("Mandarin ASR and alignment: intro, instrumental gap, repeated line after 30 seconds and shifted audio")
+                from biliktv.kana_check import check_project
+                kana_work = work / "kana"
+                kana_work.mkdir()
+                import shutil
+                kana_audio = ROOT / "runtime/app/fixtures/kana.wav"
+                shutil.copy2(kana_audio, kana_work / "vocals.wav")
+                kana_duration = soundfile.info(kana_audio).duration
+                kana_project = dict(project, language="ja", duration=kana_duration,
+                    cues=[{"start": 0, "end": kana_duration, "tokens": [{"text": "未来", "ruby": "みらい"},
+                           {"text": "へ進もう", "ruby": "へすすもう"}], "reviewed": True}])
+                checked = check_project(kana_project, kana_work, runner)
+                cue = checked["cues"][0]
+                assert cue["kana_check"]["heard"].startswith("あした")
+                assert cue["tokens"] == kana_project["cues"][0]["tokens"] and not cue["reviewed"]
+                assert checked["kana_model"]["device"] == device.type
+                report["kana_inference"] = checked["kana_model"]
+                report["checks"].append("Offline acoustic kana: special reading evidence with original ruby preserved")
         report["ok"] = True
     except Exception as error:
         report["error"] = str(error)

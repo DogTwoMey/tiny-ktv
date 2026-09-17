@@ -99,6 +99,44 @@ def test_native_wave_transport_and_peaks(tmp_path):
     assert not audio.opened
 
 
+@pytest.mark.parametrize("full_frame", [False, True])
+def test_upcoming_line_preview_keeps_custom_ruby(full_frame):
+    import numpy as np
+    project = sample()
+    project["language"] = "ja"
+    project["subtitle_style"]["countdown"] = False
+    project["cues"][1]["tokens"] = [{"text": "未来", "ruby": "あした"}, {"text": "へ", "ruby": ""}]
+    with_ruby = np.asarray(preview_scene(project, 4.5, full_frame=full_frame))
+    project["cues"][1]["tokens"][0]["ruby"] = ""
+    without_ruby = np.asarray(preview_scene(project, 4.5, full_frame=full_frame))
+    top = 610 if full_frame else 195
+    assert (with_ruby[top - 26:top - 6] != without_ruby[top - 26:top - 6]).any()
+
+
+def test_upcoming_line_ass_and_burn_in_keep_ruby(tmp_path, monkeypatch):
+    import av
+    import numpy as np
+    from biliktv.runtime import Runner
+    project = sample()
+    project["language"] = "ja"
+    project["subtitle_style"]["countdown"] = False
+    project["cues"][1]["tokens"] = [{"text": "未来", "ruby": "あした"}, {"text": "へ", "ruby": ""}]
+    path = tmp_path / "ruby.ass"
+    write_ass(project, path)
+    events = [line.split(",", 9) for line in path.read_text(encoding="utf-8-sig").splitlines() if line.startswith("Dialogue:")]
+    upcoming = [e[9] for e in events if e[1] == "0:00:02.00" and e[2] == "0:00:05.00"]
+    assert any(text.endswith("あした") for text in upcoming)
+    assert not any("\\t(" in text for text in upcoming)
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "ruby.mp4"
+    Runner().ffmpeg("-f", "lavfi", "-i", "color=c=black:size=640x360:rate=2:duration=6",
+                    "-vf", "subtitles=ruby.ass", "-c:v", "libx264", output)
+    with av.open(str(output)) as video:
+        frames = [frame.to_ndarray(format="rgb24") for frame in video.decode(video=0)]
+    assert np.count_nonzero(frames[9][291:303].max(axis=2) > 100) > 20
+    assert np.count_nonzero(frames[10][291:303].max(axis=2) > 100) == 0
+
+
 def test_ass_sweep_really_changes_exported_pixels(tmp_path, monkeypatch):
     import av
     import numpy as np

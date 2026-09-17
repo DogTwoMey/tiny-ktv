@@ -4,6 +4,41 @@ from biliktv.alignment import apply_alignment, reference_project
 from biliktv.one_play import TapTiming
 
 
+def test_timing_quality_catches_gaps_and_missing_boundaries_despite_good_average():
+    from biliktv.alignment import timing_quality
+    words = [{"word": c, "start": i, "end": i + .4, "probability": .9} for i, c in enumerate("春风来")]
+    assert not timing_quality(words)["uncertain"]
+    words[-1].update(start=14, end=14.4, probability=.1)
+    assert timing_quality(words)["probability"] > .35
+    assert timing_quality(words)["uncertain"]
+    words[-1].update(start=2, end=2, probability=.9)
+    assert timing_quality(words)["uncertain"]
+    assert timing_quality([])["uncertain"]
+
+
+@pytest.mark.parametrize("retry_probability,repairs", [(.95, 1), (.2, 0)])
+def test_tail_repair_requires_local_acoustic_support(monkeypatch, retry_probability, repairs):
+    import numpy as np
+    import whisper
+    from types import SimpleNamespace
+    from biliktv.alignment import repair_trailing_outliers
+    words = [{"word": c, "start": a, "end": b, "probability": p}
+             for c, a, b, p in [("春", 1, 1.4, .9), ("风", 1.4, 1.8, .9), ("来", 14, 14.4, .1)]]
+    segments = [{"text": "春风来", "start": 1, "end": 14.4, "words": words}]
+    before = copy.deepcopy(segments)
+    monkeypatch.setattr(whisper, "load_audio", lambda _: np.zeros(16000 * 20))
+    def align(audio, text, **options):
+        assert len(audio) == int((3.8 - .5) * 16000)
+        assert text == "春风来" and options["language"] == "zh"
+        retry = copy.deepcopy(segments)
+        retry[0]["words"][-1].update(start=1.3, end=1.7, probability=retry_probability)
+        return SimpleNamespace(to_dict=lambda: {"segments": retry})
+    result, count = repair_trailing_outliers(SimpleNamespace(align=align), "fixture.wav", segments, "zh")
+    assert count == repairs and segments == before
+    assert result[0]["words"][:2] == words[:2]
+    assert result[0]["end"] == (2.2 if repairs else 14.4)
+
+
 def project():
     return {"version": 1, "title": "Alignment", "language": "zh", "duration": 15,
             "key": 0, "video": "video.mp4", "audio": "audio.wav", "reference": None,

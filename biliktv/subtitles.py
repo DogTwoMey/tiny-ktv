@@ -87,6 +87,13 @@ def validate(project, reviewed=False):
             probability = alignment.get("probability")
             if type(probability) not in (int, float) or not math.isfinite(probability) or not 0 <= probability <= 1:
                 raise ValueError("字幕对齐置信度无效")
+        reading = cue.get("kana_check")
+        if reading is not None:
+            if not isinstance(reading, dict) or reading.get("status") not in ("match", "difference", "empty", "unsupported", "long", "unreliable"):
+                raise ValueError("假名检查记录无效")
+            for key in ("signature", "confirmed_signature", "expected", "heard"):
+                if not isinstance(reading.get(key, ""), str) or len(reading.get(key, "")) > 2000:
+                    raise ValueError("假名检查记录过长或格式无效")
         if reviewed and cue.get("reviewed") is not True:
             raise ValueError("请逐行审核字幕、注音及时间后再导出")
     if reviewed and not cues:
@@ -301,9 +308,14 @@ def preview_scene(project, position, full_frame=False):
     draw = ImageDraw.Draw(picture)
     if upcoming and upcoming["start"] - position <= 3:
         if style["next_line"]:
-            font, _, _ = layout(upcoming, language=project["language"], style={**style, "font_size": 32})
-            draw.text((640, 720 - style["bottom"] if full_frame else 195), cue_text(upcoming), font=font,
-                      fill="#acb9ca", anchor="mt", stroke_width=2, stroke_fill="black")
+            base, ruby, groups = layout(upcoming, language=project["language"],
+                                        style={**style, "font_size": 32, "next_line": False})
+            for token, x, y in groups:
+                top = y if full_frame else 195
+                draw.text((x, top), token["text"], font=base,
+                          fill="#acb9ca", anchor="mt", stroke_width=2, stroke_fill="black")
+                draw.text((x, top - ruby.size - 8), token.get("ruby", ""), font=ruby,
+                          fill="#acb9ca", anchor="mt", stroke_width=1, stroke_fill="black")
         if style["countdown"] and current is None:
             top = 720 - style["bottom"] - 80 if full_frame else 90
             draw.text((110, top), str(math.ceil(upcoming["start"] - position)), font=load_font(font_path(project["language"]), 48), fill=style["color"], anchor="mt")
@@ -312,9 +324,11 @@ def preview_scene(project, position, full_frame=False):
 
 def cue_warning(cue):
     """Describe timing/readability risks that deserve a listening pass."""
+    from .kana_check import check_status
     length = len(cue_text(cue).replace(" ", ""))
     duration = cue["end"] - cue["start"]
     return "、".join(label for yes, label in (((cue.get("alignment") or {}).get("uncertain"), "对齐待核"),
+                       (bool(cue.get("kana_check")) and check_status(cue) != "读音已听审", "读音待核"),
                        (duration < .6, "过短"), (length > 45, "长句"), (length / max(duration, .001) > 12, "偏快")) if yes)
 
 
@@ -389,9 +403,13 @@ def write_ass(project, path):
                         event(cue["start"], cue["end"], text, tags + sweep, 1)
         lead = max(project["cues"][index - 1]["start"] if index else 0, cue["start"] - 3)
         if style["next_line"] and lead < cue["start"]:
-            font, _, _ = layout(cue, language=project["language"], style={**style, "font_size": 32})
-            top = 720 - style["bottom"] - font.getbbox(cue_text(cue))[1]
-            event(lead, cue["start"], cue_text(cue), f"\\an8\\pos(640,{top})\\fs{sum(font.getmetrics())}\\1c&HCAB9AC&")
+            base, ruby, groups = layout(cue, language=project["language"],
+                                        style={**style, "font_size": 32, "next_line": False})
+            for token, x, y in groups:
+                for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
+                    if text:
+                        top -= font.getbbox(text)[1]
+                        event(lead, cue["start"], text, f"\\an8\\pos({x:.2f},{top})\\fs{sum(font.getmetrics())}\\1c&HCAB9AC&")
         if style["countdown"]:
             lead = max(lead, project["cues"][index - 1]["end"] if index else 0)
             for count in (3, 2, 1):

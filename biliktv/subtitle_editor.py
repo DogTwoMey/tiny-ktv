@@ -115,7 +115,7 @@ class SubtitleEditor(tk.Toplevel):
         self.notebook.add(editing, text="校时与审核")
         self.notebook.add(reference_tab, text="歌词母本")
         self.notebook.add(display_tab, text="画面样式")
-        self.notebook.bind("<<NotebookTabChanged>>", lambda _: self.playback_preview(self.timeline.position))
+        self.notebook.bind("<<NotebookTabChanged>>", self.tab_changed)
         panel = editing
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(2, weight=1, minsize=60)
@@ -213,6 +213,10 @@ class SubtitleEditor(tk.Toplevel):
         self.sources.bind("<Double-1>", self.open_source)
         ttk.Button(reference, text="浏览器查看完整检索结果与来源", command=self.open_reference).pack(anchor="w")
         self.refresh_sources()
+        from .kana_review import KanaReview
+        self.kana_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.kana_tab, text="假名校对")
+        self.kana_review = KanaReview(self, self.kana_tab)
         self.refresh()
         for shortcut, action in (("<Control-s>", self.save), ("<Control-z>", self.undo),
                                  ("<Control-Shift-Z>", self.redo), ("<Control-space>", self.timeline.toggle),
@@ -223,6 +227,14 @@ class SubtitleEditor(tk.Toplevel):
         self.autosave_timer = self.after(15000, self.autosave)
 
     # region Timing and display
+    def tab_changed(self, _=None):
+        """Refresh acoustic evidence after edits elsewhere in the workbench."""
+        if not hasattr(self, "kana_review") or self.app.busy:
+            return
+        if self.notebook.select() == str(self.kana_tab) and self.guard_commit():
+            self.kana_review.refresh()
+        self.playback_preview(self.timeline.position)
+
     def build_style_controls(self, panel):
         """Expose persisted KTV presets without changing timing approvals."""
         style = subtitle_style(self.project)
@@ -504,7 +516,7 @@ class SubtitleEditor(tk.Toplevel):
     def guard_commit(self):
         """Report invalid edits without discarding the user's current input."""
         if self.aligning:
-            self.status.set("正在对齐音频；可取消任务后继续编辑。")
+            self.status.set("正在处理音频；可取消任务后继续编辑。")
             return False
         try:
             self.commit()
@@ -560,6 +572,8 @@ class SubtitleEditor(tk.Toplevel):
             self.text.set("")
             self.playback_preview(self.timeline.position)
         self.update_progress()
+        if hasattr(self, "kana_review"):
+            self.kana_review.refresh()
 
     def show_preview(self):
         """Display ruby positioning for the currently edited sentence."""
@@ -804,6 +818,31 @@ class SubtitleEditor(tk.Toplevel):
         """Retain existing text and ruby while rebuilding timestamps from vocals."""
         if not self.app.busy and self.guard_commit():
             self.start_alignment(copy.deepcopy(self.project), "alignment")
+
+    def check_kana(self):
+        """Add local acoustic reading evidence while preserving existing ruby."""
+        from .kana_check import check_project
+        if self.app.busy or not self.guard_commit():
+            return
+        if self.project["language"] != "ja" or not self.project["cues"]:
+            self.status.set("请先载入已分句、已对轴的日语字幕。")
+            return
+        self.timeline.stop()
+        self.aligning = True
+        candidate = copy.deepcopy(self.project)
+        self.app.runner = Runner()
+        runner, folder = self.app.runner, self.path.parent
+        self.status.set("正在准备本地音频假名校对…")
+        def completed(result):
+            try:
+                self.apply_timing(result, "kana-check")
+                self.kana_review.refresh()
+                self.notebook.select(self.kana_tab)
+                self.status.set("假名校对结果已保存，请逐句查看差异并试听；已有读音保留，可在此页修正。")
+            except (ValueError, OSError, RuntimeError):
+                self.status.set("假名校对结果保存失败，请检查工程目录权限和磁盘空间后重试。")
+        self.app.background(lambda: check_project(candidate, folder, runner, lambda text: self.app.events.put(("status", text))),
+                            completed, owner=self)
 
     def start_alignment(self, candidate, reason):
         """Run cancellable local inference without sharing the editable draft."""

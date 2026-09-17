@@ -319,6 +319,68 @@ def test_batch_review_selection_cancel_and_edits(tmp_path, monkeypatch, editor_a
         editor.destroy()
 
 
+def test_kana_review_edits_and_confirms_without_approving_timing(tmp_path, editor_app):
+    from biliktv.subtitle_editor import SubtitleEditor
+    from biliktv.kana_check import reading_report, check_status
+    data = project()
+    data["cues"][0]["tokens"][0]["ruby"] = "みらい"
+    data["cues"][0]["kana_check"] = reading_report(data["cues"][0], "あしたへ")
+    path = tmp_path / "subtitles.json"
+    save_project(path, data)
+    editor = SubtitleEditor(editor_app, path)
+    editor.withdraw()
+    try:
+        editor_app.update()
+        panel = editor.kana_review
+        panel.refresh()
+        panel.heard.tag_add("sel", "1.0", "1.3")
+        panel.adopt()
+        assert panel.reading.get() == "あした"
+        panel.apply()
+        editor_app.update()
+        cue = editor.project["cues"][0]
+        assert cue["tokens"][0]["ruby"] == "あした"
+        assert cue["reviewed"] is False
+        assert check_status(cue) == "需重新检查"
+        panel.confirm()
+        assert check_status(load_project(path)["cues"][0]) == "读音已听审"
+        assert editor.project["cues"][0]["reviewed"] is False
+        editor.undo()
+        editor_app.update()
+        panel.refresh()
+        assert check_status(editor.project["cues"][0]) == "需重新检查"
+    finally:
+        editor.destroy()
+
+
+def test_kana_task_scopes_progress_saves_backup_and_restores_controls(tmp_path, monkeypatch, editor_app):
+    from biliktv.subtitle_editor import SubtitleEditor
+    from biliktv.kana_check import reading_report
+    path = tmp_path / "subtitles.json"
+    data = project()
+    save_project(path, data)
+    editor = SubtitleEditor(editor_app, path)
+    editor.withdraw()
+    try:
+        editor_app.update()
+        def checked(candidate, *args):
+            candidate["cues"][0]["kana_check"] = reading_report(candidate["cues"][0], "あしたへ")
+            return candidate
+        monkeypatch.setattr("biliktv.kana_check.check_project", checked)
+        editor.check_kana()
+        assert editor_app.task_owner is editor
+        editor_app.worker.join(3)
+        editor_app.drain()
+        editor_app.update()
+        assert not editor.aligning and not editor_app.busy
+        assert "kana_check" in load_project(path)["cues"][0]
+        assert len(list(tmp_path.glob("*.before-kana-check-*.json"))) == 1
+        assert str(editor.notebook.select()) == str(editor.kana_tab)
+        assert editor.kana_review.token.instate(["readonly"])
+    finally:
+        editor.destroy()
+
+
 def replacement_project():
     data = project()
     data["language"] = "zh"
@@ -512,7 +574,7 @@ def test_workbench_history_timing_and_recovery(tmp_path, monkeypatch, editor_app
     editor.withdraw()
     try:
         editor_app.update()
-        assert len(editor.notebook.tabs()) == 3
+        assert len(editor.notebook.tabs()) == 4
         editor.tree.selection_set(("0", "1"))
         editor.merge()
         editor_app.update()
