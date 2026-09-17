@@ -1,10 +1,11 @@
 import os
 import re
-import sys
 import tempfile
 import uuid
+import json
+import shutil
 from pathlib import Path
-from .runtime import DATA_ROOT, PACKAGED, Runner, media_environment, separator_command
+from .runtime import DATA_ROOT, PACKAGED, Runner, media_environment, separator_command, transcription_command
 
 MODES = {"all": "消除全部人声", "male": "仅消除男声（实验性）", "female": "仅消除女声（实验性）", "none": "保留人声"}
 PITCH_MIN, PITCH_MAX = -6, 6
@@ -27,20 +28,30 @@ def safe_name(name):
     return name
 
 
-def render(video, audio, output, key, runner):
+def render(video, audio, output, key, runner, subtitles=None):
     import av
     with av.open(str(video)) as container:
         stream = container.streams.video[0]
         duration = float(stream.duration * stream.time_base) if stream.duration is not None else (container.duration or 0) / 1_000_000
+        if subtitles and stream.codec_context.color_trc in (16, 18):
+            raise ValueError("当前字幕烧录支持 SDR 视频；请先将 HDR 源转换为 SDR 后再导出")
     if duration <= 0:
         raise ValueError("无法确定视频时长")
     output = Path(output)
     if output.exists():
         raise FileExistsError("输出文件已存在，请选择其他文件名")
     part = output.with_name(f".{output.stem}-{uuid.uuid4().hex}.part{output.suffix}")
+    video_args = ["-c:v", "copy"]
+    if subtitles:
+        # Escape both FFmpeg filter parsing layers, including Windows drive colons.
+        escaped = str(Path(subtitles).resolve()).replace("\\", "/")
+        for char in ("\\", "'", ":"):
+            escaped = escaped.replace(char, "\\" + char)
+        escaped = escaped.replace("\\", "\\\\").replace("'", "\\'").replace(",", "\\,").replace(";", "\\;").replace("[", "\\[").replace("]", "\\]")
+        video_args = ["-vf", "ass=filename=" + escaped, "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"]
     try:
         runner.ffmpeg("-i", video, "-i", audio, "-map", "0:v:0", "-map", "1:a:0",
-            "-map_metadata", "0", "-c:v", "copy", "-af", f"aresample=44100,{pitch_filter(key)},apad",
+            "-map_metadata", "0", *video_args, "-af", f"aresample=44100,{pitch_filter(key)},apad",
             "-c:a", "aac", "-b:a", "320k", "-ar", "44100", "-t", f"{duration:.9f}", "-movflags", "+faststart", part)
         runner.check()
         # On Windows rename fails if another job has created the target meanwhile.
@@ -54,7 +65,7 @@ def render(video, audio, output, key, runner):
         part.unlink(missing_ok=True)
 
 
-def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, local_video=None):
+def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, local_video=None, subtitle_options=None):
     runner = runner or Runner()
     pitch_filter(key)
     if mode not in MODES:
@@ -86,12 +97,42 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
         wav = work / "source.wav"
         runner.ffmpeg("-i", audio, "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_f32le", wav)
         processed = wav
-        if mode != "none":
+        if mode != "none" or subtitle_options:
             progress("正在使用内置模型分离人声…" if PACKAGED else "正在本地分离人声；首次运行可能需要下载模型…")
-            runner.run(separator_command(wav, work, mode), env=media_environment())
-            processed = work / "processed.wav"
+            runner.run(separator_command(wav, work, mode if mode != "none" else "all"), env=media_environment())
+            processed = work / "processed.wav" if mode != "none" else wav
             if not processed.exists():
                 raise RuntimeError("分离器未生成所需音轨")
+        if subtitle_options:
+            from .subtitles import save_project
+            import av
+            progress("本地生成字幕草稿；首次使用需下载 Whisper 模型（turbo 约 1.6 GB）…")
+            draft = work / "draft.json"
+            runner.run(transcription_command(work / "vocals.wav", draft, subtitle_options["model"], subtitle_options["language"]), env=media_environment())
+            result = json.loads(draft.read_text(encoding="utf-8"))
+            with av.open(str(video)) as container:
+                stream = container.streams.video[0]
+                duration = float(stream.duration * stream.time_base) if stream.duration is not None else (container.duration or 0) / 1_000_000
+            for cue in result["cues"]:
+                cue["end"] = min(cue["end"], duration)
+            result["cues"] = [cue for cue in result["cues"] if cue["start"] < cue["end"]]
+            folder = output_dir / (safe_name(title) + "_subtitles_" + uuid.uuid4().hex[:8])
+            folder.mkdir()
+            try:
+                # Keep self-contained media for review and future exports after temporary cleanup.
+                shutil.copy2(video, folder / ("video" + Path(video).suffix))
+                shutil.copy2(processed, folder / "audio.wav")
+                runner.ffmpeg("-i", wav, "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", folder / "review.wav")
+                runner.check()
+                result.update(version=1, title=title, duration=duration, key=key,
+                              video="video" + Path(video).suffix, audio="audio.wav", reference=None)
+                path = folder / "subtitles.json"
+                save_project(path, result)
+                progress("字幕草稿已保存，请在编辑器中审核后导出")
+                return path
+            except BaseException:
+                shutil.rmtree(folder)
+                raise
         progress(f"升降调 {key:+d} 半音并合成原画视频…")
         output = output_dir / (safe_name(title) + f"_P{page}_{mode}_{key:+d}key_{uuid.uuid4().hex[:8]}.mp4")
         return render(video, processed, output, key, runner)

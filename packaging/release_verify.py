@@ -16,7 +16,7 @@ def main(args):
     report = {"ok": False, "checks": [], "offline": options.offline}
     destination = Path(options.report)
     try:
-        from biliktv.runtime import ROOT, DATA_ROOT, Bridge, Runner, ffmpeg_path
+        from biliktv.runtime import ROOT, DATA_ROOT, Bridge, Runner, ffmpeg_path, transcription_command, media_environment
         assert sys.flags.isolated, "Python must run isolated"
         assert Path(sys.base_prefix).resolve() == (ROOT / "runtime/python").resolve()
         for value in sys.path:
@@ -111,6 +111,51 @@ def main(args):
                     frequency = numpy.fft.rfftfreq(len(segment), 1 / rate)[numpy.argmax(abs(numpy.fft.rfft(segment)))]
                     assert abs(frequency - 440 * 2 ** (key / 12)) < 3
                 report["checks"].append(f"Offline video export: {mode}, {key:+d} semitones")
+            from biliktv.subtitles import annotate, save_project, export_project
+            from biliktv.lyrics_api import default_config, save_config, load_config
+            from biliktv.subtitle_editor import SubtitleEditor
+            from biliktv.transcribe import prepare_model
+            model_path, model_hash = prepare_model("turbo")
+            assert model_path.is_relative_to(ROOT), "Whisper must be bundled"
+            report["whisper_model_sha256"] = model_hash
+            tokens = annotate("未来へ歌おう", "ja")
+            assert any(token["ruby"] for token in tokens)
+            audio = work / "audio.wav"
+            runner.ffmpeg("-i", source, "-vn", "-ac", "1", "-ar", "22050", audio)
+            project = {"version": 1, "title": "Subtitle verification", "language": "ja", "duration": 3.0,
+                       "key": 0, "video": source.name, "audio": audio.name, "reference": None,
+                       "cues": [{"start": 0.5, "end": 2.5, "tokens": tokens, "reviewed": True}]}
+            project_path = work / "subtitles.json"
+            save_project(project_path, project)
+            subtitle_video = export_project(project_path, runner)
+            with av.open(str(subtitle_video)) as media:
+                assert media.streams.video[0].width == 320
+            gui = App()
+            gui.withdraw()
+            editor = SubtitleEditor(gui, project_path)
+            editor.withdraw()
+            gui.update()
+            assert editor.reviewed.get()
+            editor.text.set("{未来|あした}へ")
+            assert not editor.reviewed.get()
+            assert editor.save()
+            editor.destroy()
+            gui.destroy()
+            config = default_config()
+            config["providers"]["Qwen"]["api-token"] = "release-verification-not-a-real-key"
+            config_path = work / "lyrics-api.dat"
+            save_config(config, config_path)
+            assert load_config(config_path) == config
+            assert b"release-verification-not-a-real-key" not in config_path.read_bytes()
+            report["checks"].append("Offline ruby dictionary, subtitle editor, ASS burn-in and encrypted API settings")
+            if options.full:
+                draft = work / "transcribed.json"
+                runner.run(transcription_command(audio, draft, "turbo", "ja"), env=media_environment())
+                receipt = json.loads(draft.read_text(encoding="utf-8"))
+                assert receipt["generator"]["device"] == device.type
+                assert all(not cue["reviewed"] for cue in receipt["cues"])
+                report["subtitle_inference"] = receipt["generator"]
+                report["checks"].append("Bundled Whisper turbo offline inference on the selected device")
         report["ok"] = True
     except Exception as error:
         report["error"] = str(error)

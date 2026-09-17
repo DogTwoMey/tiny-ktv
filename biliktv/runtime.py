@@ -42,6 +42,15 @@ def separator_command(source, work, mode):
     return [sys.executable, "-m", "biliktv.separate", str(source), str(work), mode]
 
 
+def transcription_command(source, target, model, language):
+    """Launch subtitle inference in an interruptible isolated process."""
+    args = [str(source), str(target), model, language or "auto"]
+    if PACKAGED:
+        return [str(ROOT / "runtime/python/python.exe"), "-I", "-B", "-X", "utf8",
+                str(ROOT / "runtime/app/bootstrap.py"), "transcribe", *args]
+    return [sys.executable, "-m", "biliktv.transcribe", *args]
+
+
 class Cancelled(Exception):
     pass
 

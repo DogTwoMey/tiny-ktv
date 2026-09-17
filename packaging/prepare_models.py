@@ -13,4 +13,6 @@ models = prepare_models("male")
 separator = Separator(log_level=logging.ERROR, model_file_dir=str(models))
 for model in (VOCAL_MODEL, GENDER_MODEL):
     separator.load_model(model_filename=model)
-print("Both weights and all model metadata are ready.", flush=True)
+from biliktv.transcribe import prepare_model
+prepare_model("turbo")
+print("Separation weights, metadata and Whisper turbo are ready.", flush=True)

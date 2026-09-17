@@ -24,6 +24,7 @@ class App(tk.Tk):
         self.login_window = None
         self.login_epoch = 0
         self.worker = None
+        self.subtitle_editor = None
         self.operation_cancelled = threading.Event()
         style = ttk.Style(self)
         style.theme_use("clam")
@@ -62,6 +63,19 @@ class App(tk.Tk):
         self.key.grid(row=2, column=1, sticky="w", pady=(12, 0))
         ttk.Label(panel, text="男女声分离为实验性：合唱、假声和音色相近时可能串音。保留原视频已有的歌词画面。",
                   wraplength=780).pack(anchor="w", pady=8)
+        subtitles = ttk.Frame(panel)
+        subtitles.pack(fill="x", pady=6)
+        self.auto_subtitles = tk.BooleanVar(value=False)
+        ttk.Checkbutton(subtitles, text="自动生成字幕（先审核）", variable=self.auto_subtitles).pack(side="left")
+        self.subtitle_language = ttk.Combobox(subtitles, state="readonly", values=["自动", "日语", "中文", "英语"], width=6)
+        self.subtitle_language.set("自动")
+        self.subtitle_language.pack(side="left", padx=4)
+        self.subtitle_model = ttk.Combobox(subtitles, state="readonly", values=["turbo", "large-v3", "small"], width=10)
+        self.subtitle_model.set("turbo")
+        self.subtitle_model.pack(side="left", padx=4)
+        self.editor_button = ttk.Button(subtitles, text="打开字幕工程", command=self.open_subtitles)
+        self.editor_button.pack(side="left", padx=4)
+        ttk.Button(subtitles, text="歌词 API 设置", command=self.api_settings).pack(side="left")
         dest = ttk.Frame(panel)
         dest.pack(fill="x", pady=8)
         self.output = tk.StringVar(value=str(DEFAULT_OUTPUT))
@@ -104,7 +118,7 @@ class App(tk.Tk):
 
     def set_busy(self, busy):
         self.busy = busy
-        for widget in (self.start_button, self.local_button, self.parse_button, self.login_button, self.logout_button):
+        for widget in (self.start_button, self.local_button, self.parse_button, self.login_button, self.logout_button, self.editor_button):
             widget.configure(state="disabled" if busy else "normal")
         self.cancel_button.configure(state="normal" if busy else "disabled")
         if busy:
@@ -230,10 +244,37 @@ class App(tk.Tk):
         runner = self.runner
         mode, key, dest = self.mode.get(), int(self.key.get()), self.output.get()
         page = self.pages[self.page.current()]["page"] if not local_video else 1
+        from .subtitles import LANGUAGES
+        options = {"model": self.subtitle_model.get(), "language": LANGUAGES[self.subtitle_language.get()]} if self.auto_subtitles.get() else None
         def work():
             return make_ktv(self.bridge, self.link, page, mode, key, dest,
-                lambda text: self.events.put(("status", text)), runner, local_video)
-        self.background(work, lambda path: self.status.set(f"已完成：{path}"))
+                lambda text: self.events.put(("status", text)), runner, local_video, options)
+        def done(path):
+            if options:
+                self.open_subtitles(path)
+            else:
+                self.status.set(f"已完成：{path}")
+        self.background(work, done)
+
+    def api_settings(self):
+        """Open encrypted lyric provider configuration."""
+        from .subtitle_editor import ApiSettings
+        ApiSettings(self)
+
+    def open_subtitles(self, path=None):
+        """Open a saved subtitle project for review and repeated exports."""
+        from .subtitle_editor import SubtitleEditor
+        path = path or filedialog.askopenfilename(filetypes=[("字幕工程", "*.json")])
+        if path:
+            try:
+                if self.subtitle_editor and self.subtitle_editor.winfo_exists():
+                    self.subtitle_editor.close()
+                    if self.subtitle_editor.winfo_exists():
+                        return
+                self.subtitle_editor = SubtitleEditor(self, path)
+                self.status.set(f"字幕工程：{path}")
+            except (ValueError, OSError) as error:
+                self.status.set(str(error))
 
     def local(self):
         path = filedialog.askopenfilename(filetypes=[("视频文件", "*.mp4 *.mkv *.mov *.flv *.webm"), ("所有文件", "*.*")])
@@ -250,6 +291,10 @@ class App(tk.Tk):
         self.status.set("正在停止并清理临时文件…")
 
     def close(self):
+        if self.subtitle_editor and self.subtitle_editor.winfo_exists():
+            self.subtitle_editor.close()
+            if self.subtitle_editor.winfo_exists():
+                return
         self.cancel()
         if self.worker and self.worker.is_alive():
             self.status.set("正在清理任务，即将关闭…")

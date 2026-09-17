@@ -1,5 +1,9 @@
 # Third-party notices
 
+- [OpenAI Whisper](https://github.com/openai/whisper), MIT; code version 20250625 and official checksum-addressed model weights. Used for local lyric transcription. Optional weights are downloaded to the user's cache.
+- [pykakasi](https://github.com/miurahr/pykakasi), GPL-3.0-or-later; version 2.3.0. Generates editable Japanese dictionary readings. Its dependency and dictionary notices remain in the installed distribution.
+- Subtitle layout uses locally installed Windows CJK fonts; those fonts are not copied into releases.
+
 - [DownKyi Core](https://github.com/crazysmile-PhD/downkyicore), GPL-3.0. Linked directly by the bridge; original license remains in `vendor/downkyicore/LICENSE`.
 - [Ultimate Vocal Remover GUI](https://github.com/Anjok07/ultimatevocalremovergui), by Anjok07 and the UVR contributors. The upstream README declares MIT licensing and requests credit for model use; the pinned tree does not include the linked root LICENSE file. Its original README and source notices are preserved in `vendor/uvr`. Do not invent missing upstream license text.
 - [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator), MIT. Used as the headless inference adapter for UVR-compatible models; installed from the pinned Python lockfile.

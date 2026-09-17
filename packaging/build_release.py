@@ -155,8 +155,10 @@ def main():
         path = model_dest / filename
         model_manifest[filename] = {"size": path.stat().st_size, "sha256": digest(path)}
     (model_dest / "manifest.json").write_text(json.dumps(model_manifest, indent=2), encoding="utf-8")
+    (model_dest / "whisper").mkdir()
+    shutil.copy2(ROOT / ".models/whisper/large-v3-turbo.pt", model_dest / "whisper/large-v3-turbo.pt")
     print("[5/7] Include license notices, source snapshots and provenance", flush=True)
-    for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.lock"):
+    for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.lock", "SUBTITLES.md"):
         shutil.copy2(ROOT / file, bundle / file)
     shutil.copy2(ROOT / "packaging/RELEASE_README.txt", bundle / "使用说明.txt")
     licenses = bundle / "licenses"
