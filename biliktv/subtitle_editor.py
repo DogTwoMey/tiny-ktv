@@ -812,8 +812,13 @@ class SubtitleEditor(tk.Toplevel):
         self.app.runner = Runner()
         runner, folder = self.app.runner, self.path.parent
         self.status.set("正在准备本地音频对齐…")
+        def completed(result):
+            try:
+                self.apply_timing(result, reason)
+            except (ValueError, OSError, RuntimeError):
+                self.status.set("对齐结果保存失败，请检查工程目录权限和磁盘空间后重试。")
         self.app.background(lambda: align_project(candidate, folder, runner, lambda text: self.app.events.put(("status", text))),
-                            lambda result: self.apply_timing(result, reason), owner=self)
+                            completed, owner=self)
 
     def apply_timing(self, candidate, reason="timing"):
         """Atomically save a complete timing pass and retain a recoverable backup."""

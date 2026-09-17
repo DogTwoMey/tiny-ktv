@@ -450,6 +450,16 @@ def test_alignment_cancel_and_failure_leave_saved_project_intact(tmp_path, monke
         editor_app.drain()
         assert "未完整对齐" in editor.status.get()
         assert load_project(path) == original
+        monkeypatch.setattr("biliktv.subtitle_editor.align_project", lambda data, *args: data)
+        def disk_full(*args):
+            raise OSError("disk full")
+        monkeypatch.setattr(editor, "apply_timing", disk_full)
+        editor.realign()
+        editor_app.worker.join(3)
+        editor_app.drain()
+        assert not editor.aligning and not editor_app.busy
+        assert "保存失败" in editor.status.get()
+        assert load_project(path) == original
     finally:
         gate.set()
         editor.destroy()
