@@ -123,6 +123,7 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
                 shutil.copy2(video, folder / ("video" + Path(video).suffix))
                 shutil.copy2(processed, folder / "audio.wav")
                 runner.ffmpeg("-i", wav, "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", folder / "review.wav")
+                runner.ffmpeg("-i", work / "vocals.wav", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", folder / "vocals.wav")
                 runner.check()
                 result.update(version=1, title=title, duration=duration, key=key,
                               video="video" + Path(video).suffix, audio="audio.wav", reference=None)

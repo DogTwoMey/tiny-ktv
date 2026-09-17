@@ -1,6 +1,8 @@
 # Third-party notices
 
 - [OpenAI Whisper](https://github.com/openai/whisper), MIT; code version 20250625 and official checksum-addressed model weights. Used for local lyric transcription. Optional weights are downloaded to the user's cache.
+- [Stable-ts](https://github.com/jianfch/stable-ts), MIT; version 2.19.1. Aligns provided lyrics against local vocal audio using the bundled Whisper turbo weights. The pinned upstream repository is archived; compatibility is verified with the bundled runtime.
+- [TorchAudio](https://github.com/pytorch/audio), BSD-2-Clause; version 2.11.0, used by Stable-ts for audio processing. Wheel license and metadata are retained.
 - [pykakasi](https://github.com/miurahr/pykakasi), GPL-3.0-or-later; version 2.3.0. Generates editable Japanese dictionary readings. Its dependency and dictionary notices remain in the installed distribution.
 - Subtitle layout uses locally installed Windows CJK fonts; those fonts are not copied into releases.
 

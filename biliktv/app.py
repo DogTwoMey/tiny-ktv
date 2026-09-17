@@ -302,7 +302,7 @@ class App(tk.Tk):
         if self.runner:
             self.runner.cancelled.set()
         if self.task_owner is not None:
-            self.task_status("正在取消歌词检索…")
+            self.task_status("正在取消字幕任务…")
             return
         self.close_qr()
         self.bridge.close()

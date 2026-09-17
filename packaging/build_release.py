@@ -145,6 +145,7 @@ def main():
     copy_tree(ROOT / "biliktv", app / "biliktv")
     for file in ("bootstrap.py", "release_verify.py"):
         shutil.copy2(ROOT / "packaging" / file, app / file)
+    copy_tree(ROOT / "packaging/fixtures", app / "fixtures")
     print("[4/7] Prepare and verify both models, copy metadata for fully offline inference", flush=True)
     run([build_python, ROOT / "packaging/prepare_models.py"])
     model_dest = bundle / "models"

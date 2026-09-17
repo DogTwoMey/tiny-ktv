@@ -20,7 +20,7 @@
 1. 勾选自动字幕后制作视频，程序分离原始人声并在本地识别，随后打开字幕编辑器。便携包内置 `turbo`；源码运行首次下载约 1.6 GB。可另选 `large-v3`（约 3.1 GB）或 `small`（约 484 MB），首次使用下载。GPU 优先，CUDA 不可用时使用 CPU；显存不足会报错。下载及缓存有 SHA-256 校验。
 2. 在“校时与审核”查看波形，点击定位、拖动黄色起止边界，或播放时打点。支持当前行循环试听、多选平移、按文字光标拆句、合并相邻行。假名写作 `{漢字|かんじ}`，支持 `{未来|あした}` 等特殊读法，需人工核对。
 3. 在“歌词 API 设置”填写自己的 `api-token`、模型和服务地址。支持 Qwen、OpenAI、Gemini 联网检索；DeepSeek 用另一家已配置的搜索服务取得结果后整理。歌名与歌手会发送给服务，可能产生 API 费用。音视频识别在本地完成。
-4. 在“歌词母本”输入准确歌名和歌手，点击“联网检索”，也可从萌娘百科链接或 UTF-8 TXT 导入。核对演唱版本、全文和换行后，点击“确认版本并整首替换”；母本每个非空行生成一条字幕，参考识别时间估算起止，替换前自动备份并全部恢复待审核。也可选中文字只替换当前行。服务可能只提供部分歌词，母本完整性由用户确认。
+4. 在“歌词母本”输入准确歌名和歌手，点击“联网检索”，也可从萌娘百科链接或 UTF-8 TXT 导入。核对演唱版本、全文和换行后，点击“确认版本并对齐导入”；母本每个非空行生成一条字幕，使用本地模型对齐原始人声，替换前自动备份并全部恢复待审核。也可选中文字只替换当前行。服务可能只提供部分歌词，母本完整性由用户确认。
 5. 用“通过并下一条”连续审核，或 Ctrl / Shift 多选后批量通过。进度与可读性提示辅助检查；修改文字、时间或注音会撤销该行审核。支持撤销/重做，每 15 秒保存独立恢复草稿。
 6. 在“画面样式”调整字号、底距、扫色、下一句及起唱倒计时，查看 16:9 位置预览。扫色按句内时间匀速推进，逐字准确时间仍需后续对齐。全部审核后导出 MP4 或 ASS / SRT / LRC。通过“打开字幕工程”可继续维护。
 
@@ -97,10 +97,10 @@ git diff --check
 ```powershell
 .\build-release.ps1
 # 可选：为另一版本指定新的目录，现有发布包不会被覆盖
-.\build-release.ps1 -Version 0.3.1 -OutputDirectory D:\BiliKTV-Releases
+.\build-release.ps1 -Version 0.4.0 -OutputDirectory D:\BiliKTV-Releases
 ```
 
-默认输出 `dist/BiliKTV-0.3.0-win-x64.zip`、同名解压目录和 `.zip.sha256`。CUDA 完整包超过 GitHub 单附件大小限制时，会额外生成 `.zip.001` 等分卷、`Extract-BiliKTV.ps1` 和 `Extract-BiliKTV.cmd`。从 Release 下载全部分卷与两个解压脚本到同一空目录，双击 `Extract-BiliKTV.cmd`，脚本会合并、验证 SHA-256 并解压。接收者完整解压后双击 `BiliKTV.exe` 即可，不需要安装 Python、.NET、UVR、FFmpeg 或 CUDA。发布目标为 Windows 10/11 x64；不支持 32 位 Windows，也没有单独提供 ARM64 原生包。
+默认输出 `dist/BiliKTV-0.4.0-win-x64.zip`、同名解压目录和 `.zip.sha256`。CUDA 完整包超过 GitHub 单附件大小限制时，会额外生成 `.zip.001` 等分卷、`Extract-BiliKTV.ps1` 和 `Extract-BiliKTV.cmd`。从 Release 下载全部分卷与两个解压脚本到同一空目录，双击 `Extract-BiliKTV.cmd`，脚本会合并、验证 SHA-256 并解压。接收者完整解压后双击 `BiliKTV.exe` 即可，不需要安装 Python、.NET、UVR、FFmpeg 或 CUDA。发布目标为 Windows 10/11 x64；不支持 32 位 Windows，也没有单独提供 ARM64 原生包。
 
 包内包含自包含的 .NET 桥接、完整 CPython 3.12 和 Tcl/Tk、锁定版本的 Python 依赖、FFmpeg、应用本地 VC/TBB 运行库、两个人声分离模型及元数据，以及默认 Whisper turbo 字幕模型。内置 CUDA 13、cuDNN、GPU 版 PyTorch 和 ONNX Runtime。默认 GPU 优先；目标机器仅需兼容 CUDA 13 的 NVIDIA 驱动，无需安装 CUDA Toolkit。无可用 CUDA 时自动回退 CPU，本地视频处理及默认字幕生成无需联网。B 站登录、解析和下载、歌词母本 API 检索仍需联网。
 

@@ -208,6 +208,12 @@ class Timeline(ttk.Frame):
                 pass
         self.playing = False
 
+    def playhead(self):
+        """Read the native device clock at the exact user action, including paused marks."""
+        if self.audio and self.playing:
+            self.position = min(self.project()["duration"], self.audio.position())
+        return self.position
+
     def event_time(self, event):
         left, span = self.viewport()
         return max(0, min(self.project()["duration"], left + event.x / max(1, self.canvas.winfo_width()) * span))

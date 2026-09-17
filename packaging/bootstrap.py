@@ -33,5 +33,8 @@ if __name__ == "__main__":
     elif action == "transcribe":
         from biliktv.transcribe import transcribe
         transcribe(sys.argv[2], sys.argv[3], sys.argv[4], None if sys.argv[5] == "auto" else sys.argv[5])
+    elif action == "align":
+        from biliktv.alignment import main
+        main(sys.argv[2:])
     else:
         raise ValueError("Unknown release entry point")

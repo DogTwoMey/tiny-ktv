@@ -80,6 +80,13 @@ def validate(project, reviewed=False):
                     raise ValueError("每行字幕或注音最多 500 字，不能含换行或控制字符")
         if not cue_text(cue).strip() or len(cue_text(cue)) > 500:
             raise ValueError("每行字幕需要 1 至 500 字")
+        alignment = cue.get("alignment")
+        if alignment is not None:
+            if not isinstance(alignment, dict) or type(alignment.get("uncertain")) is not bool:
+                raise ValueError("字幕对齐标记无效")
+            probability = alignment.get("probability")
+            if type(probability) not in (int, float) or not math.isfinite(probability) or not 0 <= probability <= 1:
+                raise ValueError("字幕对齐置信度无效")
         if reviewed and cue.get("reviewed") is not True:
             raise ValueError("请逐行审核字幕、注音及时间后再导出")
     if reviewed and not cues:
@@ -307,7 +314,8 @@ def cue_warning(cue):
     """Describe timing/readability risks that deserve a listening pass."""
     length = len(cue_text(cue).replace(" ", ""))
     duration = cue["end"] - cue["start"]
-    return "、".join(label for yes, label in ((duration < .6, "过短"), (length > 45, "长句"), (length / max(duration, .001) > 12, "偏快")) if yes)
+    return "、".join(label for yes, label in (((cue.get("alignment") or {}).get("uncertain"), "对齐待核"),
+                       (duration < .6, "过短"), (length > 45, "长句"), (length / max(duration, .001) > 12, "偏快")) if yes)
 
 
 def shift_cues(project, indices, seconds):
@@ -316,6 +324,7 @@ def shift_cues(project, indices, seconds):
     for index in indices:
         cue = result["cues"][index]
         cue.update(start=round(cue["start"] + seconds, 3), end=round(cue["end"] + seconds, 3), reviewed=False)
+        cue.pop("alignment", None)
     validate(result)
     return result
 

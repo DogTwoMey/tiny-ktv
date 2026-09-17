@@ -177,6 +177,36 @@ def main(args):
                 assert all(not cue["reviewed"] for cue in receipt["cues"])
                 report["subtitle_inference"] = receipt["generator"]
                 report["checks"].append("Bundled Whisper turbo offline inference on the selected device")
+                from biliktv.runtime import alignment_command
+                from biliktv.alignment import reference_project
+                from biliktv.one_play import TapTiming
+                fixture = ROOT / "runtime/app/fixtures/alignment.wav"
+                import soundfile
+                samples, sample_rate = soundfile.read(fixture)
+                alignment_project = dict(project, language="en", duration=len(samples) / sample_rate)
+                alignment_project = reference_project(alignment_project,
+                    "The morning light is shining through the window.\nWe sing together and welcome a brand new day.")
+                request, response = work / "align-request.json", work / "align-response.json"
+                save_project(request, alignment_project)
+                runner.run(alignment_command(fixture, request, response), env=media_environment())
+                aligned = json.loads(response.read_text(encoding="utf-8"))
+                assert aligned["alignment"]["device"] == device.type
+                first, second = aligned["cues"]
+                assert abs(first["start"] - 2.11) < .15 and abs(first["end"] - 4.11) < .2
+                assert abs(second["start"] - 5.96) < .15 and abs(second["end"] - 8.22) < .2
+                shifted_audio = work / "shifted.wav"
+                soundfile.write(shifted_audio, numpy.concatenate([numpy.zeros(sample_rate), samples]), sample_rate)
+                alignment_project["duration"] += 1
+                save_project(request, alignment_project)
+                runner.run(alignment_command(shifted_audio, request, response), env=media_environment())
+                shifted = json.loads(response.read_text(encoding="utf-8"))
+                assert abs(shifted["cues"][0]["start"] - first["start"] - 1) < .15
+                tap = TapTiming(2, alignment_project["duration"])
+                for t in (2, 5, 9):
+                    tap.next(t)
+                assert tap.apply(alignment_project)["cues"][1]["end"] == 9
+                report["alignment_inference"] = aligned["alignment"]
+                report["checks"].append("Offline forced alignment: known speech, leading silence, one-second audio shift and one-play timing")
         report["ok"] = True
     except Exception as error:
         report["error"] = str(error)

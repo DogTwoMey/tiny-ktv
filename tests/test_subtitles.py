@@ -359,16 +359,24 @@ def test_editor_whole_replacement_cancel_backup_and_save(tmp_path, monkeypatch, 
     editor.withdraw()
     try:
         editor_app.update()
+        aligned = []
+        def fake_align(data, folder, runner, progress):
+            aligned.append(data)
+            return data
+        monkeypatch.setattr("biliktv.subtitle_editor.align_project", fake_align)
         monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: False)
         editor.adopt_all()
         assert load_project(path) == original
         assert not list(tmp_path.glob("*.before-reference-*.json"))
         monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: True)
         editor.adopt_all()
+        editor_app.worker.join(3)
+        editor_app.drain()
         editor_app.update()
         saved = load_project(path)
         assert [cue_text(c) for c in saved["cues"]] == ["春天来了", "燕子飞过远山", "春天来了"]
         assert not any(c["reviewed"] for c in saved["cues"])
+        assert len(aligned) == 1
         assert saved["reference"]["reviewed"] is True
         backups = list(tmp_path.glob("*.before-reference-*.json"))
         assert len(backups) == 1 and load_project(backups[0]) == original
@@ -376,6 +384,112 @@ def test_editor_whole_replacement_cancel_backup_and_save(tmp_path, monkeypatch, 
         assert editor.save()
         assert load_project(path)["cues"] == saved["cues"]
     finally:
+        editor.destroy()
+
+
+def test_playback_follow_keeps_selection_and_marks_focused_row(tmp_path, editor_app):
+    from biliktv.subtitle_editor import SubtitleEditor
+    path = tmp_path / "subtitles.json"
+    save_project(path, replacement_project())
+    editor = SubtitleEditor(editor_app, path)
+    editor.withdraw()
+    try:
+        editor_app.update()
+        editor.tree.selection_set("1")
+        editor.tree.focus("1")
+        editor_app.update()
+        editor.text.set("编辑中的第二句")
+        editor.playback_preview(2.3)
+        assert editor.playing_row == 2
+        assert editor.tree.selection() == ("1",)
+        assert editor.text.get() == "编辑中的第二句"
+        assert "playing" in editor.tree.item("2", "tags")
+        editor.mark_time("start", 1.2)
+        assert editor.project["cues"][1]["start"] == 1.2
+        assert editor.project["cues"][2]["start"] == 2
+        editor.tree.selection_set("0")
+        editor.tree.focus("0")
+        # A button can run before Tk delivers the queued selection event.
+        editor.mark_time("end", .6)
+        assert editor.project["cues"][0]["end"] == .6
+        assert editor.project["cues"][1]["end"] == 1.8
+    finally:
+        editor.destroy()
+
+
+def test_alignment_cancel_and_failure_leave_saved_project_intact(tmp_path, monkeypatch, editor_app):
+    from biliktv.subtitle_editor import SubtitleEditor
+    import threading
+    path = tmp_path / "subtitles.json"
+    original = replacement_project()
+    save_project(path, original)
+    editor = SubtitleEditor(editor_app, path)
+    editor.withdraw()
+    gate = threading.Event()
+    try:
+        editor_app.update()
+        def wait_align(data, folder, runner, progress):
+            gate.wait(2)
+            runner.check()
+            return data
+        monkeypatch.setattr("biliktv.subtitle_editor.align_project", wait_align)
+        editor.realign()
+        assert editor.aligning and editor.lyric_entry.instate(["disabled"])
+        assert str(editor.search_cancel["state"]) == "normal"
+        editor_app.cancel()
+        gate.set()
+        editor_app.worker.join(3)
+        editor_app.drain()
+        assert not editor.aligning and not editor.lyric_entry.instate(["disabled"])
+        assert load_project(path) == original and not list(tmp_path.glob("*.before-*.json"))
+        def fail(*args):
+            raise ValueError("音频与歌词未完整对齐")
+        monkeypatch.setattr("biliktv.subtitle_editor.align_project", fail)
+        editor.realign()
+        editor_app.worker.join(3)
+        editor_app.drain()
+        assert "未完整对齐" in editor.status.get()
+        assert load_project(path) == original
+    finally:
+        gate.set()
+        editor.destroy()
+
+
+def test_one_play_dialog_advances_independently_and_saves_atomically(tmp_path, monkeypatch, editor_app):
+    from biliktv.subtitle_editor import SubtitleEditor
+    from biliktv.one_play import OnePlay
+    path = tmp_path / "subtitles.json"
+    data = replacement_project()
+    data["duration"] = 15
+    save_project(path, data)
+    editor = SubtitleEditor(editor_app, path)
+    editor.withdraw()
+    dialog = None
+    try:
+        editor_app.update()
+        timeline = editor.timeline
+        monkeypatch.setattr(timeline, "toggle", lambda: setattr(timeline, "playing", not timeline.playing))
+        dialog = OnePlay(editor, copy.deepcopy(data), editor.apply_timing)
+        for time in (3, 5):
+            monkeypatch.setattr(timeline, "playhead", lambda time=time: time)
+            dialog.next()
+        assert dialog.timing.index == 1
+        assert load_project(path) == data
+        monkeypatch.setattr(timeline, "playhead", lambda: 7)
+        dialog.gap()
+        for time in (10, 12):
+            monkeypatch.setattr(timeline, "playhead", lambda time=time: time)
+            dialog.next()
+        assert dialog.timing.complete
+        assert not timeline.playing and load_project(path) == data
+        dialog.next()
+        dialog = None
+        saved = load_project(path)
+        assert [(c["start"], c["end"]) for c in saved["cues"]] == [(3, 5), (5, 7), (10, 12)]
+        assert len(list(tmp_path.glob("*.before-timing-*.json"))) == 1
+    finally:
+        if dialog is not None:
+            dialog.destroy()
         editor.destroy()
 
 

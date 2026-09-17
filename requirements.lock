@@ -73,3 +73,5 @@ pykakasi==2.3.0
 regex==2026.9.10
 tiktoken==0.14.0
 wrapt==2.4.1
+stable-ts==2.19.1
+torchaudio @ https://download-r2.pytorch.org/whl/cu130/torchaudio-2.11.0%2Bcu130-cp312-cp312-win_amd64.whl#sha256=f74949f9ace1e4a6cf9468bdb3211b9cfa0af6ea348125471ac71c8621d6c77d

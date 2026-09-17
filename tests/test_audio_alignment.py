@@ -1,0 +1,65 @@
+import copy
+import pytest
+from biliktv.alignment import apply_alignment, reference_project
+from biliktv.one_play import TapTiming
+
+
+def project():
+    return {"version": 1, "title": "Alignment", "language": "zh", "duration": 15,
+            "key": 0, "video": "video.mp4", "audio": "audio.wav", "reference": None,
+            "cues": [{"start": 0, "end": 15, "tokens": [{"text": "旧识别", "ruby": ""}], "reviewed": True}]}
+
+
+def test_alignment_uses_audio_boundaries_and_preserves_reference_lines():
+    data = reference_project(project(), "晨光\n照着远方\n晨光")
+    before = copy.deepcopy(data)
+    segments = [{"text": " " + line, "start": a, "end": b, "words": []}
+                for line, a, b in [("晨光", 3, 4), ("照着远方", 5, 7), ("晨光", 10, 12)]]
+    result = apply_alignment(data, segments)
+    assert [(c["start"], c["end"]) for c in result["cues"]] == [(3, 4), (5, 7), (10, 12)]
+    assert all(not c["reviewed"] for c in result["cues"])
+    assert data == before
+    with pytest.raises(ValueError):
+        apply_alignment(data, segments[:-1])
+    segments[0]["text"] = "不同版本"
+    with pytest.raises(ValueError):
+        apply_alignment(data, segments)
+
+
+def test_one_play_intro_transitions_gap_final_and_undo():
+    tap = TapTiming(3, 15)
+    tap.next(3)
+    assert tap.index == 0 and tap.start == 3
+    tap.next(5)
+    tap.gap(7)
+    assert tap.index == 2 and tap.start is None
+    tap.next(10)
+    tap.next(12)
+    assert tap.complete and tap.intervals == [(3, 5), (5, 7), (10, 12)]
+    assert tap.undo() == 12
+    assert not tap.complete and tap.start == 10
+    tap.next(13)
+    updated = tap.apply(reference_project(project(), "晨光\n照着远方\n晨光"))
+    assert updated["cues"][-1]["end"] == 13
+    assert all(not c["reviewed"] for c in updated["cues"])
+
+
+def test_one_play_rejects_backward_duplicate_and_incomplete_marks():
+    tap = TapTiming(2, 15)
+    tap.next(4)
+    for time in (3, 4, float("nan"), 16):
+        with pytest.raises(ValueError):
+            tap.next(time)
+    assert tap.index == 0 and tap.start == 4
+    with pytest.raises(ValueError):
+        tap.apply(reference_project(project(), "晨光\n远方"))
+
+
+def test_alignment_serializes_native_model_scalars(tmp_path):
+    import numpy as np
+    from biliktv.subtitles import save_project, load_project
+    data = reference_project(project(), "晨光")
+    result = apply_alignment(data, [{"text": " 晨光", "start": np.float64(3), "end": np.float64(4),
+        "words": [{"word": "晨光", "start": np.float64(3), "end": np.float64(4), "probability": np.float64(.1)}]}])
+    save_project(tmp_path / "aligned.json", result)
+    assert load_project(tmp_path / "aligned.json")["cues"][0]["alignment"]["uncertain"] is True

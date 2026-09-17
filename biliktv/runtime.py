@@ -51,6 +51,15 @@ def transcription_command(source, target, model, language):
     return [sys.executable, "-m", "biliktv.transcribe", *args]
 
 
+def alignment_command(source, project, target):
+    """Launch forced alignment with the same isolated bundled runtime as ASR."""
+    args = [str(source), str(project), str(target)]
+    if PACKAGED:
+        return [str(ROOT / "runtime/python/python.exe"), "-I", "-B", "-X", "utf8",
+                str(ROOT / "runtime/app/bootstrap.py"), "align", *args]
+    return [sys.executable, "-m", "biliktv.alignment", *args]
+
+
 class Cancelled(Exception):
     pass
 
