@@ -4,7 +4,7 @@ import sys
 import time
 from pathlib import Path
 from .runtime import DATA_ROOT, MODEL_ROOT
-from .subtitles import MODELS, annotate
+from .subtitles import MODELS, aligned_words, annotate
 
 
 def prepare_model(model_name="turbo"):
@@ -26,7 +26,7 @@ def prepare_model(model_name="turbo"):
 
 
 def transcribe(source, target, model_name="turbo", language=None):
-    """Transcribe unshifted vocals into unreviewed sentence-level cues."""
+    """Transcribe unshifted vocals while retaining reliable acoustic word timings."""
     import whisper
     import stable_whisper
     import soundfile as sf
@@ -47,9 +47,14 @@ def transcribe(source, target, model_name="turbo", language=None):
         text = segment["text"].strip()
         start, end = max(previous, float(segment["start"])), min(duration, float(segment["end"]))
         if text and end > start:
-            cues.append({"start": round(start, 3), "end": round(end, 3),
-                         "tokens": annotate(text, result["language"]), "reviewed": False,
-                         "alignment": timing_quality(segment.get("words", []))})
+            cue = {"start": round(start, 3), "end": round(end, 3),
+                   "tokens": annotate(text, result["language"]), "reviewed": False,
+                   "alignment": timing_quality(segment.get("words", []))}
+            if not cue["alignment"]["uncertain"]:
+                words = aligned_words(cue, segment.get("words", []))
+                if words:
+                    cue["words"] = words
+            cues.append(cue)
             previous = end
     Path(target).write_text(json.dumps({"language": result["language"], "cues": cues,
         "generator": {"name": "openai-whisper", "version": whisper.__version__, "model": model_name,

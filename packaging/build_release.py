@@ -105,7 +105,10 @@ def main():
     build_env = work / "venv"
     run([sys.executable, "-m", "venv", "--without-pip", build_env])
     build_python = build_env / "Scripts/python.exe"
-    run(["uv", "pip", "sync", "--python", build_python, ROOT / "requirements.lock", ROOT / "packaging/requirements.lock"])
+    run(["uv", "pip", "sync", "--python", build_python, ROOT / "requirements.lock", ROOT / "requirements-web.lock", ROOT / "packaging/requirements.lock"])
+    run(["npm.cmd", "--prefix", "web", "ci"])
+    run(["npm.cmd", "--prefix", "web", "run", "build"])
+    copy_tree(ROOT / "web/dist", bundle / "web/dist")
     print("[3/7] Bundle full CPython, Tcl/Tk, native libraries and FFmpeg", flush=True)
     python_home = Path(sys.base_prefix)
     python_dest = bundle / "runtime/python"
@@ -160,7 +163,7 @@ def main():
     shutil.copy2(ROOT / ".models/whisper/large-v3-turbo.pt", model_dest / "whisper/large-v3-turbo.pt")
     copy_tree(ROOT / ".models/kana-asr", model_dest / "kana-asr")
     print("[5/7] Include license notices, source snapshots and provenance", flush=True)
-    for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.lock", "SUBTITLES.md", "SUBTITLE_REQUIREMENTS.md"):
+    for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.lock", "requirements-web.lock", "STUDIO.md", "SUBTITLES.md", "SUBTITLE_REQUIREMENTS.md"):
         shutil.copy2(ROOT / file, bundle / file)
     shutil.copy2(ROOT / "packaging/RELEASE_README.txt", bundle / "使用说明.txt")
     licenses = bundle / "licenses"

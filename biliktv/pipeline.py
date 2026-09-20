@@ -28,12 +28,12 @@ def safe_name(name):
     return name
 
 
-def render(video, audio, output, key, runner, subtitles=None):
+def render(video, audio, output, key, runner, subtitles=None, compatible=False):
     import av
     with av.open(str(video)) as container:
         stream = container.streams.video[0]
         duration = float(stream.duration * stream.time_base) if stream.duration is not None else (container.duration or 0) / 1_000_000
-        if subtitles and stream.codec_context.color_trc in (16, 18):
+        if (subtitles or compatible) and stream.codec_context.color_trc in (16, 18):
             raise ValueError("当前字幕烧录支持 SDR 视频；请先将 HDR 源转换为 SDR 后再导出")
     if duration <= 0:
         raise ValueError("无法确定视频时长")
@@ -41,14 +41,20 @@ def render(video, audio, output, key, runner, subtitles=None):
     if output.exists():
         raise FileExistsError("输出文件已存在，请选择其他文件名")
     part = output.with_name(f".{output.stem}-{uuid.uuid4().hex}.part{output.suffix}")
-    video_args = ["-c:v", "copy"]
+    video_args = (["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"]
+                  if compatible else ["-c:v", "copy"])
     if subtitles:
-        # Escape both FFmpeg filter parsing layers, including Windows drive colons.
-        escaped = str(Path(subtitles).resolve()).replace("\\", "/")
-        for char in ("\\", "'", ":"):
-            escaped = escaped.replace(char, "\\" + char)
-        escaped = escaped.replace("\\", "\\\\").replace("'", "\\'").replace(",", "\\,").replace(";", "\\;").replace("[", "\\[").replace("]", "\\]")
-        video_args = ["-vf", "ass=filename=" + escaped, "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"]
+        def filter_path(path):
+            """Escape both FFmpeg filter layers, including Windows drive colons."""
+            escaped = str(Path(path).resolve()).replace("\\", "/")
+            for char in ("\\", "'", ":"):
+                escaped = escaped.replace(char, "\\" + char)
+            return escaped.replace("\\", "\\\\").replace("'", "\\'").replace(",", "\\,").replace(";", "\\;").replace("[", "\\[").replace("]", "\\]")
+        effect = "ass=filename=" + filter_path(subtitles)
+        if os.environ.get("BILIKTV_FONT"):
+            from .subtitles import font_path
+            effect += ":fontsdir=" + filter_path(font_path().parent)
+        video_args = ["-vf", effect, "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"]
     try:
         runner.ffmpeg("-i", video, "-i", audio, "-map", "0:v:0", "-map", "1:a:0",
             "-map_metadata", "0", *video_args, "-af", f"aresample=44100,{pitch_filter(key)},apad",
@@ -65,7 +71,7 @@ def render(video, audio, output, key, runner, subtitles=None):
         part.unlink(missing_ok=True)
 
 
-def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, local_video=None, subtitle_options=None):
+def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, local_video=None, subtitle_options=None, compatible=False, source_provider=None):
     runner = runner or Runner()
     pitch_filter(key)
     if mode not in MODES:
@@ -76,22 +82,21 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
     workspace.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="job-", dir=workspace) as temp:
         work = Path(temp)
-        if local_video:
-            video = audio = Path(local_video).resolve()
-            title = video.stem
+        from .sources import BilibiliSource, LocalSource
+        source_provider = source_provider or (LocalSource(local_video) if local_video else BilibiliSource(bridge, link))
+        progress("读取本地视频…" if local_video else "下载当前账号可用的最高画质…")
+        runner.check()
+        source = source_provider.acquire(work, page)
+        runner.check()
+        title = source["title"]
+        if "segments" in source:
+            concat = work / "segments.txt"
+            concat.write_text("\n".join("file '" + Path(p).name + "'" for p in source["segments"]), encoding="utf-8")
+            video = audio = work / "source.mp4"
+            runner.ffmpeg("-f", "concat", "-safe", "1", "-i", concat, "-c", "copy", video)
         else:
-            progress("下载当前账号可用的最高画质…")
-            runner.check()
-            source = bridge.call("download", id=link.id, page=page, directory=str(work))
-            runner.check()
-            title = source["title"]
-            if "segments" in source:
-                concat = work / "segments.txt"
-                concat.write_text("\n".join("file '" + Path(p).name + "'" for p in source["segments"]), encoding="utf-8")
-                video = audio = work / "source.mp4"
-                runner.ffmpeg("-f", "concat", "-safe", "1", "-i", concat, "-c", "copy", video)
-            else:
-                video, audio = source["video"], source["audio"]
+            video, audio = source["video"], source["audio"]
+            if "width" in source:
                 progress(f"已下载 {source['width']} × {source['height']} 原始视频")
         progress("提取无损音频…")
         wav = work / "source.wav"
@@ -106,10 +111,13 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
         if subtitle_options:
             from .subtitles import save_project
             import av
-            progress("本地生成字幕草稿；首次使用需下载 Whisper 模型（turbo 约 1.6 GB）…")
-            draft = work / "draft.json"
-            runner.run(transcription_command(work / "vocals.wav", draft, subtitle_options["model"], subtitle_options["language"]), env=media_environment())
-            result = json.loads(draft.read_text(encoding="utf-8"))
+            if subtitle_options.get("source") == "import":
+                result = {"language": subtitle_options["language"] or "zh", "cues": []}
+            else:
+                progress("本地生成字幕草稿；首次使用需下载 Whisper 模型（turbo 约 1.6 GB）…")
+                draft = work / "draft.json"
+                runner.run(transcription_command(work / "vocals.wav", draft, subtitle_options["model"], subtitle_options["language"]), env=media_environment())
+                result = json.loads(draft.read_text(encoding="utf-8"))
             with av.open(str(video)) as container:
                 stream = container.streams.video[0]
                 duration = float(stream.duration * stream.time_base) if stream.duration is not None else (container.duration or 0) / 1_000_000
@@ -136,4 +144,4 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
                 raise
         progress(f"升降调 {key:+d} 半音并合成原画视频…")
         output = output_dir / (safe_name(title) + f"_P{page}_{mode}_{key:+d}key_{uuid.uuid4().hex[:8]}.mp4")
-        return render(video, processed, output, key, runner)
+        return render(video, processed, output, key, runner, compatible=compatible)

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from .runtime import Runner, alignment_command, media_environment, separator_command
-from .subtitles import annotate, cue_text, load_project, save_project, validate
+from .subtitles import aligned_words, annotate, cue_text, load_project, save_project, validate
 
 ALIGN_OPTIONS = {"original_split": True, "token_step": 400, "verbose": None, "vad": False,
                  "q_levels": 100, "k_size": 3, "remove_instant_words": False}
@@ -87,20 +87,68 @@ def reference_project(project, text):
 
 
 def apply_alignment(project, segments):
-    """Apply model timestamps only when every original lyric line is accounted for."""
+    """Keep every reference line, marking missing timings as provisional."""
     result = copy.deepcopy(project)
     if len(segments) != len(result["cues"]):
         raise ValueError("音频与歌词未完整对齐，请核对演唱版本或使用听一遍打点")
-    for cue, segment in zip(result["cues"], segments):
+    anchors = [(-1, 0.0)]
+    for index, (cue, segment) in enumerate(zip(result["cues"], segments)):
         if "".join(segment["text"].split()) != "".join(cue_text(cue).split()):
             raise ValueError("对齐结果与母本分句不一致，请核对歌词版本")
         start, end = float(segment["start"]), float(segment["end"])
-        if not math.isfinite(start) or not math.isfinite(end) or end - start < .02:
-            raise ValueError("部分歌词未能定位到音频，请核对版本或使用听一遍打点")
-        cue.update(start=round(start, 3), end=round(min(end, project["duration"]), 3), reviewed=False,
-                   alignment=timing_quality(segment.get("words", [])))
+        if not math.isfinite(start) or not math.isfinite(end):
+            raise ValueError("模型返回了无效的对齐时间")
+        start, end = round(start, 3), round(min(end, project["duration"]), 3)
+        previous, boundary = anchors[-1]
+        cue.pop("words", None)
+        cue.update(reviewed=False, alignment=timing_quality(segment.get("words", [])))
+        # NOTE: Reserve space for unlocated lines between acoustic anchors.
+        if (end - start >= .02 - 1e-6 and start >= boundary + .02 * (index - previous - 1)
+                and end <= project["duration"] - .02 * (len(segments) - index - 1)):
+            cue.update(start=start, end=end)
+            if not cue["alignment"]["uncertain"]:
+                words = aligned_words(cue, segment.get("words", []))
+                if words:
+                    cue["words"] = words
+            anchors.append((index, end))
+        else:
+            cue["alignment"].update(uncertain=True, estimated=True)
+    anchors.append((len(segments), project["duration"]))
+    for (left, start), (right, _) in zip(anchors, anchors[1:]):
+        end = result["cues"][right]["start"] if right < len(segments) else project["duration"]
+        count = right - left - 1
+        for offset in range(count):
+            cue = result["cues"][left + offset + 1]
+            cue.update(start=round(start + (end - start) * offset / count, 3),
+                       end=round(start + (end - start) * (offset + 1) / count, 3))
     validate(result)
     return result
+
+
+def align_with_retry(model, source, project):
+    """Retry collapsed timings with a shorter context and keep the better pass."""
+    best, best_score, error = None, None, None
+    text = "\n".join(cue_text(c) for c in project["cues"])
+    for step in (ALIGN_OPTIONS["token_step"], 100):
+        aligned = model.align(str(source), text, language=project["language"],
+                              **{**ALIGN_OPTIONS, "token_step": step})
+        if aligned is None:
+            continue
+        segments = aligned.to_dict()["segments"]
+        try:
+            draft = apply_alignment(project, segments)
+        except ValueError as caught:
+            error = caught
+            continue
+        score = (sum(bool(c["alignment"].get("estimated")) for c in draft["cues"]),
+                 sum(c["alignment"]["uncertain"] for c in draft["cues"]))
+        if best_score is None or score < best_score:
+            best, best_score = (segments, step), score
+        if not score[0]:
+            break
+    if best is None:
+        raise ValueError("音频与歌词对齐失败，请核对版本或使用听一遍打点") from error
+    return best
 
 
 def align_audio(source, project_path, target):
@@ -113,15 +161,12 @@ def align_audio(source, project_path, target):
     model_path, digest = prepare_model("turbo")
     model = stable_whisper.load_model(str(model_path), device=device)
     started = time.perf_counter()
-    aligned = model.align(str(source), "\n".join(cue_text(c) for c in project["cues"]),
-                          language=project["language"], **ALIGN_OPTIONS)
-    if aligned is None:
-        raise ValueError("音频与歌词对齐失败，请核对版本或使用听一遍打点")
-    segments, repairs = repair_trailing_outliers(model, source, aligned.to_dict()["segments"], project["language"])
+    segments, step = align_with_retry(model, source, project)
+    segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
     result = apply_alignment(project, segments)
     result["alignment"] = {"method": "stable-ts", "version": stable_whisper.__version__, "model": "turbo",
                            "model_sha256": digest, "device": device.type, "fallback_reason": fallback,
-                           "token_step": 400, "q_levels": 100, "k_size": 3,
+                           "token_step": step, "q_levels": 100, "k_size": 3,
                            "tail_repairs": repairs,
                            "seconds": round(time.perf_counter() - started, 3)}
     save_project(target, result)

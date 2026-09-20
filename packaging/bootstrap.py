@@ -22,6 +22,10 @@ if "--offline" in sys.argv or os.environ.get("BILIKTV_OFFLINE_TEST") == "1":
 if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else "app"
     if action == "app":
+        from biliktv.server import main
+        sys.argv = [sys.argv[0], *sys.argv[2:]]
+        main()
+    elif action == "legacy":
         from biliktv.app import main
         main()
     elif action == "separate":

@@ -61,6 +61,52 @@ def test_alignment_uses_audio_boundaries_and_preserves_reference_lines():
         apply_alignment(data, segments)
 
 
+def test_partial_alignment_preserves_lyrics_and_valid_anchors():
+    from biliktv.subtitles import cue_text, cue_warning, validate
+    data = reference_project(project(), "晨光\n照着远方\n春风\n归来\n晨光")
+    segments = [{"text": cue_text(c), "start": a, "end": b, "words": []}
+                for c, (a, b) in zip(data["cues"], [(0, 0), (3, 5), (5, 5), (8, 10), (15, 15)])]
+    result = apply_alignment(data, segments)
+    assert [cue_text(c) for c in result["cues"]] == [cue_text(c) for c in data["cues"]]
+    assert [(c["start"], c["end"]) for c in result["cues"]] == [(0, 3), (3, 5), (5, 8), (8, 10), (10, 15)]
+    assert [bool(c["alignment"].get("estimated")) for c in result["cues"]] == [True, False, True, False, True]
+    assert "时间待打点" in cue_warning(result["cues"][2])
+    with pytest.raises(ValueError, match="审核"):
+        validate(result, reviewed=True)
+
+
+@pytest.mark.parametrize("timings", [[(0, 0), (0, 0)], [(2, 4), (3, 5)], [(14, 20), (20, 20)]])
+def test_unusable_model_boundaries_produce_ordered_review_draft(timings):
+    from biliktv.subtitles import cue_text, validate
+    data = reference_project(project(), "晨光\n春风")
+    result = apply_alignment(data, [{"text": cue_text(c), "start": a, "end": b, "words": []}
+                                    for c, (a, b) in zip(data["cues"], timings)])
+    validate(result)
+    assert any(c["alignment"].get("estimated") for c in result["cues"])
+    assert all(not c["reviewed"] for c in result["cues"])
+
+
+@pytest.mark.parametrize("retry_fails", [False, True])
+def test_alignment_retries_collapsed_pass_without_losing_lyrics(retry_fails):
+    from types import SimpleNamespace
+    from biliktv.alignment import align_with_retry
+    data = reference_project(project(), "晨光\n春风")
+    calls = []
+    def align(source, text, **options):
+        calls.append(options["token_step"])
+        assert text == "晨光\n春风"
+        if len(calls) == 2 and retry_fails:
+            return None
+        end = 4 if len(calls) == 2 else 3
+        segments = [{"text": "晨光", "start": 3, "end": end, "words": []},
+                    {"text": "春风", "start": 8, "end": 10, "words": []}]
+        return SimpleNamespace(to_dict=lambda: {"segments": segments})
+    segments, step = align_with_retry(SimpleNamespace(align=align), "fixture.wav", data)
+    assert calls == [400, 100]
+    assert step == (400 if retry_fails else 100)
+    assert bool(apply_alignment(data, segments)["cues"][0]["alignment"].get("estimated")) == retry_fails
+
+
 def test_one_play_intro_transitions_gap_final_and_undo():
     tap = TapTiming(3, 15)
     tap.next(3)

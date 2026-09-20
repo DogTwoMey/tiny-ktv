@@ -3,6 +3,7 @@ import os
 import subprocess
 import threading
 import sys
+import shutil
 from pathlib import Path
 
 PACKAGED = bool(os.environ.get("BILIKTV_BUNDLE_ROOT"))
@@ -11,11 +12,12 @@ DATA_ROOT = Path(os.environ.get("BILIKTV_DATA_DIR", str(Path(os.environ.get("LOC
 MODEL_ROOT = ROOT / ("models" if PACKAGED else ".models")
 DEFAULT_OUTPUT = Path.home() / "Videos" / "BiliKTV" if PACKAGED else ROOT / "output"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_WINDOWS = os.name == 'nt'
 
 
 def ffmpeg_path():
     if PACKAGED:
-        return str(ROOT / "runtime" / "ffmpeg" / "ffmpeg.exe")
+        return str(ROOT / "runtime" / "ffmpeg" / ("ffmpeg.exe" if _WINDOWS else "ffmpeg"))
     import imageio_ffmpeg
     return imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -64,6 +66,20 @@ class Cancelled(Exception):
     pass
 
 
+# Resolve native apphosts or a portable .NET DLL on each worker platform.
+def bridge_command():
+    directory = ROOT / ("runtime/bridge" if PACKAGED else ".build")
+    apphost = directory / ("BiliKtv.Bridge.exe" if _WINDOWS else "BiliKtv.Bridge")
+    if apphost.is_file() and (_WINDOWS or os.access(apphost, os.X_OK)):
+        return [str(apphost)]
+    assembly = directory / "BiliKtv.Bridge.dll"
+    local_dotnet = ROOT / ".dotnet" / ("dotnet.exe" if _WINDOWS else "dotnet")
+    dotnet = str(local_dotnet) if local_dotnet.is_file() else shutil.which('dotnet')
+    if assembly.is_file() and dotnet:
+        return [dotnet, str(assembly)]
+    raise RuntimeError("请先构建下载组件：dotnet publish bridge/BiliKtv.Bridge.csproj -c Release -o .build")
+
+
 class Bridge:
     def __init__(self):
         self.lock = threading.Lock()
@@ -72,12 +88,14 @@ class Bridge:
     def call(self, op, **args):
         with self.lock:
             if self.process is None or self.process.poll() is not None:
-                executable = ROOT / ("runtime/bridge" if PACKAGED else ".build") / "BiliKtv.Bridge.exe"
-                if not executable.exists():
-                    raise RuntimeError("请先运行 setup.ps1 构建下载组件")
-                self.process = subprocess.Popen([str(executable)], stdin=subprocess.PIPE,
+                env = {**os.environ, 'BILIKTV_PYTHON': sys.executable,
+                       'BILIKTV_CREDENTIAL_HELPER': str(Path(__file__).with_name('credentials.py').resolve())}
+                local_dotnet = ROOT / '.dotnet' / ('dotnet.exe' if _WINDOWS else 'dotnet')
+                if not PACKAGED and local_dotnet.is_file():
+                    env['DOTNET_ROOT'] = str(local_dotnet.parent)
+                self.process = subprocess.Popen(bridge_command(), stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-                    creationflags=CREATE_NO_WINDOW, env={**os.environ, **({"DOTNET_ROOT": str(ROOT / ".dotnet")} if not PACKAGED and (ROOT / ".dotnet/dotnet.exe").exists() else {})})
+                    creationflags=CREATE_NO_WINDOW, env=env)
             self.process.stdin.write(json.dumps({"op": op, **args}) + "\n")
             self.process.stdin.flush()
             line = self.process.stdout.readline()
@@ -85,6 +103,8 @@ class Bridge:
                 raise Cancelled("下载组件已停止，请重新登录后重试")
             reply = json.loads(line)
             if not reply["ok"]:
+                if reply.get('error') == 'SECURE_STORAGE_UNAVAILABLE':
+                    raise RuntimeError('无法保存登录，请解锁系统钥匙串；Linux 需要运行 Secret Service')
                 raise RuntimeError("哔哩哔哩请求失败（" + reply["error"] + "）。请检查网络、视频权限或重新扫码登录。")
             return reply["result"]
 

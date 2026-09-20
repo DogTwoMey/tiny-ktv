@@ -23,9 +23,16 @@ test-artifacts/
 repair_uvr.py
 download_runtime.py
 .release-build/
+.cache/
 dist/
 
 .code-review-graph/
 **/session.dat
 /.local/
 **/lyrics-api.dat
+web/node_modules/
+web/.npm-cache/
+web/playwright-report/
+web/test-results/
+**/access.token
+*.sqlite3

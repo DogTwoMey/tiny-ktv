@@ -19,3 +19,16 @@
 - Portable releases include Intel oneTBB/TCM native runtimes for Numba. Their original license and third-party notices are retained under `licenses/Intel-runtime` and their wheel metadata. Release-only versions are pinned in `packaging/requirements.lock`; debug runtime DLLs are excluded.
 
 - CUDA-enabled PyTorch and ONNX Runtime retain their wheel license files. Bundled NVIDIA CUDA 13 and cuDNN 9 runtime components are subject to the NVIDIA CUDA Toolkit EULA (https://docs.nvidia.com/cuda/eula/index.html) and cuDNN license (https://docs.nvidia.com/deeplearning/cudnn/backend/latest/reference/eula.html). The NVIDIA display driver remains a system prerequisite.
+
+## Studio interface and service
+
+The following licenses were checked against upstream license files or official package metadata. Exact resolved versions are recorded in `web/package-lock.json`, `requirements-web.lock`, `requirements-macos.lock` and `requirements-linux.lock`. Retain installed package license files and required notices when redistributing built clients or service environments.
+
+- [React and React DOM](https://github.com/react/react/blob/main/LICENSE), MIT. Used for the responsive Studio interface.
+- [Material UI](https://github.com/mui/material-ui/blob/master/LICENSE), MIT; includes `@mui/material` and the MIT-licensed [`@mui/icons-material` React package](https://github.com/mui/material-ui/blob/master/packages/mui-icons-material/package.json). The underlying [Google Material Design icons](https://github.com/google/material-design-icons/blob/master/LICENSE) are Apache-2.0.
+- [Emotion](https://github.com/emotion-js/emotion/blob/main/LICENSE), MIT. `@emotion/react` and `@emotion/styled` provide component styling.
+- [Vite](https://github.com/vitejs/vite/blob/main/LICENSE) and [its React plugin](https://github.com/vitejs/vite-plugin-react/blob/main/LICENSE), MIT; [TypeScript](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt), Apache-2.0; [Vitest](https://github.com/vitest-dev/vitest/blob/main/LICENSE), MIT. Used to build, type-check and test the browser client.
+- [FastAPI](https://github.com/fastapi/fastapi/blob/master/LICENSE) and [Pydantic](https://github.com/pydantic/pydantic/blob/main/LICENSE), MIT. Used for the local HTTP interface and validated request/preferences models.
+- [Starlette](https://github.com/Kludex/starlette/blob/main/LICENSE.md), [Uvicorn](https://github.com/Kludex/uvicorn/blob/main/LICENSE.md) and [HTTPX](https://github.com/encode/httpx/blob/master/LICENSE.md), BSD-3-Clause. Used for ASGI routing, serving and HTTP tests.
+- [keyring 25.7.0](https://pypi.org/project/keyring/25.7.0/), MIT according to the publisher's SPDX metadata. Used with native macOS Keychain and Linux Secret Service backends; the platform credential service remains a system component.
+- Studio can use user-installed macOS/Linux CJK fonts and an explicit `BILIKTV_FONT` file. Font files remain subject to their own licenses and are not copied into source distributions by Studio.

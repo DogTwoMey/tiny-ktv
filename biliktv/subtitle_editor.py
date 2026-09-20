@@ -7,7 +7,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import webbrowser
 from .subtitles import (load_project, save_project, validate, cue_text, notation, parse_notation,
                         annotate, preview_scene, export_project, font_path,
-                        subtitle_style, shift_cues, cue_warning, export_text)
+                        subtitle_style, shift_cues, cue_warning, export_text, invalidate_word_timing)
 from .subtitle_timeline import Timeline
 from .lyric_sources import moegirl_reference
 from .lyrics_api import PROVIDERS, load_config, save_config, search_reference
@@ -307,6 +307,7 @@ class SubtitleEditor(tk.Toplevel):
             return
         candidate = copy.deepcopy(self.project)
         candidate["cues"][self.current][boundary] = round(value, 3)
+        invalidate_word_timing(candidate["cues"][self.current], self.project["cues"][self.current])
         candidate["cues"][self.current]["reviewed"] = False
         try:
             validate(candidate)
@@ -502,8 +503,7 @@ class SubtitleEditor(tk.Toplevel):
         tokens = original["tokens"] if self.text.get() == notation(original["tokens"]) else parse_notation(self.text.get())
         cue = {**original, "start": float(self.start.get()), "end": float(self.end.get()),
                "tokens": copy.deepcopy(tokens), "reviewed": self.reviewed.get()}
-        if any(cue[key] != original[key] for key in ("start", "end", "tokens")):
-            cue.pop("alignment", None)
+        invalidate_word_timing(cue, original)
         candidate = copy.deepcopy(self.project)
         candidate["cues"][self.current] = cue
         validate(candidate)
@@ -616,6 +616,8 @@ class SubtitleEditor(tk.Toplevel):
         position = max(cue["start"] + .01, min(cue["end"] - .01, position))
         second["start"] = cue["end"] = round(position, 3)
         cue["tokens"], second["tokens"] = first_tokens, second_tokens
+        invalidate_word_timing(cue)
+        invalidate_word_timing(second)
         cue["reviewed"] = second["reviewed"] = False
         self.project["cues"].insert(index + 1, second)
         self.refresh(index)
@@ -757,6 +759,8 @@ class SubtitleEditor(tk.Toplevel):
                 widget.state(["!disabled", *state])
             self.frozen_controls.clear()
             self.reference_text.configure(state="normal")
+            if self.current is None:
+                self.selected()
         for button in self.reference_actions:
             button.configure(state="disabled" if busy else "normal")
         self.search_cancel.configure(state="normal" if busy else "disabled")
@@ -869,10 +873,13 @@ class SubtitleEditor(tk.Toplevel):
         self.checkpoint()
         self.project = candidate
         self.saved_project = copy.deepcopy(candidate)
+        self.draft_path.unlink(missing_ok=True)
         self.refresh()
         self.notebook.select(0)
         uncertain = sum(bool((cue.get("alignment") or {}).get("uncertain")) for cue in candidate["cues"])
-        self.status.set(f"已对齐并保存 {len(candidate['cues'])} 句；对齐待核 {uncertain} 句。请试听审核。备份：{backup.name}")
+        estimated = sum(bool((cue.get("alignment") or {}).get("estimated")) for cue in candidate["cues"])
+        timing = f"其中 {estimated} 句未能定位，已暂排时间，请听一遍打点。" if estimated else "请试听审核。"
+        self.status.set(f"已导入并保存 {len(candidate['cues'])} 句；对齐待核 {uncertain} 句。{timing}备份：{backup.name}")
 
     def one_play(self, use_reference=False):
         """Record a listening pass using current lines or a confirmed mother-text."""

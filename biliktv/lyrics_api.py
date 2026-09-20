@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import requests
 from .runtime import PACKAGED, ROOT
 from .lyric_sources import moegirl_reference
+from .credentials import secret
 
 PROVIDERS = {
     "Qwen": ("qwen-plus", "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation"),
@@ -20,6 +21,7 @@ PROVIDERS = {
 }
 USER_CONFIG_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "BiliKTV" / "lyrics-api.dat"
 CONFIG_PATH = USER_CONFIG_PATH if PACKAGED else ROOT / ".local" / "lyrics-api.dat"
+_WINDOWS = os.name == 'nt'
 
 
 def protect(data, decrypt=False):
@@ -56,6 +58,14 @@ def default_config():
 
 def load_config(path=None):
     """Read encrypted settings without searching environment or other apps."""
+    if not _WINDOWS:
+        value = secret('get', 'lyrics-api', path or CONFIG_PATH)
+        if not value and path is None and not PACKAGED:
+            value = secret('get', 'lyrics-api', USER_CONFIG_PATH)
+        try:
+            return json.loads(value) if value else default_config()
+        except ValueError:
+            raise RuntimeError("无法读取 API 配置，请重新配置") from None
     if path is None and not PACKAGED and not CONFIG_PATH.exists():
         path = USER_CONFIG_PATH
     path = Path(path or CONFIG_PATH)
@@ -70,6 +80,9 @@ def load_config(path=None):
 def save_config(config, path=None):
     """Atomically persist settings with credentials encrypted at rest."""
     path = Path(path or CONFIG_PATH)
+    if not _WINDOWS:
+        secret('set', 'lyrics-api', path, json.dumps(config, ensure_ascii=False))
+        return
     data = protect(json.dumps(config).encode("utf-8"))
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")

@@ -3,7 +3,7 @@ import copy
 import math
 import tkinter as tk
 from tkinter import ttk, messagebox
-from .subtitles import cue_text, validate
+from .subtitles import cue_text, validate, invalidate_word_timing
 
 
 class TapTiming:
@@ -58,7 +58,7 @@ class TapTiming:
         result = copy.deepcopy(project)
         for cue, (start, end) in zip(result["cues"], self.intervals):
             cue.update(start=start, end=end, reviewed=False)
-            cue.pop("alignment", None)
+            invalidate_word_timing(cue)
         result["alignment"] = {"method": "one-play"}
         validate(result)
         return result

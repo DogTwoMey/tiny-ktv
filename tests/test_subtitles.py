@@ -479,6 +479,61 @@ def test_playback_follow_keeps_selection_and_marks_focused_row(tmp_path, editor_
         editor.destroy()
 
 
+def test_reference_import_updates_selection_disk_and_mp4_with_different_line_count(tmp_path, monkeypatch, editor_app):
+    from biliktv.subtitle_editor import SubtitleEditor
+    from biliktv.alignment import apply_alignment
+    path = tmp_path / "subtitles.json"
+    original = replacement_project()
+    original["reference"]["text"] = "春天来了 燕子飞过远山\n春天来了"
+    save_project(path, original)
+    editor = SubtitleEditor(editor_app, path)
+    editor.withdraw()
+    rendered = []
+    try:
+        editor_app.update()
+        editor.tree.selection_set("2")
+        editor.tree.focus("2")
+        editor.selected()
+        save_project(editor.draft_path, original)
+        def align(data, *args):
+            return apply_alignment(data, [{"text": cue_text(c), "start": a, "end": b, "words": []}
+                for c, (a, b) in zip(data["cues"], [(0, 1.8), (2, 2)])])
+        monkeypatch.setattr("biliktv.subtitle_editor.align_project", align)
+        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: True)
+        editor.adopt_all()
+        editor_app.worker.join(3)
+        kind, payload = editor_app.events.get_nowait()
+        assert kind == "success"
+        payload[0](payload[1])
+        # Deliver the selection event before the worker's idle notification.
+        editor.tree.event_generate("<<TreeviewSelect>>", when="now")
+        assert editor.aligning and editor.current is None
+        editor_app.drain()
+        assert editor.current == 0 and editor.text.get() == "春天来了 燕子飞过远山"
+        assert len(editor.tree.get_children()) == 2
+        assert not editor.draft_path.exists()
+        assert load_project(path) == editor.project
+        assert load_project(next(tmp_path.glob("*.before-reference-*.json"))) == original
+        assert "未能定位" in editor.status.get()
+        editor.export()
+        assert not editor_app.busy and "审核" in editor.status.get()
+        for name in ("audio", "video"):
+            (tmp_path / original[name]).touch()
+        def render(video, audio, target, key, runner, *, subtitles):
+            rendered.append(subtitles.read_text(encoding="utf-8-sig"))
+            return target
+        monkeypatch.setattr("biliktv.pipeline.render", render)
+        editor.select_all()
+        editor.approve_selected()
+        editor.export()
+        editor_app.worker.join(3)
+        editor_app.drain()
+        assert len(rendered) == 1
+        assert "春天来了 燕子飞过远山" in rendered[0] and "春田" not in rendered[0]
+    finally:
+        editor.destroy()
+
+
 def test_alignment_cancel_and_failure_leave_saved_project_intact(tmp_path, monkeypatch, editor_app):
     from biliktv.subtitle_editor import SubtitleEditor
     import threading

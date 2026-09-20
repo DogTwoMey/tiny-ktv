@@ -43,6 +43,22 @@ try
 finally { listener.Stop(); }
 
 var cookieDirectory = Path.Combine(Path.GetTempPath(), "BiliKTV-cookie-test-" + Guid.NewGuid().ToString("N"));
+if (!OperatingSystem.IsWindows())
+{
+    var python = Environment.GetEnvironmentVariable("BILIKTV_PYTHON");
+    try
+    {
+        Environment.SetEnvironmentVariable("BILIKTV_PYTHON", null);
+        var store = new CookieStore(cookieDirectory);
+        if (store.Load() != "") throw new InvalidOperationException("Unavailable store restored a session");
+        try { store.Save("SESSDATA=synthetic"); throw new InvalidOperationException("Unavailable store accepted persistence"); }
+        catch (CredentialStoreException) { }
+        if (Directory.Exists(cookieDirectory)) throw new InvalidOperationException("Native credentials fell back to files");
+        Console.WriteLine("PASS: Missing native storage fails closed without credential files.");
+    }
+    finally { Environment.SetEnvironmentVariable("BILIKTV_PYTHON", python); }
+    return;
+}
 try
 {
     var store = new CookieStore(cookieDirectory);

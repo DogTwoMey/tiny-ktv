@@ -1,0 +1,107 @@
+"""Exercise authentication, media delivery and real pipeline work through HTTP."""
+import time
+from urllib.parse import quote
+
+import pytest
+from fastapi.testclient import TestClient
+
+from biliktv.runtime import Runner
+from biliktv.server import create_app, private_url
+
+TOKEN = "studio-test-token-" + "a" * 32
+
+
+@pytest.fixture
+def client(tmp_path):
+    app = create_app(tmp_path, token=TOKEN)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000),
+                    headers={"Authorization": "Bearer " + TOKEN}) as client:
+        yield client
+
+
+def test_auth_origin_host_and_settings_roundtrip(client):
+    assert client.get("/api/state", headers={"Authorization": ""}).status_code == 401
+    assert client.get("/api/state", headers={"Host": "evil.example"}).status_code == 403
+    assert client.post("/api/jobs", json={}, headers={"Origin": "https://evil.example"}).status_code == 403
+    defaults = client.get("/api/state").json()["settings"]
+    changed = {**defaults, "default_key": -2, "lyric_font_size": 64, "lyrics_source": "import"}
+    assert client.put("/api/settings", json=changed).json() == changed
+    assert client.get("/api/state").json()["settings"] == changed
+    assert client.put("/api/settings", json={**changed, "default_key": True}).status_code == 422
+    assert client.put("/api/settings", json={**changed, "lyric_color": "red;bad"}).status_code == 422
+    assert client.post("/api/jobs", json={"link": "https://evil.example/movie"}).status_code == 400
+
+
+def wait_job(client, identifier):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        job = next(j for j in client.get("/api/state").json()["jobs"] if j["id"] == identifier)
+        if job["status"] not in ("queued", "running"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError("Media job did not finish")
+
+
+def test_real_local_video_to_playable_ktv_and_http_ranges(client, tmp_path):
+    source = tmp_path / "fixture.mp4"
+    Runner().ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=1",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264",
+                    "-c:a", "aac", "-shortest", source)
+    response = client.post("/api/uploads", content=source.read_bytes(), headers={"X-Filename": quote("练唱.mp4")})
+    assert response.status_code == 201, response.text
+    upload = response.json()
+    assert upload["title"] == "练唱"
+    response = client.post("/api/jobs", json={"upload_id": upload["id"], "mode": "none", "key": 1,
+                                               "lyrics_source": "none"})
+    assert response.status_code == 202, response.text
+    job = wait_job(client, response.json()["id"])
+    assert job["status"] == "completed", job
+    url = "/api/assets/" + job["asset_id"] + "/media"
+    response = client.get(url, headers={"Range": "bytes=0-99"})
+    assert response.status_code == 206
+    assert len(response.content) == 100
+    assert response.headers["content-range"].startswith("bytes 0-99/")
+    assert response.headers["cache-control"] == "no-store"
+    assert client.head(url).status_code == 200
+    assert client.get(url + "?token=" + TOKEN, headers={"Authorization": ""}).status_code == 200
+    assert client.get("/api/state?token=" + TOKEN, headers={"Authorization": ""}).status_code == 401
+    assert client.get(url, headers={"Authorization": ""}).status_code == 401
+    state = client.get("/api/state").json()
+    assert "path" not in state["library"][0]
+    assert client.post("/api/cast", json={"asset_id": job["asset_id"], "device_id": "x"}).status_code == 400
+
+
+def test_project_import_path_escape_and_remote_import_rejected(client, tmp_path):
+    from biliktv.subtitles import save_project
+    folder = tmp_path / "project"
+    folder.mkdir()
+    external = tmp_path / "secret.mp4"
+    external.write_bytes(b"private")
+    project = {"version": 1, "title": "fixture", "language": "zh", "key": 0, "duration": 2,
+               "video": "../secret.mp4", "audio": "../secret.mp4", "cues": []}
+    path = folder / "subtitles.json"
+    save_project(path, project)
+    assert client.post("/api/assets/import", json={"path": str(path)}).status_code == 400
+    with TestClient(client.app, base_url="http://127.0.0.1", client=("192.168.1.2", 50000),
+                    headers={"Authorization": "Bearer " + TOKEN}) as remote:
+        assert remote.post("/api/assets/import", json={"path": str(external)}).status_code == 403
+
+
+def test_expiring_dlna_media_ticket_has_no_api_authority(client, tmp_path):
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"0" * 200)
+    asset = client.app.state.studio.register(path)
+    client.app.state.tickets["scopedticket"] = {"asset_id": asset["id"], "expires": time.time() + 10, "address": "127.0.0.1"}
+    client.app.state.tickets["expiredticket"] = {"asset_id": asset["id"], "expires": 1, "address": "127.0.0.1"}
+    assert client.get("/api/cast/media/expiredticket", headers={"Authorization": ""}).status_code == 404
+    response = client.get("/api/cast/media/scopedticket", headers={"Authorization": "", "Range": "bytes=10-19"})
+    assert response.status_code == 206
+    assert response.content == b"0" * 10
+    assert client.get("/api/state", headers={"Authorization": "Bearer scopedticket"}).status_code == 401
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8930", "http://169.254.169.254", "https://192.168.1.2",
+                                   "http://user@192.168.1.2", "http://example.com", "http://10.1.1.1/private"])
+def test_public_origin_rejects_unsafe_configuration(url):
+    with pytest.raises(ValueError):
+        private_url(url)

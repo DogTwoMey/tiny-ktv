@@ -80,6 +80,7 @@ def validate(project, reviewed=False):
                     raise ValueError("每行字幕或注音最多 500 字，不能含换行或控制字符")
         if not cue_text(cue).strip() or len(cue_text(cue)) > 500:
             raise ValueError("每行字幕需要 1 至 500 字")
+        validate_words(cue)
         alignment = cue.get("alignment")
         if alignment is not None:
             if not isinstance(alignment, dict) or type(alignment.get("uncertain")) is not bool:
@@ -110,6 +111,75 @@ def validate(project, reviewed=False):
 def cue_text(cue):
     """Join the visible lyric text independently of ruby readings."""
     return "".join(t["text"] for t in cue["tokens"])
+
+
+def validate_words(cue):
+    """Validate optional acoustic word intervals against the exact visible line."""
+    if "words" not in cue:
+        return
+    words = cue["words"]
+    if not isinstance(words, list) or not 1 <= len(words) <= 500:
+        raise ValueError("逐字时间轴需要 1 至 500 个有效词组")
+    previous = cue["start"]
+    for word in words:
+        if not isinstance(word, dict) or not isinstance(word.get("text"), str) or not word["text"].strip():
+            raise ValueError("逐字时间轴必须包含文字")
+        start, end = word.get("start"), word.get("end")
+        if any(type(t) not in (int, float) or not math.isfinite(t) for t in (start, end)):
+            raise ValueError("逐字时间必须是有限的秒数")
+        if not previous <= start < end <= cue["end"]:
+            raise ValueError("逐字时间必须依次排列、不重叠且在本句范围内")
+        previous = end
+    if "".join(word["text"] for word in words) != cue_text(cue):
+        raise ValueError("逐字时间轴与歌词不一致，请重新对齐")
+
+
+def invalidate_word_timing(cue, original=None):
+    """Discard acoustic timing after text or boundary edits; ruby edits keep it."""
+    if original is None or any(cue[key] != original[key] for key in ("start", "end")) or cue_text(cue) != cue_text(original):
+        cue.pop("words", None)
+        cue.pop("alignment", None)
+        cue["reviewed"] = False
+    elif cue["tokens"] != original["tokens"]:
+        cue["reviewed"] = False
+
+
+def aligned_words(cue, source_words):
+    """Retain model intervals only when every lyric character has acoustic support."""
+    target, cursor, words, pending = cue_text(cue), 0, [], ""
+    try:
+        for source in source_words:
+            content = "".join(source["word"].split())
+            if not content:
+                continue
+            start, end = round(float(source["start"]), 3), round(float(source["end"]), 3)
+            if not math.isfinite(start) or not math.isfinite(end) or start > end:
+                return []
+            begin = cursor
+            for char in content:
+                while cursor < len(target) and target[cursor].isspace():
+                    cursor += 1
+                if cursor == len(target) or target[cursor] != char:
+                    return []
+                cursor += 1
+            text = target[begin:cursor]
+            if start == end:
+                if any(char.isalnum() for char in content):
+                    return []
+                if words:
+                    words[-1]["text"] += text
+                else:
+                    pending += text
+            else:
+                words.append({"text": pending + text, "start": start, "end": end})
+                pending = ""
+        if target[cursor:].strip() or not words or pending:
+            return []
+        words[-1]["text"] += target[cursor:]
+        validate_words({**cue, "words": words})
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return []
+    return words
 
 
 def annotate(text, language):
@@ -216,12 +286,23 @@ def parse_notation(text):
 
 def font_path(language="ja"):
     """Select an installed CJK font for the recognized subtitle language."""
+    override = os.environ.get("BILIKTV_FONT")
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_file():
+            raise RuntimeError("BILIKTV_FONT 指定的字体文件不存在")
+        return path
     fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     names = ("msyh.ttc", "simhei.ttf", "simsun.ttc") if language.startswith("zh") else ("meiryo.ttc", "YuGothM.ttc", "msgothic.ttc", "msyh.ttc")
-    for name in names:
-        if (fonts / name).exists():
-            return fonts / name
-    raise RuntimeError("请安装 Windows 中文字体" if language.startswith("zh") else "请安装 Windows 日语补充字体后再预览或导出字幕")
+    mac = ("PingFang.ttc", "STHeiti Medium.ttc", "ヒラギノ角ゴシック W3.ttc") if language.startswith("zh") else ("ヒラギノ角ゴシック W3.ttc", "Hiragino Sans GB.ttc", "PingFang.ttc")
+    candidates = [fonts / name for name in names]
+    candidates += [Path("/System/Library/Fonts") / name for name in mac]
+    for folder in ("/usr/share/fonts/opentype/noto", "/usr/share/fonts/truetype/noto", "~/.local/share/fonts", "~/Library/Fonts"):
+        candidates += [Path(folder).expanduser() / name for name in ("NotoSansCJK-Regular.ttc", "NotoSansJP-Regular.ttf", "NotoSansSC-Regular.ttf")]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise RuntimeError("请安装 Noto Sans CJK 字体，或用 BILIKTV_FONT 指定中日文字体文件")
 
 
 def subtitle_style(project):
@@ -230,7 +311,7 @@ def subtitle_style(project):
     if not isinstance(supplied, dict):
         raise ValueError("字幕样式格式无效")
     style = {**STYLE_DEFAULTS, **supplied}
-    if style["mode"] not in ("static", "sweep") or not isinstance(style["color"], str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", style["color"]):
+    if style["mode"] not in ("static", "sweep", "karaoke") or not isinstance(style["color"], str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", style["color"]):
         raise ValueError("字幕模式或颜色无效")
     for field, low, high in (("font_size", 24, 80), ("bottom", 60, 240)):
         if type(style[field]) is not int or not low <= style[field] <= high:
@@ -286,6 +367,23 @@ def preview(cue, language="ja", style=None, progress=0, full_frame=False):
         left, right = lyric_bounds(base, ruby, groups)
         edge = max(0, min(1280, round(left + (right - left) * max(0, min(1, progress)))))
         picture.paste(overlay.crop((0, 0, edge, picture.height)), (0, 0))
+    elif style["mode"] == "karaoke" and cue.get("words"):
+        position = cue["start"] + max(0, min(1, progress)) * (cue["end"] - cue["start"])
+        offset = 0
+        for token, x, y in groups:
+            overlay = picture.copy()
+            ImageDraw.Draw(overlay).text((x, y if full_frame else 90), token["text"], font=base,
+                                        fill=style["color"], anchor="mt", stroke_width=2, stroke_fill="black")
+            cursor, left = "", x - base.getlength(token["text"]) / 2
+            for text, start, end in word_fragments(cue, offset, len(token["text"])):
+                fraction = max(0, min(1, (position - start) / (end - start)))
+                begin = left + base.getlength(cursor)
+                cursor += text
+                edge = begin + (left + base.getlength(cursor) - begin) * fraction
+                a, b = max(0, math.floor(begin)), min(1280, math.ceil(edge))
+                if fraction > 0 and b > a:
+                    picture.paste(overlay.crop((a, 0, b, picture.height)), (a, 0))
+            offset += len(token["text"])
     return picture
 
 
@@ -327,7 +425,8 @@ def cue_warning(cue):
     from .kana_check import check_status
     length = len(cue_text(cue).replace(" ", ""))
     duration = cue["end"] - cue["start"]
-    return "、".join(label for yes, label in (((cue.get("alignment") or {}).get("uncertain"), "对齐待核"),
+    alignment = cue.get("alignment") or {}
+    return "、".join(label for yes, label in ((alignment.get("uncertain"), "时间待打点" if alignment.get("estimated") else "对齐待核"),
                        (bool(cue.get("kana_check")) and check_status(cue) != "读音已听审", "读音待核"),
                        (duration < .6, "过短"), (length > 45, "长句"), (length / max(duration, .001) > 12, "偏快")) if yes)
 
@@ -338,7 +437,7 @@ def shift_cues(project, indices, seconds):
     for index in indices:
         cue = result["cues"][index]
         cue.update(start=round(cue["start"] + seconds, 3), end=round(cue["end"] + seconds, 3), reviewed=False)
-        cue.pop("alignment", None)
+        invalidate_word_timing(cue)
     validate(result)
     return result
 
@@ -372,6 +471,29 @@ def ass_time(seconds):
     return f"{ticks // 360000}:{ticks // 6000 % 60:02}:{ticks // 100 % 60:02}.{ticks % 100:02}"
 
 
+def word_fragments(cue, offset, length):
+    """Intersect timed words with a ruby token without inventing word boundaries."""
+    cursor = 0
+    for word in cue.get("words", []):
+        end = cursor + len(word["text"])
+        start_at, end_at = max(offset, cursor), min(offset + length, end)
+        if start_at < end_at:
+            yield word["text"][start_at - cursor:end_at - cursor], word["start"], word["end"]
+        cursor = end
+
+
+def karaoke_text(cue, offset, length):
+    """Build escaped ASS syllables with silent gaps and actual model intervals."""
+    parts, previous, origin = [], 0, round(cue["start"] * 100)
+    for text, start, end in word_fragments(cue, offset, length):
+        a, b = round(start * 100) - origin, round(end * 100) - origin
+        if a > previous:
+            parts.append(f"{{\\k{a - previous}}}")
+        parts.append(f"{{\\kf{b - a}}}" + ass_text(text))
+        previous = b
+    return "".join(parts)
+
+
 def write_ass(project, path):
     """Build positioned ASS events for approved lyrics and ruby readings."""
     validate(project, reviewed=True)
@@ -384,12 +506,13 @@ def write_ass(project, path):
              "[V4+ Styles]", "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
              f"Style: Default,{family},48,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,8,0,0,0,1", "",
              "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
-    def event(start, end, text, tags, layer=0):
-        lines.append(f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{{{tags}}}" + ass_text(text))
+    def event(start, end, text, tags, layer=0, markup=False):
+        lines.append(f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{{{tags}}}" + (text if markup else ass_text(text)))
     for index, cue in enumerate(project["cues"]):
         base, ruby, groups = layout(cue, language=project["language"], style=style)
         left, right = lyric_bounds(base, ruby, groups)
         milliseconds = round((cue["end"] - cue["start"]) * 1000)
+        offset = 0
         for token, x, y in groups:
             for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
                 if text:
@@ -397,10 +520,13 @@ def write_ass(project, path):
                     size = sum(font.getmetrics())
                     top -= font.getbbox(text)[1]
                     tags = f"\\an8\\pos({x:.2f},{top})\\fs{size}"
-                    event(cue["start"], cue["end"], text, tags)
+                    timed = style["mode"] == "karaoke" and bool(cue.get("words")) and font is base
+                    content = karaoke_text(cue, offset, len(text)) if timed else text
+                    event(cue["start"], cue["end"], content, tags + (f"\\1c{color}\\2c&HFFFFFF&" if timed else ""), markup=timed)
                     if style["mode"] == "sweep":
                         sweep = f"\\1c{color}\\clip({int(left)},0,{int(left)},720)\\t(0,{milliseconds},\\clip({int(left)},0,{math.ceil(right)},720))"
                         event(cue["start"], cue["end"], text, tags + sweep, 1)
+            offset += len(token["text"])
         lead = max(project["cues"][index - 1]["start"] if index else 0, cue["start"] - 3)
         if style["next_line"] and lead < cue["start"]:
             base, ruby, groups = layout(cue, language=project["language"],

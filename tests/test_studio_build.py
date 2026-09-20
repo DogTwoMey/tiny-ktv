@@ -1,0 +1,119 @@
+import json
+from pathlib import Path
+
+import pytest
+from packaging.markers import default_environment
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
+from scripts.build_studio import DOCS, LOCKS, assemble, build, native_rid
+
+
+def write(root, name, text="fixture"):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def source_tree(root):
+    for name in (*DOCS, *LOCKS.values(), "requirements-web.lock", "scripts/build_studio.py"):
+        write(root, name)
+    write(root, "pyproject.toml", '[project]\nversion = "0.5.0"\n')
+    write(root, "biliktv/server.py", "CURRENT_WORKING_SOURCE = True\n")
+    for name in ("index.html", "assets/app.js", "assets/app.css", "manifest.webmanifest"):
+        write(root, "web/dist/" + name)
+    for name in ("package.json", "index.html", "vite.config.ts", "tsconfig.json", "src/main.tsx", "public/icon.svg"):
+        write(root, "web/" + name)
+    write(root, "web/package-lock.json", json.dumps({"packages": {"": {}, "node_modules/react": {}}}))
+    write(root, "web/node_modules/react/LICENSE", "React license")
+    write(root, "bridge/Program.cs")
+    write(root, "bridge/BiliKtv.Bridge.csproj")
+    for name in ("LICENSE", "README.md", ".editorconfig", "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", "global.json", "version.txt"):
+        write(root, "vendor/downkyicore/" + name)
+    for folder in ("DownKyi.Core", "src/DownKyi.Application", "src/DownKyi.Domain", "src/DownKyi.Infrastructure"):
+        write(root, "vendor/downkyicore/" + folder + "/Source.cs")
+    cache = root / "package-cache"
+    write(cache, "component/1.0/LICENSE.txt", "NuGet license")
+    write(cache, "component/1.0/secret.token", "SECRET_SENTINEL")
+    write(root, "bridge/obj/project.assets.json", json.dumps({"packageFolders": {str(cache): {}},
+          "libraries": {"component/1.0": {"type": "package", "path": "component/1.0"}}}))
+
+
+@pytest.mark.parametrize("rid", LOCKS)
+def test_bundle_allowlist_keeps_working_source_and_excludes_private_state(tmp_path, rid):
+    source, published, destination = (tmp_path / name for name in ("source", "publish", "bundle"))
+    source_tree(source)
+    for name in (".local/access.token", ".models/voice.pt", "output/private.mp4", ".env",
+                 "biliktv/session.dat", "web/dist/private.json", "web/dist/.env", "web/src/private.token",
+                 "bridge/obj/generated.cs", "vendor/downkyicore/DownKyi.Core/bin/private.cs"):
+        write(source, name, "SECRET_SENTINEL")
+    apphost = "BiliKtv.Bridge.exe" if rid == "win-x64" else "BiliKtv.Bridge"
+    for name in (apphost, "BiliKtv.Bridge.dll", "BiliKtv.Bridge.deps.json", "BiliKtv.Bridge.runtimeconfig.json", "libcoreclr.so"):
+        write(published, name)
+    for name in ("session.dat", "access.token", "private.json", "debug.pdb"):
+        write(published, name, "SECRET_SENTINEL")
+    assemble(source, published, destination, rid)
+    files = [path for path in destination.rglob("*") if path.is_file()]
+    assert all(b"SECRET_SENTINEL" not in path.read_bytes() for path in files)
+    assert (destination / "biliktv/server.py").read_text() == "CURRENT_WORKING_SOURCE = True\n"
+    assert (destination / ".build" / apphost).is_file()
+    assert (destination / "licenses/web/react/LICENSE").read_text() == "React license"
+    assert (destination / "licenses/nuget/component/1.0/LICENSE.txt").read_text() == "NuGet license"
+    assert (destination / "vendor/downkyicore/DownKyi.Core/Source.cs").is_file()
+    assert json.loads((destination / "bundle.json").read_text())["kind"] == "source-worker"
+    extension = "cmd" if rid == "win-x64" else "sh"
+    installer = (destination / f"install.{extension}").read_text()
+    assert LOCKS[rid] in installer and "requirements-web.lock" in installer
+    assert "uv pip sync" in installer
+    assert "biliktv.server" in (destination / f"start.{extension}").read_text()
+    assert "Python 3.12" in (destination / "BUNDLE.md").read_text()
+
+
+def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    write(source, "pyproject.toml", '[project]\nversion = "0.5.0"\n')
+    archive = write(tmp_path, "BiliKTV-Studio-0.5.0-win-x64-source-worker.zip", "existing")
+    monkeypatch.setattr("scripts.build_studio.subprocess.run", lambda *_a, **_k: pytest.fail("Must refuse existing outputs before building"))
+    with pytest.raises(FileExistsError):
+        build("win-x64", tmp_path, source)
+    assert archive.read_text() == "existing"
+
+
+def test_unknown_host_needs_explicit_target(monkeypatch):
+    monkeypatch.setattr("scripts.build_studio.platform.system", lambda: "Linux")
+    monkeypatch.setattr("scripts.build_studio.platform.machine", lambda: "aarch64")
+    assert native_rid() is None
+
+
+@pytest.mark.parametrize("rid,system,platform_name,machine", [
+    ("win-x64", "Windows", "win32", "AMD64"),
+    ("linux-x64", "Linux", "linux", "x86_64"),
+    ("osx-arm64", "Darwin", "darwin", "arm64"),
+])
+def test_worker_and_web_locks_agree_for_target(rid, system, platform_name, machine):
+    root = Path(__file__).resolve().parents[1]
+    environment = default_environment() | {"sys_platform": platform_name, "platform_system": system,
+        "platform_machine": machine, "python_version": "3.12", "python_full_version": "3.12.0",
+        "os_name": "nt" if system == "Windows" else "posix", "implementation_version": "3.12.0",
+        "implementation_name": "cpython", "platform_python_implementation": "CPython", "extra": ""}
+
+    def pins(name):
+        result = {}
+        for line in (root / name).read_text(encoding="utf-8").splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            requirement = Requirement(line)
+            if requirement.marker and not requirement.marker.evaluate(environment):
+                continue
+            package = canonicalize_name(requirement.name)
+            pin = requirement.url or str(requirement.specifier)
+            assert requirement.url or (pin.startswith("==") and "," not in pin), (name, line)
+            assert result.get(package, pin) == pin, (name, package)
+            result[package] = pin
+        return result
+
+    worker, web = pins(LOCKS[rid]), pins("requirements-web.lock")
+    shared = worker.keys() & web.keys()
+    assert shared
+    assert {name: worker[name] for name in shared} == {name: web[name] for name in shared}

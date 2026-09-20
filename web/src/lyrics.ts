@@ -1,0 +1,121 @@
+import type { Cue, Token } from "./types";
+
+export function cueText(cue: Cue) {
+  return cue.tokens.map((token) => token.text).join("");
+}
+export function notation(cue: Cue) {
+  return cue.tokens
+    .map((token) => (token.ruby ? `{${token.text}|${token.ruby}}` : token.text))
+    .join("");
+}
+
+// Keep the established {漢字|かんじ} notation editable without interpreting markup.
+export function parseNotation(text: string): Token[] {
+  if (!text.trim() || text.length > 1500 || /[\x00-\x1f]/.test(text))
+    throw new Error("请输入一行有效歌词。");
+  const parts = text.split(/(\{[^{}|]+\|[^{}|]+\})/).filter(Boolean);
+  const result = parts.map((part) => {
+    const match = /^\{([^{}|]+)\|([^{}|]+)\}$/.exec(part);
+    if (match) return { text: match[1], ruby: match[2] };
+    if (/[{}]/.test(part))
+      throw new Error("注音格式为 {漢字|かんじ}，普通花括号请使用全角字符。");
+    return { text: part, ruby: "" };
+  });
+  if (result.reduce((length, token) => length + token.text.length, 0) > 500)
+    throw new Error("每行歌词最多 500 字。");
+  return result;
+}
+
+export function activeCue(cues: Cue[], time: number) {
+  return cues.findIndex((cue) => cue.start <= time && time < cue.end);
+}
+
+export function progress(start: number, end: number, time: number) {
+  return end <= start
+    ? 0
+    : Math.max(0, Math.min(1, (time - start) / (end - start)));
+}
+
+// Split timed groups at ruby boundaries without changing their real word interval.
+export function timedTokens(cue: Cue, time: number) {
+  let tokenOffset = 0;
+  return cue.tokens.map((token) => {
+    const tokenStart = tokenOffset;
+    tokenOffset += token.text.length;
+    let wordOffset = 0;
+    const pieces = (cue.words || []).flatMap((word) => {
+      const wordStart = wordOffset;
+      wordOffset += word.text.length;
+      const start = Math.max(tokenStart, wordStart);
+      const end = Math.min(tokenOffset, wordOffset);
+      if (start >= end) return [];
+      const filled = progress(word.start, word.end, time) * word.text.length;
+      return [
+        {
+          text: word.text.slice(start - wordStart, end - wordStart),
+          fill: Math.max(
+            0,
+            Math.min(1, (filled - (start - wordStart)) / (end - start)),
+          ),
+        },
+      ];
+    });
+    return { ...token, pieces };
+  });
+}
+
+export function formatTime(seconds: number) {
+  if (!Number.isFinite(seconds)) return "0:00";
+  return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+}
+
+// Editing text or its enclosing interval invalidates model-derived word timestamps.
+export function editCue(
+  cue: Cue,
+  text: string,
+  start: number,
+  end: number,
+): Cue {
+  const tokens = parseNotation(text);
+  const changed =
+    tokens.map((token) => token.text).join("") !== cueText(cue) ||
+    start !== cue.start ||
+    end !== cue.end;
+  const result = { ...cue, tokens, start, end, reviewed: false };
+  if (changed) delete result.words;
+  return result;
+}
+
+// LRC provides line timestamps; word tracking stays unavailable until alignment.
+export function parseLrc(text: string, duration: number): Cue[] {
+  let offset = 0;
+  const offsetMatch = text.match(/\[offset:([+-]?\d+)\]/i);
+  if (offsetMatch) offset = Number(offsetMatch[1]) / 1000;
+  const rows: { start: number; text: string }[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const matches = [...line.matchAll(/\[(\d+):(\d{1,2}(?:\.\d{1,3})?)\]/g)];
+    const content = line.replace(/\[[^\]]+\]/g, "").trim();
+    if (!content) continue;
+    for (const match of matches)
+      rows.push({
+        start: Math.max(0, Number(match[1]) * 60 + Number(match[2]) + offset),
+        text: content,
+      });
+  }
+  rows.sort((a, b) => a.start - b.start);
+  if (!rows.length)
+    throw new Error("没有找到 LRC 时间标签，例如 [00:12.50]歌词。");
+  if (
+    rows.some(
+      (row, i) =>
+        row.start >= duration || (i > 0 && row.start === rows[i - 1].start),
+    )
+  )
+    throw new Error("LRC 包含重复或超出视频时长的时间，请先修正。");
+  return rows.map((row, i) => ({
+    start: row.start,
+    end: rows[i + 1]?.start ?? duration,
+    tokens: parseNotation(row.text),
+    reviewed: false,
+  }));
+}

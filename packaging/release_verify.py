@@ -114,6 +114,15 @@ def main(args):
         assert app.key.get() == "+0"
         app.destroy()
         report["checks"].append("Tk/Tcl and complete desktop initialization")
+        from fastapi.testclient import TestClient
+        from biliktv.server import create_app
+        studio = create_app(DATA_ROOT / "studio-verification", token="release-verification-" + "a" * 32)
+        with TestClient(studio, base_url="http://127.0.0.1") as client:
+            assert client.get("/").status_code == 200
+            assert client.get("/api/state").status_code == 401
+            state = client.get("/api/state", headers={"Authorization": "Bearer " + studio.state.token})
+            assert state.status_code == 200 and state.json()["settings"]["default_mode"] == "all"
+        report["checks"].append("Bundled studio client and authenticated local API")
         from biliktv.pipeline import make_ktv
         from biliktv.separate import prepare_models
         prepare_models("male")

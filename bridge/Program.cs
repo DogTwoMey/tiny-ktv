@@ -153,6 +153,7 @@ try
             Console.WriteLine(JsonSerializer.Serialize(new { ok = false,
                 error = error is BilibiliApiResponseException e ? $"BILIBILI_{e.Code ?? -1}" :
                     error is HttpRequestException ? "NETWORK" :
+                    error is CredentialStoreException ? "SECURE_STORAGE_UNAVAILABLE" :
                     error is OperationCanceledException ? "TIMEOUT" : "REQUEST_FAILED" }));
         }
     }
