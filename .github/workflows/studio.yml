@@ -30,7 +30,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -r requirements-web.lock pytest pillow pykakasi imageio-ffmpeg av requests
+      - run: python -m pip install -r requirements-web.lock pytest pillow pykakasi imageio-ffmpeg av requests qrcode==8.2
       - run: python -m pytest tests/test_server.py tests/test_server_security.py tests/test_server_launch.py tests/test_studio.py tests/test_casting.py tests/test_credentials.py -q
       - run: python -m compileall -q biliktv
   source-worker-build:
