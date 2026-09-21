@@ -1,0 +1,10 @@
+# Media editing, mixing and stage output; AI processing is installed separately.
+-r requirements-web.in
+av
+imageio-ffmpeg
+numpy
+pillow
+pykakasi
+qrcode
+requests
+soundfile

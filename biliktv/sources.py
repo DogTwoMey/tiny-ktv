@@ -31,14 +31,35 @@ class BilibiliSource:
 
 class LocalSource:
     id = "local"
-    name = "本地视频"
+    name = "本地媒体"
 
-    def __init__(self, path):
+    def __init__(self, path, runner=None):
         from pathlib import Path
         self.path = Path(path).resolve()
+        self.runner = runner
 
     def acquire(self, directory, page=1):
-        """Use registered local media without copying it into the download stage."""
+        """Keep local media intact and provide a compact canvas for audio sources."""
+        import av
+        import math
+        from pathlib import Path
+        from .runtime import Runner
+        with av.open(str(self.path)) as container:
+            if not container.streams.audio:
+                raise ValueError("素材没有可用音轨")
+            if not container.streams.video:
+                stream = container.streams.audio[0]
+                duration = float(stream.duration * stream.time_base) if stream.duration is not None else (container.duration or 0) / 1_000_000
+            else:
+                duration = None
+        if duration is not None:
+            if not math.isfinite(duration) or not 0 < duration <= 24 * 3600:
+                raise ValueError("无法确定音频时长，或素材超过 24 小时")
+            video = Path(directory) / "source-video.mp4"
+            (self.runner or Runner()).ffmpeg("-f", "lavfi", "-i", "color=c=0x132330:s=1280x720:r=25",
+                "-t", f"{duration:.9f}", "-an", "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", video)
+            return {"title": self.path.stem, "video": video, "audio": self.path}
         return {"title": self.path.stem, "video": self.path, "audio": self.path}
 
     @staticmethod

@@ -1,5 +1,7 @@
 # BiliKTV Studio 验证记录
 
+最新 0.7 K 歌资源工作室的回归、GPU、交互和轻量包验证见 [K 歌验证记录](docs/KARAOKE_VALIDATION.md)。以下保留 0.6 重构基线。
+
 本次记录对应当前工作区的 Studio 重构，运行环境为 Windows、Python 3.12、Node.js 22 和 .NET 10。
 
 ## 自动化与实际媒体流程

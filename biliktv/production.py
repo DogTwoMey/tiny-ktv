@@ -1,0 +1,307 @@
+"""Reusable stem mixing and aligned audio exports for karaoke projects."""
+import copy
+import csv
+import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import uuid
+import zipfile
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .runtime import CREATE_NO_WINDOW, Runner, ffmpeg_path, media_environment, separator_command
+
+STEM_LABELS = {"source": "原声", "instrumental": "伴奏", "vocals": "完整人声",
+               "male": "男声（实验性）", "female": "女声（实验性）", "processed": "当前混音",
+               "drums": "鼓", "bass": "贝司", "other": "其他乐器", "guitar": "吉他",
+               "keys": "键盘", "harmony": "和声"}
+
+
+class Marker(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    time: float = Field(ge=0, allow_inf_nan=False)
+    label: str = Field(min_length=1, max_length=100)
+
+    @field_validator("label")
+    @classmethod
+    def plain_label(cls, value):
+        """Keep exported marker rows readable in every DAW."""
+        if any(ord(char) < 32 for char in value):
+            raise ValueError("段落名称不能包含控制字符")
+        return value
+
+
+class MixSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    key: int = Field(default=0, ge=-12, le=12)
+    tempo: float = Field(default=1, ge=.5, le=1.5, allow_inf_nan=False)
+    gains: dict[str, float] = Field(default_factory=lambda: {"processed": 0})
+    sample_rate: Literal[44100, 48000] = 48000
+    quality: Literal["standard", "rubberband"] = "rubberband"
+    bpm: float | None = Field(default=None, ge=40, le=240, allow_inf_nan=False)
+    beats_per_bar: int = Field(default=4, ge=2, le=12)
+    beat_offset: float = Field(default=0, ge=0, allow_inf_nan=False)
+    markers: list[Marker] = Field(default_factory=list, max_length=1000)
+    click: bool = False
+
+    @field_validator("gains")
+    @classmethod
+    def known_gains(cls, value):
+        """Validate stem identifiers and dB values before constructing filters."""
+        if not value:
+            raise ValueError("请至少选择一个音轨")
+        if any(name not in STEM_LABELS or not math.isfinite(db) or not -60 <= db <= 12
+               for name, db in value.items()):
+            raise ValueError("音轨增益需要在 -60 至 +12 dB 之间")
+        return value
+
+
+@lru_cache(maxsize=4)
+def _rubberband_available(executable):
+    """Cache filter availability for the selected encoder executable."""
+    result = subprocess.run([executable, "-hide_banner", "-filters"], capture_output=True,
+                            text=True, timeout=15, creationflags=CREATE_NO_WINDOW)
+    return result.returncode == 0 and any(" rubberband " in line for line in result.stdout.splitlines())
+
+
+def rubberband_available():
+    """Inspect the actual worker encoder for pitch-preserving stretching."""
+    return _rubberband_available(ffmpeg_path())
+
+
+def stem_paths(project, folder):
+    """Resolve only in-project stem files, including legacy processed audio."""
+    folder = Path(folder).resolve()
+    entries = project.get("stems", {})
+    if not isinstance(entries, dict) or any(key not in STEM_LABELS for key in entries):
+        raise ValueError("工程音轨清单无效")
+    result = {}
+    for key, value in {**entries, "processed": project["audio"]}.items():
+        if not isinstance(value, str):
+            raise ValueError("工程音轨路径无效")
+        path = (folder / value).resolve()
+        if not path.is_relative_to(folder):
+            raise ValueError("音轨必须位于工程目录中")
+        if path.is_file():
+            result[key] = path
+    return result
+
+
+def describe(project_path):
+    """Describe available production assets without exposing worker paths."""
+    from .subtitles import load_project
+    project_path = Path(project_path)
+    project = load_project(project_path)
+    paths = stem_paths(project, project_path.parent)
+    defaults = MixSettings.model_validate(project.get("mix_settings", {"key": project["key"]})).model_dump()
+    return {"stems": [{"id": name, "label": label, "available": name in paths}
+                      for name, label in STEM_LABELS.items()],
+            "mix_defaults": defaults, "quality": {"rubberband": rubberband_available()},
+            "can_separate": "source" in paths, "inference": project.get("inference"),
+            "separation_quality": project.get("separation_quality", "standard")}
+
+
+def _settings(settings, duration):
+    """Validate recipe timing and processing capabilities before rendering."""
+    settings = settings if isinstance(settings, MixSettings) else MixSettings.model_validate(settings)
+    if any(marker.time > duration for marker in settings.markers) or settings.beat_offset > duration:
+        raise ValueError("段落或节拍起点超出歌曲时长")
+    if settings.click and settings.bpm is None:
+        raise ValueError("导出节拍器需要先填写 BPM")
+    if settings.quality == "rubberband" and not rubberband_available():
+        raise ValueError("当前 FFmpeg 不支持 Rubber Band；请选择标准处理或安装支持该滤镜的版本")
+    return settings
+
+
+def audio_filter(settings):
+    """Build independent pitch and tempo processing at the export sample rate."""
+    rate, factor = settings.sample_rate, 2 ** (settings.key / 12)
+    if settings.quality == "rubberband":
+        return f"aresample={rate},rubberband=tempo={settings.tempo:.12f}:pitch={factor:.12f}:formant=preserved"
+    filters = [f"aresample={rate}"]
+    if settings.key:
+        filters += [f"asetrate={rate}*{factor:.12f}", f"aresample={rate}"]
+    tempo = settings.tempo / factor
+    while tempo < .5:
+        filters.append("atempo=0.5")
+        tempo /= .5
+    while tempo > 2:
+        filters.append("atempo=2")
+        tempo /= 2
+    if abs(tempo - 1) > 1e-9:
+        filters.append(f"atempo={tempo:.12f}")
+    return ",".join(filters)
+
+
+def _publish(part, target):
+    """Publish complete media without replacing a concurrently created file."""
+    if os.name == "nt":
+        part.rename(target)
+    else:
+        os.link(part, target)
+        part.unlink()
+
+
+def _write_click(target, duration, settings, runner, start=0):
+    """Generate a bar-accented click track on the transformed song timeline."""
+    import numpy as np
+    import soundfile as sf
+    rate = settings.sample_rate
+    frames = round(duration / settings.tempo * rate)
+    spacing = 60 / (settings.bpm * settings.tempo) * rate
+    offset = (settings.beat_offset - start) / settings.tempo * rate
+    length = round(.025 * rate)
+    wave_time = np.arange(length) / rate
+    pulse = [(.25 * np.sin(2 * np.pi * hz * wave_time) * np.exp(-wave_time * 150)).astype("float32")
+             for hz in (1400, 900)]
+    with sf.SoundFile(target, "w", samplerate=rate, channels=2, subtype="PCM_24") as output:
+        for start in range(0, frames, rate):
+            runner.check()
+            chunk = np.zeros(min(rate, frames - start), dtype="float32")
+            first = max(0, math.ceil((start - length - offset) / spacing))
+            last = math.floor((start + len(chunk) - 1 - offset) / spacing)
+            for beat in range(first, last + 1):
+                position = round(offset + beat * spacing)
+                a, b = max(start, position), min(start + len(chunk), position + length)
+                if b > a:
+                    sound = pulse[0 if beat % settings.beats_per_bar == 0 else 1]
+                    chunk[a-start:b-start] += sound[a-position:b-position]
+            output.write(np.column_stack((chunk, chunk)))
+
+
+def render_mix(project, folder, target, settings, runner=None, start=0, length=None):
+    """Render selected stems to a complete stereo 24-bit WAV with peak protection."""
+    runner = runner or Runner()
+    runner.check()
+    settings = _settings(settings, project["duration"])
+    if type(start) not in (int, float) or not math.isfinite(start) or not 0 <= start < project["duration"]:
+        raise ValueError("试听起点超出歌曲时长")
+    if length is not None and (type(length) not in (int, float) or not math.isfinite(length) or length <= 0):
+        raise ValueError("试听时长必须为正数")
+    duration = min(length, project["duration"] - start) if length is not None else project["duration"] - start
+    paths = stem_paths(project, folder)
+    gains = settings.gains
+    if any(name not in paths for name in gains):
+        raise ValueError("所选音轨尚未生成，请先重新分离")
+    target = Path(target)
+    if target.exists():
+        raise FileExistsError("输出文件已存在")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(f".{target.stem}-{uuid.uuid4().hex}.part.wav")
+    frames = round(duration / settings.tempo * settings.sample_rate)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".mix-", dir=target.parent) as temporary:
+            args, filters, labels = [], [], []
+            for index, (name, db) in enumerate(gains.items()):
+                args.extend(["-ss", f"{start:.9f}", "-t", f"{duration:.9f}", "-i", paths[name]])
+                filters.append(f"[{index}:a:0]{audio_filter(settings)},volume={10 ** (db / 20):.12f},"
+                               f"apad,atrim=end_sample={frames},asetpts=PTS-STARTPTS[a{index}]")
+                labels.append(f"[a{index}]")
+            if settings.click:
+                click = Path(temporary) / "click.wav"
+                _write_click(click, duration, settings, runner, start)
+                index = len(gains)
+                args.extend(["-i", click])
+                filters.append(f"[{index}:a:0]anull[a{index}]")
+                labels.append(f"[a{index}]")
+            filters.append("".join(labels) + f"amix=inputs={len(labels)}:normalize=0,"
+                           f"alimiter=limit=0.98:level=false:latency=1,apad,atrim=end_sample={frames}[mix]")
+            runner.ffmpeg(*args, "-filter_complex", ";".join(filters), "-map", "[mix]",
+                          "-ac", "2", "-ar", str(settings.sample_rate), "-c:a", "pcm_s24le", part)
+            runner.check()
+            _publish(part, target)
+        return target
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def export_daw_bundle(project, folder, target, settings, runner=None):
+    """Export aligned WAV stems, mix, optional click and tempo-aware cue markers."""
+    runner = runner or Runner()
+    settings = _settings(settings, project["duration"])
+    target = Path(target)
+    if target.exists():
+        raise FileExistsError("输出文件已存在")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(f".{target.stem}-{uuid.uuid4().hex}.part.zip")
+    try:
+        with tempfile.TemporaryDirectory(prefix=".daw-", dir=target.parent) as temporary:
+            work = Path(temporary)
+            paths = stem_paths(project, folder)
+            names = [name for name in paths if name != "processed"] or ["processed"]
+            for name in names:
+                runner.check()
+                solo = settings.model_copy(update={"gains": {name: 0}, "click": False})
+                render_mix(project, folder, work / f"{name}.wav", solo, runner)
+            render_mix(project, folder, work / "mix.wav", settings.model_copy(update={"click": False}), runner)
+            if settings.click:
+                _write_click(work / "click.wav", project["duration"], settings, runner)
+            markers = [{"time": marker.time / settings.tempo, "label": marker.label} for marker in settings.markers]
+            with (work / "markers.csv").open("w", encoding="utf-8-sig", newline="") as output:
+                writer = csv.writer(output)
+                writer.writerow(["seconds", "label"])
+                writer.writerows((f"{marker['time']:.6f}", marker["label"]) for marker in markers)
+            manifest = {"version": 1, "title": project["title"], "sample_rate": settings.sample_rate,
+                        "bit_depth": 24, "channels": 2, "start_seconds": 0,
+                        "frames": round(project["duration"] / settings.tempo * settings.sample_rate),
+                        "bpm": settings.bpm * settings.tempo if settings.bpm else None,
+                        "settings": settings.model_dump(), "stems": names, "markers": markers,
+                        "peak_limit": .98, "inference": project.get("inference")}
+            (work / "session.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            (work / "IMPORT.md").write_text(
+                "# DAW 素材导入\n\n将需要的 WAV 分别放到音轨，从 00:00:00 同时开始。所有 WAV 采样率、声道数、长度一致。\n\n"
+                "mix.wav 是当前混音；source 是原始全混音；vocals 与 male/female 是替代人声版本。请选择需要的组合，避免把完整混音和组成音轨叠加。\n\n"
+                "session.json 记录实际 BPM、升降调和速度；markers.csv 的时间已按速度换算。click.wav（如存在）可独立路由到耳返。"
+                "BPM 和第一拍由用户设定，请先试听核对。立体声 24-bit WAV，可导入支持 WAV 的 DAW。\n",
+                encoding="utf-8")
+            with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+                for path in sorted(work.iterdir()):
+                    runner.check()
+                    archive.write(path, path.name)
+            runner.check()
+            _publish(part, target)
+        return target
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def separate_project(project, folder, mode, runner=None, progress=lambda text: None, quality="standard"):
+    """Create replacement stems while retaining the previous project revision."""
+    runner = runner or Runner()
+    if mode not in ("all", "male", "female") or quality not in ("standard", "quality"):
+        raise ValueError("未知分离模式或质量设置")
+    folder = Path(folder).resolve()
+    paths = stem_paths(project, folder)
+    if "source" not in paths:
+        raise ValueError("当前工程缺少完整原声音轨，请重新导入媒体以生成可复用音轨")
+    result = copy.deepcopy(project)
+    with tempfile.TemporaryDirectory(prefix=".separation-", dir=folder) as temporary:
+        work = Path(temporary)
+        progress("正在从保留的原声生成伴奏与人声音轨…")
+        runner.run(separator_command(paths["source"], work, mode, quality), env=media_environment())
+        runner.check()
+        destination = folder / ("stems-" + uuid.uuid4().hex[:12])
+        destination.mkdir()
+        try:
+            stems = {name: path.relative_to(folder).as_posix() for name, path in paths.items() if name != "processed"}
+            for name in ("instrumental", "vocals", "male", "female"):
+                source = work / (name + ".wav")
+                if source.is_file():
+                    shutil.copy2(source, destination / source.name)
+                    stems[name] = (destination.relative_to(folder) / source.name).as_posix()
+            shutil.copy2(work / "processed.wav", destination / "processed.wav")
+            shutil.copy2(work / "inference.json", destination / "inference.json")
+            runner.check()
+            result.update(stems=stems, audio=(destination.relative_to(folder) / "processed.wav").as_posix(),
+                          separation_mode=mode, separation_quality=quality,
+                          inference=json.loads((destination / "inference.json").read_text(encoding="utf-8")))
+            return result
+        except BaseException:
+            shutil.rmtree(destination)
+            raise

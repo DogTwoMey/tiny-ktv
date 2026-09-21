@@ -144,3 +144,47 @@ def test_alignment_serializes_native_model_scalars(tmp_path):
         "words": [{"word": "晨光", "start": np.float64(3), "end": np.float64(4), "probability": np.float64(.1)}]}])
     save_project(tmp_path / "aligned.json", result)
     assert load_project(tmp_path / "aligned.json")["cues"][0]["alignment"]["uncertain"] is True
+
+
+def test_local_alignment_uses_singer_stem_and_leaves_other_lyrics_unchanged(tmp_path, monkeypatch):
+    from biliktv import alignment
+    data = reference_project(project(), "晨光\n春风\n归来")
+    for cue, bounds in zip(data["cues"], [(1, 3), (5, 7), (10, 12)]):
+        cue.update(start=bounds[0], end=bounds[1], role="male", reviewed=True)
+    data["stems"] = {"male": "male.wav"}
+    (tmp_path / "male.wav").touch()
+    before = copy.deepcopy(data)
+    calls = []
+    class Runner:
+        def check(self): pass
+        def ffmpeg(self, *args):
+            calls.append(args)
+            args[-1].touch()
+    def align_region(draft, folder, runner, progress, *, source, separated):
+        assert separated and source.name == "clip-0.wav"
+        assert draft["duration"] == 5
+        assert len(draft["cues"]) == 1
+        cue = draft["cues"][0]
+        assert cue["start"] == 1.5
+        cue.update(start=1.6, end=3.2, words=[{"text": "春风", "start": 1.6, "end": 3.2}], word_timing_source="aligned")
+        return draft
+    monkeypatch.setattr(alignment, "_align_region", align_region)
+    result = alignment.align_project(data, tmp_path, Runner(), indices=[1])
+    assert calls[0][1] == tmp_path / "male.wav"
+    assert result["cues"][1]["start"] == 5.1
+    assert result["cues"][1]["words"][0]["end"] == 6.7
+    assert result["cues"][0] == before["cues"][0] and result["cues"][2] == before["cues"][2]
+    assert data == before
+
+
+def test_alignment_regions_split_around_untouched_lyrics_and_support_overlap():
+    from biliktv.alignment import alignment_regions
+    data = reference_project(project(), "晨光\n春风\n归来")
+    assert [region["indices"] for region in alignment_regions(data, [0, 2])] == [[0], [2]]
+    data["cues"][0].update(role="male", start=1, end=4)
+    data["cues"][1].update(role="female", start=2, end=5)
+    regions = alignment_regions(data)
+    assert {region["role"] for region in regions} == {"lead", "male", "female"}
+    assert alignment_regions(data, role="female")[0]["indices"] == [1]
+    for indices in ([], [-1], [True], [10]):
+        with pytest.raises(ValueError): alignment_regions(data, indices)

@@ -6,8 +6,12 @@ import {
   parseNotation,
   progress,
   timedTokens,
+  activeCues,
+  shiftCues,
+  validateCues,
+  replaceCue,
 } from "./lyrics";
-import type { Cue } from "./types";
+import type { Cue, Project } from "./types";
 
 const cue: Cue = {
   start: 1,
@@ -67,5 +71,32 @@ describe("lyric playback and edits", () => {
     expect(cues.every((row) => !row.reviewed && !row.words)).toBe(true);
     expect(() => parseLrc("[00:01]a\n[00:01]b", 6)).toThrow();
     expect(() => parseLrc("[00:08]a", 6)).toThrow();
+  });
+  it("retains simultaneous male and female lyrics and rejects collisions in a singer lane", () => {
+    const cues: Cue[] = [{ ...cue, role: "male" }, { ...cue, role: "female", start: 1.2, words: undefined }];
+    validateCues(cues, 8);
+    expect(activeCues(cues, 2).map(item => item.role)).toEqual(["male", "female"]);
+    expect(() => validateCues([cues[0], { ...cues[1], role: "male" }], 8)).toThrow("重叠");
+    expect(() => validateCues([cues[0], { ...cues[1], role: "duet" }], 8)).toThrow("重叠");
+  });
+  it("moves lyrics and acoustic words together and rejects invalid offsets atomically", () => {
+    const project: Project = { version: 1, title: "Timing", language: "zh", video: "video.mp4", audio: "audio.wav", duration: 8, key: 0, cues: [cue] };
+    const shifted = shiftCues(project, [0], .25);
+    expect(shifted.cues[0].words?.map(word => word.start)).toEqual([1.25, 2.25]);
+    expect(shifted.cues[0].reviewed).toBe(false);
+    expect(project.cues[0]).toBe(cue);
+    expect(() => shiftCues(project, [0], -2)).toThrow();
+    expect(() => validateCues([{ ...cue, words: [{ text: "你好", start: 1, end: 4 }] }], 8)).toThrow("逐词");
+  });
+  it("keeps the edited singer selected when its start crosses another singer", () => {
+    const male: Cue = { ...cue, role: "male", words: undefined };
+    const female: Cue = { ...cue, role: "female", start: 1.5, words: undefined };
+    const project: Project = { version: 1, title: "Duet", language: "zh", video: "v.mp4", audio: "a.wav", duration: 8, key: 0, cues: [male, female] };
+    const updated = { ...male, start: 2, end: 4, tokens: [{ text: "新词", ruby: "" }] };
+    const result = replaceCue(project, 0, updated);
+    expect(result.index).toBe(1);
+    expect(result.value.cues[0]).toBe(female);
+    expect(result.value.cues[1]).toBe(updated);
+    expect(project.cues).toEqual([male, female]);
   });
 });

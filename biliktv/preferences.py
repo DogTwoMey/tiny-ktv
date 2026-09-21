@@ -9,9 +9,9 @@ class Preferences(BaseModel):
 
     theme: Literal["dark", "light", "system"] = "light"
     default_mode: Literal["all", "none", "male", "female"] = "all"
-    default_key: int = Field(default=0, ge=-6, le=6)
+    default_key: int = Field(default=0, ge=-12, le=12)
     lyrics_source: Literal["transcribe", "import", "none"] = "transcribe"
-    language: Literal["auto", "zh", "ja", "en"] = "auto"
+    language: Literal["auto", "zh", "ja", "en", "ko", "fr", "es", "de", "ru", "it", "pt", "th"] = "auto"
     model: Literal["turbo", "small", "large-v3"] = "turbo"
     lyric_font_size: int = Field(default=48, ge=24, le=80)
     lyric_color: str = Field(default="#8FB6C6", pattern=r"^#[0-9a-fA-F]{6}$")
@@ -27,7 +27,8 @@ class JobRequest(BaseModel):
     upload_id: str | None = Field(default=None, min_length=1, max_length=128)
     page: int = Field(default=1, ge=1, le=10000)
     mode: Literal["all", "none", "male", "female"] = "all"
-    key: int = Field(default=0, ge=-6, le=6)
+    key: int = Field(default=0, ge=-12, le=12)
+    separation_quality: Literal["standard", "quality"] = "standard"
     lyrics_source: Literal["transcribe", "import", "none"] = "transcribe"
-    language: Literal["auto", "zh", "ja", "en"] = "auto"
+    language: Literal["auto", "zh", "ja", "en", "ko", "fr", "es", "de", "ru", "it", "pt", "th"] = "auto"
     model: Literal["turbo", "small", "large-v3"] = "turbo"

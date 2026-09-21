@@ -1,4 +1,4 @@
-const CACHE = 'biliktv-shell-v2';
+const CACHE = 'biliktv-shell-v3';
 const SHELL = ['/', '/icon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)));

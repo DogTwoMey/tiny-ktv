@@ -68,7 +68,10 @@ def test_edits_invalidate_acoustics_but_ruby_changes_keep_timing():
     invalidate_word_timing(unchanged, original)
     assert unchanged == original
     shifted = shift_cues(project(), [0], .1)
-    assert "words" not in shifted["cues"][0]
+    assert shifted["cues"][0]["words"] == [
+        {**word, "start": round(word["start"] + .1, 3), "end": round(word["end"] + .1, 3)}
+        for word in original["words"]
+    ]
     assert original["words"]
 
 

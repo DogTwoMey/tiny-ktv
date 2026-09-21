@@ -2,6 +2,8 @@
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import quote, urlsplit
+import re
+import unicodedata
 import requests
 
 
@@ -12,6 +14,7 @@ class LyricPage(HTMLParser):
         self.stack, self.blocks, self.parts, self.title, self.document_title = [], [], [], [], []
         self.section = False
         self.depth = None
+        self.rows, self.row = [], None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -26,12 +29,17 @@ class LyricPage(HTMLParser):
         if tag in ("area", "base", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"):
             return
         self.stack.append(tag)
+        if tag == "tr":
+            self.row = []
         if self.section and self.depth is None and "poem" in attrs.get("class", "").split():
             self.depth, self.parts = len(self.stack), []
         elif self.depth is not None and tag in ("p", "div"):
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
+        if tag == "tr" and self.row is not None:
+            self.rows.append("".join(self.row))
+            self.row = None
         if tag not in self.stack:
             return
         if self.depth is not None and tag in ("p", "div"):
@@ -43,12 +51,29 @@ class LyricPage(HTMLParser):
             self.depth = None
 
     def handle_data(self, data):
+        if self.row is not None and not any(tag in self.stack for tag in ("script", "style", "rt", "rp")):
+            self.row.append(data)
         if "title" in self.stack:
             self.document_title.append(data)
         if "h1" in self.stack:
             self.title.append(data)
         if self.depth is not None and not any(tag in self.stack for tag in ("script", "style", "rt", "rp", "sup")):
             self.parts.append(data)
+
+
+def identity_text(text):
+    """Normalize spelling without conflating different singer or edition names."""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).casefold()
+
+
+def page_artists(page):
+    """Read singer-labelled metadata rows instead of incidental page mentions."""
+    names = []
+    for row in page.rows:
+        match = re.match(r"\s*(?:演唱|歌手|主唱|原唱|Vocal(?:s)?|Artist)\s*[:：]?\s*(.+)", row, re.I)
+        if match:
+            names.extend(name.strip() for name in re.split(r"[、,，/&\n]", match[1]) if name.strip())
+    return names
 
 
 def moegirl_reference(song, artist="", url=None, check=lambda: None):
@@ -84,7 +109,13 @@ def moegirl_reference(song, artist="", url=None, check=lambda: None):
         if explicit:
             raise RuntimeError("页面中未找到可提取的歌词段落，请核对词条或导入 TXT")
         return None
+    artists = page_artists(page)
+    artist_match = bool(artist) and identity_text(artist) in {identity_text(name) for name in artists}
+    if artist and not artist_match and not explicit:
+        return None
     check()
-    return {"song": title, "artist": artist, "provider": "Moegirl", "status": "lyrics_found",
+    return {"song": title, "artist": artist if artist_match else " / ".join(artists), "requested_artist": artist,
+            "artist_match": "match" if artist_match else "unknown" if artist else "not_requested",
+            "provider": "Moegirl", "status": "lyrics_found",
             "retrieved_at": datetime.now(timezone.utc).isoformat(), "text": text, "retrieved_text": text,
             "sources": [{"title": title + " - 萌娘百科", "url": url}], "reviewed": False}

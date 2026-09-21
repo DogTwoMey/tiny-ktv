@@ -77,13 +77,15 @@ def verify_model_device(separator):
     return required
 
 
-def create_separator(work, models, device):
+def create_separator(work, models, device, quality="standard"):
     """Create the shared release and benchmark separator with an explicit device."""
     from audio_separator.separator import Separator
     separator = Separator(info_only=True, log_level=logging.ERROR, model_file_dir=str(models), output_dir=str(work),
-        output_format="WAV", normalization_threshold=1.0, amplification_threshold=0.0,
-        mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.25, "batch_size": 1, "enable_denoise": False},
-        mdxc_params={"segment_size": 128, "override_model_segment_size": False, "overlap": 8, "batch_size": 1})
+        output_format="WAV", use_soundfile=True, normalization_threshold=1.0, amplification_threshold=0.0,
+        mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": .5 if quality == "quality" else .25,
+                    "batch_size": 1, "enable_denoise": quality == "quality"},
+        mdxc_params={"segment_size": 128, "override_model_segment_size": False,
+                     "overlap": 12 if quality == "quality" else 8, "batch_size": 1})
     separator.check_ffmpeg_installed()
     if device.type == "cuda":
         import onnxruntime as ort
@@ -98,13 +100,21 @@ def create_separator(work, models, device):
     return separator
 
 
-def separate(source, work, mode):
+def separate(source, work, mode, quality="standard"):
     import numpy as np
     import soundfile as sf
+    if mode not in ("all", "male", "female") or quality not in ("standard", "quality"):
+        raise ValueError("未知分离模式或质量设置")
     models = prepare_models(mode)
     device, fallback = select_device()
-    receipt = {"device": device.type, "fallback_reason": fallback, "stages": []}
-    separator = create_separator(work, models, device)
+    source_info = sf.info(source)
+    receipt = {"device": device.type, "fallback_reason": fallback, "quality": quality,
+               "source": {"sample_rate": source_info.samplerate, "frames": source_info.frames,
+                          "channels": source_info.channels}, "output_encoding": source_info.subtype,
+               "parameters": {"mdx_overlap": .5 if quality == "quality" else .25,
+                              "mdx_denoise": quality == "quality", "mdxc_overlap": 12 if quality == "quality" else 8},
+               "stages": []}
+    separator = create_separator(work, models, device, quality)
 
     def run_model(filename, audio, names):
         # Record actual backend and elapsed time for release verification.
@@ -113,8 +123,10 @@ def separate(source, work, mode):
         backend = verify_model_device(separator)
         loaded = time.perf_counter()
         separator.separate(str(audio), custom_output_names=names)
-        receipt["stages"].append({"model": filename, "backend": backend, "seconds": time.perf_counter() - started,
-                                  "load_seconds": loaded - started, "inference_seconds": time.perf_counter() - loaded})
+        finished = time.perf_counter()
+        receipt["stages"].append({"model": filename, "sha256": sha256(models / filename),
+                                  "backend": backend, "seconds": finished - started,
+                                  "load_seconds": loaded - started, "inference_seconds": finished - loaded})
         (work / "inference.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
 
     run_model(VOCAL_MODEL, source, {"Instrumental": "instrumental", "Vocals": "vocals"})
@@ -141,4 +153,4 @@ def separate(source, work, mode):
 
 
 if __name__ == "__main__":
-    separate(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
+    separate(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "standard")

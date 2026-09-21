@@ -30,7 +30,7 @@ if __name__ == "__main__":
         main()
     elif action == "separate":
         from biliktv.separate import separate
-        separate(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+        separate(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "standard")
     elif action == "verify":
         from release_verify import main
         main(sys.argv[2:])

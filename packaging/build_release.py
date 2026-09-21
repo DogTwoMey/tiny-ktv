@@ -189,7 +189,13 @@ def main():
         directory = ROOT / "vendor" / module
         upstream[module] = run(["git", "-C", directory, "rev-parse", "HEAD"], capture_output=True, text=True).strip()
         run(["git", "-C", directory, "archive", "--format=zip", "HEAD", "-o", source_dir / f"{module}-source.zip"])
-    provenance = {"version": version, "target": "win-x64", "python": platform.python_version(),
+    sizes = {}
+    for path in bundle.rglob("*"):
+        if path.is_file():
+            parts = path.relative_to(bundle).parts
+            section = "/".join(parts[:2]) if parts[0] == "runtime" else parts[0]
+            sizes[section] = sizes.get(section, 0) + path.stat().st_size
+    provenance = {"version": version, "target": "win-x64", "python": platform.python_version(), "component_bytes": sizes,
         "git_commit": run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).strip(),
         "working_tree_modified": bool(run(["git", "status", "--porcelain"], capture_output=True).strip()),
         "submodules": upstream, "vc_runtime": native_manifest,

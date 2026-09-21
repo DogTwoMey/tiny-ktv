@@ -67,9 +67,12 @@ export function post<T>(path: string, body: unknown = {}) {
   return api<T>(path, { method: "POST", body: JSON.stringify(body) });
 }
 
-export function mediaUrl(assetId: string, audio = false) {
+export function mediaUrl(assetId: string, audio = false, revision?: string) {
   const token = readToken();
-  return `/api/assets/${encodeURIComponent(assetId)}/${audio ? "audio" : "media"}${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  const query = new URLSearchParams();
+  if (token) query.set("token", token);
+  if (revision) query.set("revision", revision);
+  return `/api/assets/${encodeURIComponent(assetId)}/${audio ? "audio" : "media"}?${query}`;
 }
 
 // Browser downloads use the same read-only token path as the media element.

@@ -1,0 +1,159 @@
+"""Exercise production, portable projects and scoped presentation over HTTP."""
+import io
+import json
+import shutil
+import zipfile
+
+import av
+import pytest
+import soundfile as sf
+from fastapi.testclient import TestClient
+
+from biliktv.runtime import Runner
+from biliktv.server import create_app
+from biliktv.subtitles import save_project
+
+TOKEN = "production-http-test-token-" + "a" * 24
+
+
+@pytest.fixture
+def studio_client(tmp_path):
+    app = create_app(tmp_path / "studio", token=TOKEN)
+    folder = tmp_path / "song"
+    folder.mkdir()
+    runner = Runner()
+    runner.ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=320x180:r=25:d=2", "-f", "lavfi", "-i",
+                  "sine=frequency=440:duration=2", "-c:v", "libx264", "-c:a", "aac", folder / "source.mp4")
+    runner.ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-ac", "2", "-ar", "44100",
+                  "-c:a", "pcm_f32le", folder / "audio.wav")
+    runner.ffmpeg("-i", folder / "audio.wav", "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", folder / "review.wav")
+    shutil.copy2(folder / "source.mp4", folder / "preview.mp4")
+    project = {"version": 1, "title": "Band rehearsal", "language": "en", "duration": 2, "key": 0,
+               "video": "source.mp4", "audio": "audio.wav", "stems": {"source": "audio.wav"},
+               "cues": [{"start": .2, "end": 1.5, "tokens": [{"text": "La", "ruby": ""}], "reviewed": True}]}
+    path = folder / "project.json"
+    save_project(path, project)
+    asset = app.state.studio.register(path)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000),
+                    headers={"Authorization": "Bearer " + TOKEN}) as client:
+        yield client, app.state.studio, asset["id"], folder
+
+
+def finish(studio, response):
+    assert response.status_code == 202, response.text
+    studio.executor.submit(lambda: None).result(timeout=30)
+    result = studio.get("job", response.json()["id"])
+    assert result["status"] in ("completed", "review"), result
+    return studio.get("asset", result["asset_id"])
+
+
+def test_scoped_output_clock_media_rebinding_and_revocation(studio_client, monkeypatch):
+    client, studio, identifier, folder = studio_client
+    anonymous = {"Authorization": ""}
+    assert client.post("/api/output", json={"asset_id": identifier}, headers=anonymous).status_code == 401
+    response = client.post("/api/output", json={"asset_id": identifier, "time": .2, "playing": True, "rate": 1.2, "overlay": True})
+    assert response.status_code == 201
+    ticket = response.json()["ticket"]
+    assert response.json()["url"].endswith("?output=" + ticket + "&overlay=1")
+    endpoint = "/api/output/" + ticket
+    initial = client.get(endpoint + "/state", headers=anonymous).json()
+    with monkeypatch.context() as patch:
+        patch.setattr("biliktv.output.time.time", lambda: initial["updated_at"] + .5)
+        state = client.get(endpoint + "/state", headers=anonymous).json()
+        assert state["time"] == pytest.approx(.8)
+        assert state["playing"] and not state["stale"]
+        patch.setattr("biliktv.output.time.time", lambda: initial["updated_at"] + 11)
+        state = client.get(endpoint + "/state", headers=anonymous).json()
+        assert state["time"] == 2 and state["stale"] and not state["playing"]
+    assert not {"path", "audio", "video", "stems", "revision"} & state["project"].keys()
+    assert str(folder) not in json.dumps(state)
+    response = client.get(endpoint + "/media", headers={**anonymous, "Range": "bytes=0-31"})
+    assert response.status_code == 206 and len(response.content) == 32
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert client.put(endpoint, json={"time": 0}, headers=anonymous).status_code == 401
+    assert client.get("/api/state", headers={"Authorization": "Bearer " + ticket}).status_code == 401
+    assert client.get(endpoint + "/media?revision=wrong", headers=anonymous).status_code == 404
+    assert client.get(f"/api/assets/{identifier}/media?token={ticket}", headers=anonymous).status_code == 401
+    other = studio.register(folder / "source.mp4", "Next song")
+    updated = client.put(endpoint, json={"asset_id": other["id"], "time": 0, "playing": False}).json()
+    assert updated["asset"]["id"] == other["id"]
+    assert client.get(endpoint + "/media?asset=" + identifier, headers=anonymous).status_code == 404
+    assert client.get(endpoint + "/state", headers=anonymous).json()["project"] is None
+    assert client.delete(endpoint).json()["revoked"]
+    assert client.get(endpoint + "/state", headers=anonymous).status_code == 404
+    assert client.get(endpoint + "/media", headers=anonymous).status_code == 404
+
+
+def test_audio_video_and_preview_exports_use_saved_media(studio_client):
+    client, studio, identifier, _ = studio_client
+    endpoint = f"/api/assets/{identifier}"
+    details = client.get(endpoint + "/production").json()
+    assert any(stem["id"] == "source" and stem["available"] for stem in details["stems"])
+    mix = {"quality": "standard", "sample_rate": 48000, "key": 2, "tempo": 1.25}
+    audio = finish(studio, client.post(endpoint + "/produce", json={"format": "audio", "mix": mix}))
+    response = client.get(f"/api/assets/{audio['id']}/download")
+    assert audio["kind"] == "audio" and response.status_code == 200
+    data, rate = sf.read(io.BytesIO(response.content), always_2d=True)
+    assert rate == 48000 and data.shape == (76800, 2)
+    preview = finish(studio, client.post(endpoint + "/preview-mix", json={"mix": mix, "start": 1.5}))
+    assert sf.info(preview["path"]).frames == 19200
+    assert preview["production"]["length"] == .5
+    assert client.post(endpoint + "/preview-mix", json={"start": 2}).status_code == 400
+    video = finish(studio, client.post(endpoint + "/produce", json={"format": "video", "mix": mix, "burn_subtitles": True}))
+    with av.open(video["path"]) as media:
+        assert media.streams.audio[0].codec_context.sample_rate == 48000
+        assert float(media.streams.video[0].duration * media.streams.video[0].time_base) == pytest.approx(1.6, abs=.05)
+    assert studio.project(identifier)["key"] == 0
+
+
+def test_band_stem_portable_bundle_and_import_roundtrip(studio_client):
+    client, studio, identifier, folder = studio_client
+    endpoint = f"/api/assets/{identifier}"
+    uploaded = client.post("/api/uploads", content=(folder / "audio.wav").read_bytes(), headers={"X-Filename": "drums.wav"}).json()
+    finish(studio, client.post(endpoint + "/stems", json={"upload_id": uploaded["id"], "name": "drums"}))
+    project = studio.project(identifier)
+    assert sf.info(folder / project["stems"]["drums"]).frames == 88200
+    bundle = finish(studio, client.post(endpoint + "/produce", json={"format": "project"}))
+    assert bundle["kind"] == "bundle"
+    with zipfile.ZipFile(bundle["path"]) as archive:
+        assert "project.json" in archive.namelist()
+        assert project["stems"]["drums"] in archive.namelist()
+        assert "preview.mp4" not in archive.namelist()
+        assert "revision" not in json.loads(archive.read("project.json"))
+    imported = finish(studio, client.post("/api/assets/import", json={"path": bundle["path"]}))
+    assert imported["kind"] == "project" and imported["id"] != identifier
+    assert studio.project(imported["id"])["stems"].keys() == project["stems"].keys()
+    assert client.get(f"/api/assets/{imported['id']}/media").status_code == 200
+
+
+def test_bundle_traversal_is_rejected_without_partial_library_asset(studio_client):
+    client, studio, identifier, folder = studio_client
+    project = studio.project(identifier)
+    attack = folder / "unsafe.zip"
+    with zipfile.ZipFile(attack, "w") as archive:
+        archive.writestr("project.json", json.dumps(project))
+        archive.writestr("../outside.wav", b"private")
+    response = client.post("/api/assets/import", json={"path": str(attack)})
+    studio.executor.submit(lambda: None).result(timeout=10)
+    assert studio.get("job", response.json()["id"])["status"] == "failed"
+    assert len(studio.records("asset")) == 1
+    assert not (studio.output / "outside.wav").exists()
+    assert not list(studio.output.glob(".import-*"))
+
+
+def test_retry_uses_durable_validated_descriptor_and_waveform_is_bounded(studio_client):
+    client, studio, identifier, _ = studio_client
+    def fail(*_args):
+        raise ValueError("Synthetic processing failure")
+    job = studio.submit("Retry mix", fail, recipe={"operation": "preview_mix", "asset_id": identifier,
+                                                  "mix": {"quality": "standard"}, "start": 0})
+    studio.executor.submit(lambda: None).result(timeout=10)
+    assert studio.get("job", job["id"])["retryable"]
+    result = finish(studio, client.post(f"/api/jobs/{job['id']}/retry"))
+    assert result["kind"] == "audio"
+    waveform = client.get(f"/api/assets/{identifier}/waveform?bins=256").json()
+    assert waveform["duration"] == 2 and len(waveform["peaks"]) == 256
+    assert 0 < max(waveform["peaks"]) <= 1
+    assert client.get(f"/api/assets/{identifier}/waveform?bins=1").status_code == 400
+    assert client.get("/api/capabilities").json()["compute_policy"] == "gpu_first"

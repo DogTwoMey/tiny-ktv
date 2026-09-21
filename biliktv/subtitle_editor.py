@@ -261,7 +261,7 @@ class SubtitleEditor(tk.Toplevel):
     def apply_style(self):
         try:
             candidate = copy.deepcopy(self.project)
-            candidate["subtitle_style"] = {"mode": "sweep" if self.effect.get() == "匀速扫色" else "static",
+            candidate["subtitle_style"] = {**candidate.get("subtitle_style", {}), "mode": "sweep" if self.effect.get() == "匀速扫色" else "static",
                 "font_size": self.font_size.get(), "bottom": self.bottom.get(), "color": self.highlight.get(),
                 "next_line": self.next_line.get(), "countdown": self.countdown.get()}
             validate(candidate)

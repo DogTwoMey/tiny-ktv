@@ -72,6 +72,8 @@ import Player from "./Player";
 import { visibleJobs } from "./jobs";
 const Editor = lazy(() => import("./Editor"));
 const Settings = lazy(() => import("./Settings"));
+const Production = lazy(() => import("./Production"));
+const Harmony = lazy(() => import("./Harmony"));
 
 const navigation = [
   {
@@ -87,6 +89,7 @@ const navigation = [
     icon: <LibraryMusicRounded />,
   },
   { id: "stage", label: "欢唱空间", short: "欢唱", icon: <GraphicEqRounded /> },
+  { id: "harmony", label: "和声练习", short: "和声", icon: <AudiotrackRounded /> },
   {
     id: "settings",
     label: "偏好设置",
@@ -203,6 +206,10 @@ function Jobs({
                   </IconButton>
                 </Tooltip>
               )}
+              {job.retryable && ["failed", "cancelled"].includes(job.status) && <Button size="small" onClick={async () => {
+                try { await post(`/jobs/${job.id}/retry`); await refresh(); }
+                catch (cause) { setError((cause as Error).message); }
+              }}>重新执行</Button>}
               {["queued", "running"].includes(job.status) && (
                 <Tooltip title="取消任务">
                   <IconButton
@@ -328,7 +335,7 @@ function Create({
             <div>
               <Typography variant="h6">创建 KTV 资源</Typography>
               <Typography variant="body2" color="text.secondary">
-                粘贴视频链接，或从本地视频开始。
+                粘贴视频链接，或上传本地音频、视频。
               </Typography>
             </div>
           </div>
@@ -392,22 +399,22 @@ function Create({
             disabled={!!busy}
             onClick={() => file.current?.click()}
           >
-            {busy === "upload" ? "视频上传中…" : "上传本地视频"}
+            {busy === "upload" ? "素材上传中…" : "上传音频 / 视频"}
           </Button>
           <Typography variant="caption" color="text.secondary">
-            MP4 / MKV / MOV / WebM
+            MP4 / MKV / WAV / FLAC / MP3
           </Typography>
         </Stack>
         {!capabilities.bilibili && (
           <Alert severity="info" sx={{ mb: 2 }}>
-            链接解析尚未就绪，请先完成主机设置。你仍然可以上传本地视频。
+            链接解析尚未就绪，请先完成主机设置。你仍然可以上传本地素材。
           </Alert>
         )}
         <input
           ref={file}
           type="file"
           hidden
-          accept="video/*,.mkv"
+          accept="video/*,audio/*,.mkv,.flac,.wav,.mp3,.m4a,.ogg,.opus"
           onChange={(event) => {
             const value = event.target.files?.[0];
             if (value)
@@ -441,7 +448,7 @@ function Create({
               </Typography>
               <Typography variant="caption" color="text.secondary">
                 {upload
-                  ? "本地视频已就绪"
+                  ? "本地素材已就绪"
                   : `${resolved?.provider || "Bilibili"} · ${resolved?.pages.length || 1} 个分 P`}
               </Typography>
             </div>
@@ -494,7 +501,7 @@ function Create({
             value={key}
             onChange={(event) => setKey(Number(event.target.value))}
           >
-            {Array.from({ length: 13 }, (_, index) => index - 6).map(
+            {Array.from({ length: 25 }, (_, index) => index - 12).map(
               (value) => (
                 <MenuItem key={value} value={value}>
                   {value === 0
@@ -521,6 +528,14 @@ function Create({
                 ["zh", "中文"],
                 ["ja", "日语"],
                 ["en", "英语"],
+                ["ko", "韩语"],
+                ["fr", "法语"],
+                ["es", "西班牙语"],
+                ["de", "德语"],
+                ["ru", "俄语"],
+                ["it", "意大利语"],
+                ["pt", "葡萄牙语"],
+                ["th", "泰语"],
               ].map(([value, label]) => (
                 <MenuItem key={value} value={value}>
                   {label}
@@ -596,6 +611,8 @@ function Create({
 function Library({
   assets,
   onEdit,
+  onProduce,
+  onHarmony,
   onPlay,
   onQueue,
   onCreate,
@@ -603,6 +620,8 @@ function Library({
 }: {
   assets: Asset[];
   onEdit: (asset: Asset) => void;
+  onProduce: (asset: Asset) => void;
+  onHarmony: (asset: Asset) => void;
   onPlay: (asset: Asset) => void;
   onQueue: (asset: Asset) => void;
   onCreate: () => void;
@@ -689,12 +708,12 @@ function Library({
                 <GraphicEqRounded className="cover-symbol" />
                 <Chip
                   size="small"
-                  label={asset.kind === "project" ? "歌词工程" : "KTV 成片"}
+                  label={asset.kind === "project" ? "制作工程" : asset.kind === "bundle" ? "工程 / 分轨包" : asset.kind === "audio" ? "无损音频" : "KTV 成片"}
                 />
                 <button
                   className="cover-play"
                   aria-label={`播放 ${asset.title}`}
-                  onClick={() => onPlay(asset)}
+                  onClick={() => asset.kind === "bundle" ? (window.location.href = downloadUrl(asset.id)) : onPlay(asset)}
                 >
                   <PlayArrowRounded />
                 </button>
@@ -708,7 +727,7 @@ function Library({
                     "zh-CN",
                   )}{" "}
                   ·{" "}
-                  {asset.kind === "project" ? "可编辑同步歌词" : "可播放与投屏"}
+                  {asset.kind === "project" ? "分轨 · 歌词 · 混音" : asset.kind === "bundle" ? "下载后在制作软件中打开" : "可播放与输出"}
                 </Typography>
                 <div className="asset-actions">
                   {asset.kind === "project" ? (
@@ -719,7 +738,7 @@ function Library({
                     >
                       编辑歌词
                     </Button>
-                  ) : (
+                  ) : asset.kind !== "bundle" ? (
                     <Button
                       size="small"
                       startIcon={<PlayArrowRounded />}
@@ -727,9 +746,11 @@ function Library({
                     >
                       开始欢唱
                     </Button>
-                  )}
-                  {asset.kind === "video" && (
-                    <Tooltip title="下载 KTV 视频">
+                  ) : null}
+                  {asset.kind === "project" && <Button size="small" onClick={() => onProduce(asset)}>混音 / 导出</Button>}
+                  {asset.kind !== "bundle" && <Button size="small" onClick={() => onHarmony(asset)}>分析和声</Button>}
+                  {asset.kind !== "project" && (
+                    <Tooltip title="下载作品">
                       <IconButton
                         component="a"
                         href={downloadUrl(asset.id)}
@@ -740,14 +761,14 @@ function Library({
                       </IconButton>
                     </Tooltip>
                   )}
-                  <Tooltip title="加入点歌队列">
+                  {asset.kind !== "bundle" && <Tooltip title="加入点歌队列">
                     <IconButton
                       aria-label={`将 ${asset.title} 加入队列`}
                       onClick={() => onQueue(asset)}
                     >
                       <PlaylistAddRounded />
                     </IconButton>
-                  </Tooltip>
+                  </Tooltip>}
                 </div>
               </div>
             </article>
@@ -760,15 +781,15 @@ function Library({
         fullWidth
         maxWidth="sm"
       >
-        <DialogTitle>导入已有歌词工程</DialogTitle>
+        <DialogTitle>导入工程或成品</DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            填写工作室主机上的工程 JSON 路径。视频与音频文件需仍在原位置。
+            填写工作室主机上的工程 ZIP、JSON 或成品 MP4 路径。工程 ZIP 包含所需媒体；JSON 引用的视频和音频需保持原位置。
           </Typography>
           <TextField
             fullWidth
             autoFocus
-            label="工程文件完整路径"
+            label="文件完整路径"
             value={path}
             onChange={(event) => setPath(event.target.value)}
           />
@@ -932,6 +953,7 @@ function Stage({
   setCurrentId,
   settings,
   goLibrary,
+  suspended,
 }: {
   assets: Asset[];
   queue: string[];
@@ -940,13 +962,17 @@ function Stage({
   setCurrentId: (id: string) => void;
   settings: Preferences;
   goLibrary: () => void;
+  suspended?: boolean;
 }) {
   const current = assets.find((asset) => asset.id === currentId);
   const [project, setProject] = useState<Project | null>(null);
   const [error, setError] = useState("");
+  const loadedId = useRef("");
   useEffect(() => {
+    if (suspended) return;
     let active = true;
-    setProject(null);
+    if (loadedId.current !== current?.id) setProject(null);
+    loadedId.current = current?.id || "";
     setError("");
     if (current?.kind === "project")
       api<Project>(`/assets/${current.id}/project`)
@@ -959,7 +985,7 @@ function Stage({
     return () => {
       active = false;
     };
-  }, [current?.id]);
+  }, [current?.id, suspended]);
   const next = () => {
     const index = queue.indexOf(currentId);
     if (index + 1 < queue.length) setCurrentId(queue[index + 1]);
@@ -998,6 +1024,7 @@ function Stage({
                 if (settings.auto_play_next) next();
               }}
               autoPlay
+              suspended={suspended}
             />
           ) : (
             <div className="empty-stage">
@@ -1127,6 +1154,8 @@ export default function App() {
   const [error, setError] = useState("");
   const [page, setPage] = useState<Page>("create");
   const [editing, setEditing] = useState<Asset>();
+  const [harmonyId, setHarmonyId] = useState("");
+  const [workTab, setWorkTab] = useState<"lyrics" | "mix">("lyrics");
   const [dirty, setDirty] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [token, setTokenValue] = useState("");
@@ -1248,10 +1277,12 @@ export default function App() {
     }
   };
   const go = (target: Page, asset?: Asset) => {
-    if (dirty && !window.confirm("歌词还有未保存的修改，确认离开吗？")) return;
+    if (dirty && !window.confirm("工程还有未保存的修改，确认离开吗？")) return false;
     setDirty(false);
     setPage(target);
     setEditing(asset);
+    setWorkTab("lyrics");
+    return true;
   };
   const onJob = (job: Job) => {
     setState((previous) => ({
@@ -1271,7 +1302,8 @@ export default function App() {
   };
   const openAsset = (id: string) => {
     const asset = state.library.find((item) => item.id === id);
-    if (asset) asset.kind === "project" ? go("library", asset) : play(asset);
+    if (asset?.kind === "bundle") go("library");
+    else if (asset) asset.kind === "project" ? go("library", asset) : play(asset);
     else void refresh();
   };
   const running = state.jobs.filter((job) =>
@@ -1340,11 +1372,12 @@ export default function App() {
               <span>/</span>
               <strong>
                 {editing
-                  ? "歌词工作台"
+                  ? "制作工作台"
                   : navigation.find((item) => item.id === page)?.label}
               </strong>
             </div>
             <div className="topbar-right">
+              {currentId && page !== "stage" && <Chip size="small" icon={<PlayArrowRounded />} label="返回播放" onClick={() => go("stage")} />}
               {running > 0 && (
                 <Chip
                   size="small"
@@ -1406,13 +1439,22 @@ export default function App() {
                   </Typography>
                 </div>
               ) : editing ? (
-                <Editor
+                <div>
+                <Stack direction="row" sx={{ gap: 1, mb: 2 }}>
+                  {([["lyrics", "歌词与时间轴"], ["mix", "混音与导出"]] as const).map(([value, label]) => <Button key={value} variant={workTab === value ? "contained" : "outlined"} onClick={() => {
+                    if (workTab === value) return;
+                    if (dirty && !window.confirm("工程还有未保存的修改，确认切换吗？")) return;
+                    setDirty(false); setWorkTab(value);
+                  }}>{label}</Button>)}
+                </Stack>
+                {workTab === "lyrics" ? <Editor
                   asset={editing}
                   settings={state.settings}
                   onBack={() => go("library")}
                   onDirty={setDirty}
                   onJob={onJob}
-                />
+                /> : <Production key={editing.id} asset={editing} settings={state.settings} onJob={onJob} onDirty={setDirty} onBack={() => go("library")} />}
+                </div>
               ) : page === "create" ? (
                 <Create
                   settings={state.settings}
@@ -1426,22 +1468,14 @@ export default function App() {
                 <Library
                   assets={state.library}
                   onEdit={(asset) => go("library", asset)}
+                  onProduce={(asset) => { if (go("library", asset)) setWorkTab("mix"); }}
+                  onHarmony={(asset) => { if (go("harmony")) setHarmonyId(asset.id); }}
                   onPlay={play}
                   onQueue={addQueue}
                   onCreate={() => go("create")}
                   refresh={refresh}
                 />
-              ) : page === "stage" ? (
-                <Stage
-                  assets={state.library}
-                  queue={queue}
-                  setQueue={setQueue}
-                  currentId={currentId}
-                  setCurrentId={setCurrentId}
-                  settings={state.settings}
-                  goLibrary={() => go("library")}
-                />
-              ) : (
+              ) : page === "stage" ? null : page === "harmony" ? <Harmony assets={state.library} initialAssetId={harmonyId || currentId} jobs={state.jobs} onJob={onJob} onDirty={setDirty} onCreate={() => go("create")} /> : (
                 <Settings
                   settings={state.settings}
                   onSave={(settings) =>
@@ -1449,6 +1483,11 @@ export default function App() {
                   }
                 />
               )}
+              {ready && <div hidden={page !== "stage" || !!editing}>
+                <Stage assets={state.library} queue={queue} setQueue={setQueue}
+                  currentId={currentId} setCurrentId={setCurrentId} settings={state.settings}
+                  goLibrary={() => go("library")} suspended={!!editing || page === "harmony"} />
+              </div>}
             </Suspense>
             <footer className="page-footer">
               <span>BiliKTV STUDIO</span>

@@ -4,6 +4,24 @@ export interface LyricSearchResult {
   text: string;
   status: string;
   sources: { title: string; url: string }[];
+  candidates?: LyricCandidate[];
+  provider?: string;
+  retrieved_at?: string;
+}
+
+export interface LyricCandidate {
+  song: string;
+  artist: string;
+  version: string;
+  text: string;
+  status: string;
+  sources: { title: string; url: string }[];
+  matches?: { artist: string; version: string };
+}
+
+// Keep source-backed editions separate until the user chooses a recording.
+export function lyricCandidates(result: LyricSearchResult): LyricCandidate[] {
+  return (result.candidates || []).filter(candidate => candidate.status === "lyrics_found" && candidate.text.trim() && candidate.sources.some(source => /^https?:\/\//.test(source.url)));
 }
 
 // DeepSeek organizes a result from a separately configured search provider.

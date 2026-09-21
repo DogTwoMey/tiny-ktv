@@ -7,11 +7,14 @@ export interface Token {
   text: string;
   ruby: string;
 }
+export type LyricRole = "lead" | "male" | "female" | "duet";
 export interface Cue {
   start: number;
   end: number;
   tokens: Token[];
   words?: Word[];
+  role?: LyricRole;
+  word_timing_source?: "manual" | "aligned";
   reviewed: boolean;
   [key: string]: unknown;
 }
@@ -22,8 +25,10 @@ export interface LyricStyle {
   bottom: number;
   next_line: boolean;
   countdown: boolean;
+  font_family?: string;
 }
 export interface Project {
+  preview?: string;
   version: number;
   revision?: string;
   title: string;
@@ -41,7 +46,7 @@ export interface Settings {
   default_mode: "all" | "none" | "male" | "female";
   default_key: number;
   lyrics_source: "transcribe" | "import" | "none";
-  language: "auto" | "zh" | "ja" | "en";
+  language: "auto" | "zh" | "ja" | "en" | "ko" | "fr" | "es" | "de" | "ru" | "it" | "pt" | "th";
   model: "turbo" | "small" | "large-v3";
   lyric_font_size: number;
   lyric_color: string;
@@ -51,6 +56,7 @@ export interface Settings {
   [key: string]: unknown;
 }
 export interface Job {
+  retryable?: boolean;
   id: string;
   title: string;
   status:
@@ -63,7 +69,7 @@ export interface Job {
 export interface Asset {
   id: string;
   title: string;
-  kind: "video" | "project";
+  kind: "video" | "project" | "bundle" | "audio";
   url?: string;
   created_at: number;
 }

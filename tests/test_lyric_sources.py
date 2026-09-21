@@ -67,3 +67,48 @@ def test_plain_refusal_is_not_a_lyric_candidate(monkeypatch):
     config = default_config()
     config["providers"]["Qwen"]["api-token"] = "fake"
     assert search_reference(config, "song", "")["status"] == "unverified"
+
+
+def test_wiki_artist_must_match_singer_metadata_not_query_or_body(monkeypatch):
+    class Response:
+        status_code = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def iter_content(self, size):
+            yield ("<table><tr><th>演唱</th><td>真正歌手</td></tr></table><p>目标歌手曾评论这首歌。</p>" + HTML).encode()
+    monkeypatch.setattr("requests.get", lambda *args, **kwargs: Response())
+    assert moegirl_reference("测试歌", "目标歌手") is None
+    result = moegirl_reference("测试歌", "真正歌手")
+    assert result["artist_match"] == "match"
+    assert result["artist"] == "真正歌手"
+    explicit = moegirl_reference("测试歌", "目标歌手", url="https://mzh.moegirl.org.cn/Test")
+    assert explicit["artist"] == "真正歌手" and explicit["artist_match"] == "unknown"
+
+
+def test_candidates_keep_only_reported_sources_and_expose_recording_mismatch():
+    from biliktv.lyrics_api import search_candidates
+    sources = [{"title": "Release", "url": "https://example.org/release"}]
+    candidate = {"song": "Song", "artist": "Singer", "version": "Live", "text": "First line\nSecond line", "source_urls": [sources[0]["url"]]}
+    result = search_candidates({"candidates": [candidate, {**candidate, "source_urls": ["https://invented.invalid"]}]}, sources, "Song", "Singer", "Studio")
+    assert len(result) == 1 and result[0]["sources"] == sources
+    assert result[0]["matches"] == {"artist": "match", "version": "different"}
+
+
+def test_version_query_uses_grounded_search_instead_of_title_only_wiki(monkeypatch):
+    monkeypatch.setattr("biliktv.lyrics_api.moegirl_reference", lambda *a, **kw: pytest.fail("Edition requires version-aware search"))
+    def post(endpoint, token, payload):
+        assert "版本：Live" in payload["input"]["messages"][1]["content"]
+        return {"output": {"choices": [{"message": {"content": '{"status":"not_found","text":"No matching edition"}'}}]}}
+    monkeypatch.setattr("biliktv.lyrics_api.post", post)
+    config = default_config()
+    config["providers"]["Qwen"]["api-token"] = "synthetic"
+    assert search_reference(config, "测试歌", "Singer", version="Live")["status"] == "not_found"
+
+
+def test_malformed_source_entries_are_ignored_and_plain_stream_text_is_supported():
+    from biliktv.lyrics_api import qwen_stream_result, source_list
+    assert source_list(None) == []
+    assert source_list([None, "bad", {"url": "https://["}, {"url": "https://user:pass@example.org"}]) == []
+    event = {"output": {"choices": [{"message": {"content": "Plain text"}, "finish_reason": "stop"}]}}
+    result = qwen_stream_result(("data:" + json.dumps(event) + "\n\n").encode())
+    assert result["output"]["choices"][0]["message"]["content"] == "Plain text"

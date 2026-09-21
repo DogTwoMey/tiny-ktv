@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from biliktv.server import create_app
-from biliktv.studio import Studio, StudioBusy
+from biliktv.studio import Conflict, Studio, StudioBusy
 from biliktv.subtitles import load_project, save_project
 
 
@@ -113,6 +113,130 @@ def test_editing_word_intervals_requires_review(workspace):
     assert response.status_code == 200
     assert response.json()["cues"][0]["words"][0]["end"] == 1.3
     assert response.json()["cues"][0]["reviewed"] is False
+
+
+def test_role_only_edit_keeps_acoustic_words_and_requires_review(workspace):
+    client, _, identifier, _ = workspace
+    endpoint = f"/api/assets/{identifier}/project"
+    draft = client.get(endpoint).json()
+    words = copy.deepcopy(draft["cues"][0]["words"])
+    draft["cues"][0]["role"] = "male"
+    response = client.put(endpoint, json=draft)
+    assert response.status_code == 200
+    assert response.json()["cues"][0]["words"] == words
+    assert response.json()["cues"][0]["reviewed"] is False
+
+
+def test_shifted_and_manual_word_timing_survives_save_without_stale_review(workspace):
+    client, _, identifier, _ = workspace
+    endpoint = f"/api/assets/{identifier}/project"
+    draft = client.get(endpoint).json()
+    cue = draft["cues"][0]
+    cue["alignment"] = {"uncertain": False, "probability": .9}
+    for item in (cue, *cue["words"]):
+        item["start"] += .1
+        item["end"] += .1
+    response = client.put(endpoint, json=draft)
+    assert response.status_code == 200, response.text
+    shifted = response.json()
+    assert shifted["cues"][0]["words"] == cue["words"]
+    assert not shifted["cues"][0]["reviewed"]
+    assert "alignment" not in shifted["cues"][0]
+    manual = shifted["cues"][0]
+    manual["tokens"][0]["text"] = "春雨"
+    manual["words"][-1]["text"] = "雨"
+    manual["word_timing_source"] = "manual"
+    response = client.put(endpoint, json=shifted)
+    assert response.status_code == 200
+    assert response.json()["cues"][0]["words"][-1]["text"] == "雨"
+    invalid = response.json()
+    invalid["cues"][0]["words"][0]["end"] = 9
+    assert client.put(endpoint, json=invalid).status_code == 400
+
+
+def test_boundary_edit_with_unshifted_words_discards_stale_timing(workspace):
+    client, _, identifier, _ = workspace
+    endpoint = f"/api/assets/{identifier}/project"
+    draft = client.get(endpoint).json()
+    draft["cues"][0]["start"] += .1
+    draft["cues"][0]["end"] += .1
+    response = client.put(endpoint, json=draft)
+    assert response.status_code == 200
+    assert "words" not in response.json()["cues"][0]
+
+
+def test_reimport_deduplicates_and_historical_aliases_share_job_lock(workspace):
+    client, studio, identifier, path = workspace
+    assert studio.register(path)["id"] == identifier
+    alias = {**studio.get("asset", identifier), "id": "historical-alias"}
+    studio.put("asset", alias)
+    entered, release = threading.Event(), threading.Event()
+    def active(*_args):
+        entered.set()
+        assert release.wait(5)
+        return studio.get("asset", identifier)
+    studio.submit("Work on canonical project", active, identifier)
+    assert entered.wait(2)
+    try:
+        draft = studio.project(alias["id"])
+        draft["title"] = "Concurrent edit"
+        assert client.put(f"/api/assets/{alias['id']}/project", json=draft).status_code == 409
+        with pytest.raises(Conflict, match="已有对齐或导出任务"):
+            studio.submit("Alias operation", active, alias["id"])
+    finally:
+        release.set()
+        studio.executor.submit(lambda: None).result(timeout=5)
+    assert load_project(path)["title"] == sample_project()["title"]
+
+
+def test_async_alignment_rejects_external_project_revision_change(workspace, monkeypatch):
+    _, studio, identifier, path = workspace
+    entered, release = threading.Event(), threading.Event()
+    def align(project, *_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return project
+    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    job = studio.align(identifier)
+    assert entered.wait(2)
+    external = load_project(path)
+    external["title"] = "Saved by an external editor"
+    save_project(path, external)
+    release.set()
+    studio.executor.submit(lambda: None).result(timeout=5)
+    result = studio.get("job", job["id"])
+    assert result["status"] == "failed" and "已被修改" in result["error"]
+    assert load_project(path)["title"] == external["title"]
+
+
+def test_imported_lyric_candidate_keeps_bounded_source_metadata(workspace):
+    client, studio, identifier, _ = workspace
+    reference = {"song": "春风", "artist": "演唱者", "version": "Live", "provider": "Test",
+                 "retrieved_at": "2026-09-21", "retrieved_text": "春风", "reviewed": True,
+                 "sources": [{"url": "https://example.org/song", "title": "Source"}]}
+    response = client.post(f"/api/assets/{identifier}/lyrics", json={"text": "春风", "reference": reference})
+    assert response.status_code == 200, response.text
+    saved = response.json()["reference"]
+    assert saved["version"] == "Live" and saved["sources"] == reference["sources"]
+    assert saved["reviewed"] is False and saved["text"] == "春风"
+    before = studio.project(identifier)["revision"]
+    assert client.post(f"/api/assets/{identifier}/lyrics", json={"text": "春风", "reference": {"sources": None}}).status_code == 400
+    assert studio.project(identifier)["revision"] == before
+
+
+def test_alignment_scope_is_forwarded_and_persisted_for_retry(workspace, monkeypatch):
+    client, studio, identifier, _ = workspace
+    captured = []
+    def align(project, *_args, **kwargs):
+        captured.append(kwargs)
+        return project
+    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    response = client.post(f"/api/assets/{identifier}/align", json={"indices": [0], "role": "lead"})
+    assert response.status_code == 202
+    studio.executor.submit(lambda: None).result(timeout=5)
+    assert captured == [{"indices": [0], "role": "lead"}]
+    assert studio.get("recipe", response.json()["id"])["options"] == captured[0]
+    assert client.post(f"/api/assets/{identifier}/align", json={"indices": [-1]}).status_code == 422
 
 
 def test_project_playback_rejects_links_outside_project(workspace, tmp_path):

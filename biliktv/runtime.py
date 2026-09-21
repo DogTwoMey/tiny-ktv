@@ -37,11 +37,12 @@ def media_environment():
     return env
 
 
-def separator_command(source, work, mode):
+def separator_command(source, work, mode, quality="standard"):
+    args = [str(source), str(work), mode] + ([quality] if quality != "standard" else [])
     if PACKAGED:
         return [str(ROOT / "runtime/python/python.exe"), "-I", "-B", "-X", "utf8",
-                str(ROOT / "runtime/app/bootstrap.py"), "separate", str(source), str(work), mode]
-    return [sys.executable, "-m", "biliktv.separate", str(source), str(work), mode]
+                str(ROOT / "runtime/app/bootstrap.py"), "separate", *args]
+    return [sys.executable, "-m", "biliktv.separate", *args]
 
 
 def transcription_command(source, target, model, language):

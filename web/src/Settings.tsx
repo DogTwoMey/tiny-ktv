@@ -24,6 +24,7 @@ import {
 import { api, post } from "./api";
 import { searchProviders, selectSearchProvider } from "./lyricSearch";
 import type { Settings as Preferences } from "./types";
+import RuntimePanel from "./RuntimePanel";
 
 interface ProviderConfig {
   model?: string;
@@ -167,6 +168,7 @@ export default function Settings({
         </Alert>
       )}
       <fieldset className="settings-grid" disabled={!!busy || stopped}>
+        <RuntimePanel />
         <section className="panel settings-panel">
           <Typography variant="h6">创作默认值</Typography>
           <Typography variant="body2" color="text.secondary">
@@ -188,7 +190,7 @@ export default function Settings({
               type="number"
               label="默认升降调（半音）"
               value={draft.default_key}
-              slotProps={{ htmlInput: { min: -6, max: 6 } }}
+              slotProps={{ htmlInput: { min: -12, max: 12 } }}
               onChange={(event) =>
                 update("default_key", Number(event.target.value))
               }
@@ -214,6 +216,14 @@ export default function Settings({
                 ["zh", "中文"],
                 ["ja", "日语"],
                 ["en", "英语"],
+                ["ko", "韩语"],
+                ["fr", "法语"],
+                ["es", "西班牙语"],
+                ["de", "德语"],
+                ["ru", "俄语"],
+                ["it", "意大利语"],
+                ["pt", "葡萄牙语"],
+                ["th", "泰语"],
               ].map(([value, label]) => (
                 <MenuItem key={value} value={value}>
                   {label}

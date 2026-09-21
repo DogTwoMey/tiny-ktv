@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from .runtime import Runner, alignment_command, media_environment, separator_command
-from .subtitles import aligned_words, annotate, cue_text, load_project, save_project, validate
+from .subtitles import ROLES, aligned_words, annotate, cue_text, load_project, save_project, validate
 
 ALIGN_OPTIONS = {"original_split": True, "token_step": 400, "verbose": None, "vad": False,
                  "q_levels": 100, "k_size": 3, "remove_instant_words": False}
@@ -101,6 +101,7 @@ def apply_alignment(project, segments):
         start, end = round(start, 3), round(min(end, project["duration"]), 3)
         previous, boundary = anchors[-1]
         cue.pop("words", None)
+        cue.pop("word_timing_source", None)
         cue.update(reviewed=False, alignment=timing_quality(segment.get("words", [])))
         # NOTE: Reserve space for unlocated lines between acoustic anchors.
         if (end - start >= .02 - 1e-6 and start >= boundary + .02 * (index - previous - 1)
@@ -110,6 +111,7 @@ def apply_alignment(project, segments):
                 words = aligned_words(cue, segment.get("words", []))
                 if words:
                     cue["words"] = words
+                    cue["word_timing_source"] = "aligned"
             anchors.append((index, end))
         else:
             cue["alignment"].update(uncertain=True, estimated=True)
@@ -158,13 +160,17 @@ def align_audio(source, project_path, target):
     from .separate import select_device
     project = load_project(project_path)
     device, fallback = select_device()
-    model_path, digest = prepare_model("turbo")
+    generator = project.get("generator")
+    model_name = project.get("transcription_model") or (generator.get("model", "turbo") if isinstance(generator, dict) else "turbo")
+    if model_name not in ("small", "turbo", "large-v3"):
+        raise ValueError("不支持的歌词对齐模型")
+    model_path, digest = prepare_model(model_name)
     model = stable_whisper.load_model(str(model_path), device=device)
     started = time.perf_counter()
     segments, step = align_with_retry(model, source, project)
     segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
     result = apply_alignment(project, segments)
-    result["alignment"] = {"method": "stable-ts", "version": stable_whisper.__version__, "model": "turbo",
+    result["alignment"] = {"method": "stable-ts", "version": stable_whisper.__version__, "model": model_name,
                            "model_sha256": digest, "device": device.type, "fallback_reason": fallback,
                            "token_step": step, "q_levels": 100, "k_size": 3,
                            "tail_repairs": repairs,
@@ -172,17 +178,13 @@ def align_audio(source, project_path, target):
     save_project(target, result)
 
 
-def align_project(project, folder, runner=None, progress=lambda text: None):
+def _align_region(project, folder, runner, progress, *, source, separated):
     """Separate original vocals when needed and return an interruptible alignment draft."""
     validate(project)
     if not project["cues"]:
         raise ValueError("请先导入歌词或生成字幕")
     runner = runner or Runner()
     folder = Path(folder).resolve()
-    source = folder / "vocals.wav"
-    separated = source.is_file()
-    if not separated:
-        source = folder / "review.wav"
     if not source.is_file() or not source.resolve().is_relative_to(folder):
         raise ValueError("缺少原声 review.wav，请将原声文件恢复到字幕工程目录")
     with tempfile.TemporaryDirectory(prefix=".alignment-", dir=folder) as temporary:
@@ -204,6 +206,98 @@ def align_project(project, folder, runner=None, progress=lambda text: None):
             raise ValueError(result["alignment_error"])
         validate(result)
         return result
+
+
+def alignment_regions(project, indices=None, role=None):
+    """Bound selected singer runs by untouched lyrics and nearby audio context."""
+    if role is not None and role not in ROLES:
+        raise ValueError("对齐角色无效")
+    cues = project["cues"]
+    if indices is not None and (not isinstance(indices, list) or not indices or any(type(i) is not int or not 0 <= i < len(cues) for i in indices)):
+        raise ValueError("请选择有效的歌词行进行对齐")
+    selected = set(range(len(cues)) if indices is None else indices)
+    selected = {i for i in selected if role is None or cues[i].get("role", "lead") == role}
+    if not selected:
+        raise ValueError("当前范围没有可对齐的歌词")
+    regions = []
+    for singer in ROLES:
+        conflict = lambda cue: singer in ("lead", "duet") or cue.get("role", "lead") in ("lead", "duet", singer)
+        run = []
+        def finish():
+            if not run:
+                return
+            before = max((c["end"] for i, c in enumerate(cues) if i < run[0] and conflict(c)), default=0)
+            after = min((c["start"] for i, c in enumerate(cues) if i > run[-1] and conflict(c)), default=project["duration"])
+            start = max(before, cues[run[0]]["start"] - 1.5) if indices is not None else before
+            end = min(after, cues[run[-1]]["end"] + 1.5) if indices is not None else after
+            regions.append({"indices": list(run), "role": singer, "start": max(0, start), "end": min(project["duration"], end)})
+            run.clear()
+        for i, cue in enumerate(cues):
+            if i in selected and cue.get("role", "lead") == singer:
+                run.append(i)
+            elif conflict(cue):
+                finish()
+        finish()
+    return regions
+
+
+def alignment_source(project, folder, role):
+    """Prefer saved singer stems, then complete vocals, then original audio."""
+    stems = project.get("stems", {})
+    if not isinstance(stems, dict):
+        raise ValueError("工程音轨清单无效")
+    for name in ((role, "vocals", "source") if role in ("male", "female") else ("vocals", "source")):
+        relative = stems.get(name)
+        path = (folder / relative).resolve() if isinstance(relative, str) else folder / ("review.wav" if name == "source" else name + ".wav")
+        if not path.resolve().is_relative_to(folder):
+            raise ValueError("对齐音轨不在工程目录中")
+        if path.is_file():
+            return path, name
+    raise ValueError("缺少可用于对齐的原声或人声音轨，请恢复工程媒体")
+
+
+def align_project(project, folder, runner=None, progress=lambda text: None, *, indices=None, role=None):
+    """Align singer regions atomically while preserving every untouched cue."""
+    validate(project)
+    runner = runner or Runner()
+    folder = Path(folder).resolve()
+    regions = alignment_regions(project, indices, role)
+    result, passes = copy.deepcopy(project), []
+    with tempfile.TemporaryDirectory(prefix=".alignment-regions-", dir=folder) as temporary:
+        work = Path(temporary)
+        for number, region in enumerate(regions):
+            runner.check()
+            start, end = region["start"], region["end"]
+            source, source_kind = alignment_source(project, folder, region["role"])
+            if start > 0 or end < project["duration"]:
+                clip = work / f"clip-{number}.wav"
+                runner.ffmpeg("-i", source, "-ss", str(start), "-t", str(end - start), "-vn", "-c:a", "pcm_s16le", clip)
+                source = clip
+            draft = copy.deepcopy(project)
+            draft["duration"] = round(end - start, 6)
+            draft["cues"] = [copy.deepcopy(project["cues"][i]) for i in region["indices"]]
+            for cue in draft["cues"]:
+                cue.update(start=round(cue["start"] - start, 6), end=round(cue["end"] - start, 6))
+                for word in cue.get("words", []):
+                    word.update(start=round(word["start"] - start, 6), end=round(word["end"] - start, 6))
+            label = {"male": "男声", "female": "女声", "vocals": "完整人声", "source": "原声"}[source_kind]
+            progress(f"对齐 {number + 1}/{len(regions)} · {label} · {start:.1f}–{end:.1f} 秒")
+            aligned = _align_region(draft, folder, runner, progress, source=source, separated=source_kind != "source")
+            runner.check()
+            if len(aligned["cues"]) != len(region["indices"]):
+                raise ValueError("局部对齐返回行数不符，工程保留原有内容")
+            for index, cue in zip(region["indices"], aligned["cues"]):
+                if cue_text(cue) != cue_text(project["cues"][index]):
+                    raise ValueError("局部对齐更改了歌词文本，工程保留原有内容")
+                cue.update(start=round(cue["start"] + start, 6), end=round(cue["end"] + start, 6), reviewed=False)
+                for word in cue.get("words", []):
+                    word.update(start=round(word["start"] + start, 6), end=round(word["end"] + start, 6))
+                result["cues"][index] = cue
+            passes.append({**region, "source": source_kind, **aligned.get("alignment", {})})
+        result["cues"].sort(key=lambda cue: cue["start"])
+        result["alignment"] = {**(passes[-1] if passes else {}), "regions": passes}
+        validate(result)
+    return result
 
 
 def main(args):

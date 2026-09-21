@@ -6,7 +6,9 @@ import hmac
 import http.client
 import ipaddress
 import json
+import mimetypes
 import os
+import re
 import secrets
 import socket
 import threading
@@ -16,6 +18,7 @@ import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from typing import Annotated, Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -28,12 +31,17 @@ from .sources import BilibiliSource
 from .studio import Conflict, Studio, StudioBusy
 
 MAX_UPLOAD = 8 * 1024**3
-MEDIA_SUFFIXES = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".m4v", ".m4s"}
+MEDIA_SUFFIXES = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".m4v", ".m4s",
+                  ".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac"}
 
 
 class TextInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     text: str = Field(min_length=1, max_length=16384)
+
+
+class LyricsInput(TextInput):
+    reference: dict | None = None
 
 
 class PathInput(BaseModel):
@@ -45,6 +53,7 @@ class SearchInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     song: str = Field(min_length=1, max_length=200)
     artist: str = Field(default="", max_length=100)
+    version: str = Field(default="", max_length=120)
 
 
 class CastInput(BaseModel):
@@ -57,6 +66,61 @@ class ControlInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     device_id: str = Field(min_length=1, max_length=128)
     action: str = Field(pattern=r"^(play|pause|stop|state)$")
+
+
+class PlaybackInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    time: float = Field(default=0, ge=0, le=86400, allow_inf_nan=False)
+    playing: bool = False
+    rate: float = Field(default=1, ge=.5, le=2, allow_inf_nan=False)
+    asset_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class OutputInput(PlaybackInput):
+    asset_id: str = Field(min_length=1, max_length=128)
+    overlay: bool = False
+
+
+class ProductionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    format: Literal["video", "audio", "stems", "project"]
+    mix: dict = Field(default_factory=dict)
+    burn_subtitles: bool = False
+
+
+class SeparationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["all", "male", "female"] = "all"
+    quality: Literal["standard", "quality"] = "standard"
+
+
+class StemInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    upload_id: str = Field(min_length=1, max_length=128)
+    name: Literal["drums", "bass", "other", "guitar", "keys", "harmony"]
+
+
+class MixPreviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mix: dict = Field(default_factory=dict)
+    start: float = Field(default=0, ge=0, allow_inf_nan=False)
+
+
+class AlignInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    indices: list[Annotated[int, Field(ge=0)]] | None = Field(default=None, min_length=1, max_length=10000)
+    role: Literal["lead", "male", "female", "duet"] | None = None
+
+
+class HarmonyAnalyzeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: Literal["auto", "source", "instrumental"] = "auto"
+
+
+class HarmonySaveInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: str = Field(min_length=1, max_length=128)
+    analysis: dict
 
 
 def private_url(value):
@@ -112,6 +176,8 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     qr_lock = threading.Lock()
     from .casting import CastController
     caster = CastController()
+    from .output import OutputSessions
+    outputs = OutputSessions(studio)
     tickets = {}
     ticket_lock = threading.Lock()
 
@@ -124,6 +190,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     app = FastAPI(title="BiliKTV Studio", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.studio, app.state.token, app.state.caster = studio, token, caster
     app.state.tickets = tickets
+    app.state.outputs = outputs
     allowed_hosts = {"127.0.0.1", "localhost", "::1"}
     if public_url:
         allowed_hosts.add(urlsplit(public_url).hostname)
@@ -139,9 +206,10 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
         if origin and origin != str(request.base_url).rstrip("/"):
             return JSONResponse({"detail": "不接受跨站请求"}, status_code=403)
         path = request.url.path
-        if path.startswith("/api/") and not path.startswith("/api/cast/media/"):
+        output_read = request.method in ("GET", "HEAD") and re.fullmatch(r"/api/output/[A-Za-z0-9_-]{32,64}/(state|media|font)", path)
+        if path.startswith("/api/") and not path.startswith("/api/cast/media/") and not output_read:
             supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
-            if request.method in ("GET", "HEAD") and path.endswith(("/media", "/audio", "/download", "/subtitles")):
+            if request.method in ("GET", "HEAD") and (path.endswith(("/media", "/audio", "/download", "/subtitles")) or path.startswith("/api/fonts/")):
                 supplied = supplied or request.query_params.get("token", "")
             if not secrets.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
                 return JSONResponse({"detail": "请使用主机提供的连接链接或访问令牌"}, status_code=401)
@@ -181,8 +249,79 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     def state():
         result = studio.state()
         bridge_folder = ROOT / ("runtime/bridge" if PACKAGED else ".build")
-        result["capabilities"] = {"bilibili": any(bridge_folder.glob("BiliKtv.Bridge*")), "dlna": bool(cast_url)}
+        result["capabilities"] = {"bilibili": any(bridge_folder.glob("BiliKtv.Bridge*")), "dlna": bool(cast_url),
+                                  "output": True, "production": True}
         return result
+
+    @app.get("/api/capabilities")
+    def capabilities():
+        """Describe installed model files without starting GPU inference."""
+        from .runtime import MODEL_ROOT
+        dependencies = studio.ai_dependencies()
+        models = []
+        for identifier, label, name, expected in (
+            ("vocal", "伴奏 / 人声", "UVR-MDX-NET-Inst_HQ_3.onnx", 66759214),
+            ("gender", "男女声分轨", "bs_roformer_male_female_by_aufr33_sdr_7.2889.ckpt", 527119779),
+            ("turbo", "多语歌词识别 Turbo", "whisper/large-v3-turbo.pt", 1617941637),
+            ("small", "轻量歌词识别 Small", "whisper/small.pt", 483617219),
+            ("large-v3", "多语歌词识别 Large v3", "whisper/large-v3.pt", 3087371615),
+        ):
+            path = MODEL_ROOT / name
+            size = path.stat().st_size if path.is_file() else 0
+            models.append({"id": identifier, "label": label, "installed": size > 0 and (expected is None or size == expected),
+                           "bytes": size, "expected_bytes": expected})
+        return {"models": models, "model_bytes": sum(item["bytes"] for item in models),
+                "compute_policy": "gpu_first", "packaged": PACKAGED, "dependencies": dependencies,
+                "output": {"stage": True, "obs_browser": True, "dlna": bool(cast_url)},
+                "export": ["video", "audio", "stems", "project"]}
+
+    @app.get("/api/fonts")
+    def fonts():
+        from .subtitles import font_catalog
+        return {"families": sorted(font_catalog())}
+
+    @app.api_route("/api/fonts/{family}", methods=["GET", "HEAD"])
+    def font_file(family: str):
+        from .subtitles import font_catalog
+        path = font_catalog().get(family)
+        if path is None:
+            raise KeyError(family)
+        return FileResponse(path)
+
+    @app.post("/api/output", status_code=201)
+    def create_output(value: OutputInput, request: Request):
+        ticket, expires = outputs.create(value.asset_id, value.model_dump(exclude={"asset_id", "overlay"}), value.overlay)
+        base = public_url or str(request.base_url).rstrip("/")
+        return {"ticket": ticket, "expires": expires, "url": base + "/?output=" + ticket + ("&overlay=1" if value.overlay else "")}
+
+    @app.put("/api/output/{ticket}")
+    def update_output(ticket: str, value: PlaybackInput):
+        return outputs.update(ticket, value.model_dump(exclude_none=True))
+
+    @app.delete("/api/output/{ticket}")
+    def revoke_output(ticket: str):
+        outputs.revoke(ticket)
+        return {"revoked": True}
+
+    @app.get("/api/output/{ticket}/state")
+    def output_state(ticket: str):
+        return outputs.snapshot(ticket)
+
+    @app.api_route("/api/output/{ticket}/media", methods=["GET", "HEAD"])
+    def output_media(ticket: str, asset: str | None = None, revision: str | None = None):
+        session = outputs.get(ticket)
+        if ((asset is not None and asset != session["asset_id"])
+                or (revision is not None and revision != outputs.snapshot(ticket)["media_revision"])):
+            raise KeyError(ticket)
+        path = studio.media(session["asset_id"])
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+
+    @app.api_route("/api/output/{ticket}/font", methods=["GET", "HEAD"])
+    def output_font(ticket: str):
+        from .subtitles import font_path
+        session = outputs.get(ticket)
+        project = studio.project(session["asset_id"])
+        return FileResponse(font_path(project["language"], project.get("subtitle_style", {}).get("font_family", "")))
 
     @app.get('/worker-proof')
     def worker_proof(request: Request, challenge: str = ''):
@@ -256,26 +395,15 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     def cancel(identifier: str):
         return studio.cancel(identifier)
 
+    @app.post("/api/jobs/{identifier}/retry", status_code=202)
+    def retry(identifier: str):
+        return studio.retry(identifier)
+
     @app.post("/api/assets/import", status_code=202)
     def import_asset(value: PathInput, request: Request):
         if request.client.host not in ("127.0.0.1", "::1"):
             raise HTTPException(403, "主机路径导入只能在处理主机上操作；手机请上传视频")
-        path = Path(value.path).expanduser().resolve()
-        if path.suffix.lower() not in (".json", ".mp4") or not path.is_file():
-            raise ValueError("请选择已有的字幕工程 JSON 或 MP4 成品")
-        if path.suffix.lower() == ".json":
-            from .subtitles import load_project
-            project = load_project(path)
-            studio.project_media(path, project, "video")
-            studio.project_media(path, project, "audio")
-
-        def action(runner, progress, _):
-            if path.suffix.lower() == ".json":
-                progress("准备工程播放预览…")
-                studio.preview(path, runner)
-            return studio.register(path)
-
-        return studio.submit(path.stem, action)
+        return studio.import_asset(value.path)
 
     @app.get("/api/assets/{identifier}/project")
     def project(identifier: str):
@@ -285,21 +413,65 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     def save_project(identifier: str, value: dict):
         return studio.save(identifier, value)
 
+    @app.get("/api/assets/{identifier}/harmony")
+    def harmony(identifier: str):
+        return studio.harmony(identifier)
+
+    @app.post("/api/assets/{identifier}/harmony/analyze", status_code=202)
+    def analyze_harmony(identifier: str, value: HarmonyAnalyzeInput):
+        return studio.analyze_harmony(identifier, value.source)
+
+    @app.put("/api/assets/{identifier}/harmony")
+    def save_harmony(identifier: str, value: HarmonySaveInput):
+        return studio.save_harmony(identifier, value.revision, value.analysis)
+
+    @app.api_route("/api/assets/{identifier}/harmony/audio", methods=["GET", "HEAD"])
+    def harmony_audio(identifier: str, revision: str | None = None):
+        path = studio.harmony_audio(identifier, revision)
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+
     @app.post("/api/assets/{identifier}/lyrics")
-    def lyrics(identifier: str, value: TextInput):
-        return studio.import_lyrics(identifier, value.text)
+    def lyrics(identifier: str, value: LyricsInput):
+        return studio.import_lyrics(identifier, value.text, value.reference)
 
     @app.post("/api/assets/{identifier}/align", status_code=202)
-    def align(identifier: str):
-        return studio.align(identifier)
+    def align(identifier: str, value: AlignInput | None = None):
+        return studio.align(identifier, value.model_dump(exclude_none=True) if value else None)
 
     @app.post("/api/assets/{identifier}/export", status_code=202)
     def export(identifier: str):
         return studio.export(identifier)
 
+    @app.get("/api/assets/{identifier}/production")
+    def production(identifier: str):
+        from .production import describe
+        studio.project(identifier)
+        return describe(Path(studio.get("asset", identifier)["path"]))
+
+    @app.post("/api/assets/{identifier}/produce", status_code=202)
+    def produce(identifier: str, value: ProductionInput):
+        return studio.produce(identifier, value.model_dump())
+
+    @app.post("/api/assets/{identifier}/preview-mix", status_code=202)
+    def preview_mix(identifier: str, value: MixPreviewInput):
+        return studio.preview_mix(identifier, value.mix, value.start)
+
+    @app.post("/api/assets/{identifier}/separate", status_code=202)
+    def separate(identifier: str, value: SeparationInput):
+        return studio.separate(identifier, value.mode, value.quality)
+
+    @app.post("/api/assets/{identifier}/stems", status_code=202)
+    def attach_stem(identifier: str, value: StemInput):
+        return studio.attach_stem(identifier, value.upload_id, value.name)
+
+    @app.get("/api/assets/{identifier}/waveform")
+    def waveform(identifier: str, bins: int = 800, source: Literal["review", "harmony"] = "review", revision: str | None = None):
+        return studio.waveform(identifier, bins, source, revision)
+
     @app.api_route("/api/assets/{identifier}/media", methods=["GET", "HEAD"])
     def media(identifier: str):
-        return FileResponse(studio.media(identifier), media_type="video/mp4")
+        path = studio.media(identifier)
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
 
     @app.api_route("/api/assets/{identifier}/audio", methods=["GET", "HEAD"])
     def audio(identifier: str):
@@ -398,7 +570,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
         song, artist = value.song, value.artist
         if not isinstance(song, str) or not isinstance(artist, str) or not song.strip() or len(song) + len(artist) > 300:
             raise ValueError("请填写歌名，歌名与歌手合计不超过 300 字")
-        return search_reference(load_config(), song, artist)
+        return search_reference(load_config(), song, artist, version=value.version)
 
     @app.get("/api/cast/devices")
     def devices():

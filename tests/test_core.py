@@ -27,11 +27,13 @@ def test_short_link_and_ids():
 
 
 def test_pitch_validation():
-    for key in (-7, 7, 1.5, True):
+    for key in (-13, 13, 1.5, True):
         with pytest.raises(ValueError): pitch_filter(key)
     assert pitch_filter(0) == 'anull'
     assert 'atempo=' in pitch_filter(-6)
     assert 'atempo=' in pitch_filter(6)
+    assert 'atempo=' in pitch_filter(-12)
+    assert 'atempo=' in pitch_filter(12)
 
 
 def test_windows_filename():

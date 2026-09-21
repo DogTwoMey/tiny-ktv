@@ -1,4 +1,7 @@
-import type { Cue, Token } from "./types";
+import type { Cue, LyricRole, Project, Token } from "./types";
+
+export const roleLabels: Record<LyricRole, string> = { lead: "主唱", male: "男声", female: "女声", duet: "合唱" };
+export const roleColors: Record<LyricRole, string> = { lead: "", male: "#78C8FF", female: "#FF91C3", duet: "#C9A1FF" };
 
 export function cueText(cue: Cue) {
   return cue.tokens.map((token) => token.text).join("");
@@ -28,6 +31,70 @@ export function parseNotation(text: string): Token[] {
 
 export function activeCue(cues: Cue[], time: number) {
   return cues.findIndex((cue) => cue.start <= time && time < cue.end);
+}
+
+// Male and female cues occupy separate lanes; group cues need both lanes.
+export function rolesConflict(a: LyricRole = "lead", b: LyricRole = "lead") {
+  return !((a === "male" && b === "female") || (a === "female" && b === "male"));
+}
+
+export function activeCues(cues: Cue[], time: number) {
+  return cues.filter((cue) => cue.start <= time && time < cue.end)
+    .sort((a, b) => Number(a.role === "female") - Number(b.role === "female"));
+}
+
+// Keep browser edits consistent with saved project timing constraints.
+export function validateCues(cues: Cue[], duration: number) {
+  const ends: Record<LyricRole, number> = { lead: 0, male: 0, female: 0, duet: 0 };
+  let previous = 0;
+  for (const cue of cues) {
+    const role = cue.role || "lead";
+    if (!Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.start < previous ||
+      cue.start < 0 || cue.end > duration + .05 || cue.start >= cue.end ||
+      Object.entries(ends).some(([other, end]) => rolesConflict(role, other as LyricRole) && cue.start < end))
+      throw new Error("歌词须按开始时间排列且在视频时长内；仅男声与女声可互相重叠。");
+    previous = cue.start;
+    ends[role] = cue.end;
+    if (cue.words) {
+      let boundary = cue.start;
+      for (const word of cue.words) {
+        if (!word.text.trim() || !Number.isFinite(word.start) || !Number.isFinite(word.end) ||
+          word.start < boundary || word.end <= word.start || word.end > cue.end)
+          throw new Error("逐词时间须依次排列、不重叠且位于本行范围内。");
+        boundary = word.end;
+      }
+      if (!cue.words.length || cue.words.map(word => word.text).join("") !== cueText(cue))
+        throw new Error("逐词文字必须与本行歌词完全一致。");
+    }
+  }
+}
+
+// A constant offset preserves acoustic intervals and silence gaps.
+export function shiftCues(project: Project, indices: number[], seconds: number): Project {
+  if (!Number.isFinite(seconds)) throw new Error("偏移量必须是有效秒数。");
+  const selected = new Set(indices);
+  const shifted = project.cues.map((cue, index) => {
+    if (!selected.has(index)) return cue;
+    const move = (time: number) => Math.round((time + seconds) * 1000) / 1000;
+    const result: Cue = { ...cue, start: move(cue.start), end: move(cue.end), reviewed: false };
+    if (cue.words) result.words = cue.words.map(word => ({ ...word, start: move(word.start), end: move(word.end) }));
+    delete result.alignment;
+    return result;
+  }).sort((a, b) => a.start - b.start);
+  validateCues(shifted, project.duration);
+  return { ...project, cues: shifted };
+}
+
+export function timingWarning(cue: Cue) {
+  const alignment = cue.alignment as { uncertain?: boolean; estimated?: boolean } | undefined;
+  return alignment?.estimated ? "时间待打点" : alignment?.uncertain ? "对齐待试听" : !cue.words?.length ? "行级时间" : "";
+}
+
+// Reorder a changed singer cue without changing other rows or losing selection.
+export function replaceCue(project: Project, index: number, updated: Cue) {
+  const cues = project.cues.map((cue, i) => i === index ? updated : cue).sort((a, b) => a.start - b.start);
+  validateCues(cues, project.duration);
+  return { value: { ...project, cues }, index: cues.indexOf(updated) };
 }
 
 export function progress(start: number, end: number, time: number) {
@@ -81,8 +148,12 @@ export function editCue(
     tokens.map((token) => token.text).join("") !== cueText(cue) ||
     start !== cue.start ||
     end !== cue.end;
-  const result = { ...cue, tokens, start, end, reviewed: false };
-  if (changed) delete result.words;
+  const result: Cue = { ...cue, tokens, start, end, reviewed: false };
+  if (changed) {
+    delete result.words;
+    delete result.word_timing_source;
+    delete result.alignment;
+  }
   return result;
 }
 

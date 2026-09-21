@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { referenceLyrics, selectSearchProvider } from "./lyricSearch";
+import { lyricCandidates, referenceLyrics, selectSearchProvider } from "./lyricSearch";
 
 describe("lyric search provider contract", () => {
   it("keeps a usable search partner when switching to the DeepSeek organizer", () => {
@@ -20,5 +20,10 @@ describe("lyric search provider contract", () => {
         status: "lyrics_found",
       }),
     ).toBe("First line\nSecond line");
+  });
+  it("offers only lyric editions with usable source links", () => {
+    const candidate = { song: "Song", artist: "Singer", version: "Live", text: "Verse", status: "lyrics_found", sources: [{ title: "Release", url: "https://example.org" }] };
+    const result = lyricCandidates({ text: "", status: "lyrics_found", sources: [], candidates: [candidate, { ...candidate, status: "page_found" }, { ...candidate, sources: [] }] });
+    expect(result).toEqual([candidate]);
   });
 });

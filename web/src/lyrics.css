@@ -1,0 +1,13 @@
+.singer-overlay .singer-label { font-size: .3em; margin-right: 1em; vertical-align: middle; border: 1px solid currentColor; border-radius: 1em; padding: .2em .6em; }
+.singer-overlay .current-lyric + .current-lyric { margin-top: .4em; }
+.singer-overlay ruby { ruby-align: center; }
+.singer-overlay .next-lyric rt { font-size: .5em; }
+.lyric-accessible { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.lyric-timeline { position: relative; height: 98px; margin: 12px 0; background: #78909c13; border-radius: 8px; overflow: hidden; }
+.lyric-timeline button { position: absolute; height: 26px; min-width: 3px; border: 1px solid #607d8b; border-radius: 4px; overflow: hidden; cursor: pointer; font-size: 11px; color: #142a36; padding: 2px; }
+.lyric-timeline button[aria-pressed="true"] { outline: 2px solid #ffb300; z-index: 1; }
+.lyric-timeline-cursor { position: absolute; top: 0; bottom: 0; width: 2px; background: #f66; pointer-events: none; z-index: 2; }
+.lyric-word-editor { display: grid; grid-template-columns: minmax(65px, 1fr) 90px 90px; gap: 8px; max-height: 260px; overflow: auto; padding: 8px 0; }
+.lyric-word-editor input { width: 100%; min-width: 0; }
+.lyric-candidate { border: 1px solid #78909c44; border-radius: 10px; padding: 12px; }
+.lyric-candidate a { display: inline-block; margin: 8px 12px 0 0; font-size: 12px; }

@@ -110,7 +110,8 @@ def main(args):
         app.withdraw()
         app.update()
         assert app.mode.get() == "all"
-        assert tuple(app.key["values"]) == tuple(f"{key:+d}" for key in range(-6, 7))
+        from biliktv.pipeline import PITCH_MIN, PITCH_MAX
+        assert tuple(app.key["values"]) == tuple(f"{key:+d}" for key in range(PITCH_MIN, PITCH_MAX + 1))
         assert app.key.get() == "+0"
         app.destroy()
         report["checks"].append("Tk/Tcl and complete desktop initialization")

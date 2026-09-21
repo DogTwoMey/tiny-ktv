@@ -3,16 +3,19 @@ import copy
 import errno
 import hashlib
 import json
+import logging
+import math
 import os
 import shutil
 import sqlite3
 import threading
 import time
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .pipeline import make_ktv, render
+from .pipeline import make_ktv, render, safe_name
 from .preferences import Preferences
 from .runtime import Bridge, Cancelled, Runner
 from .subtitles import cue_text, load_project, save_project, validate
@@ -59,6 +62,7 @@ class Studio:
         self.futures = {}
         self.bridges = {}
         self.busy_assets = set()
+        self._fingerprints = {}
         self._worker_lock = _worker_lock(self.root / 'worker.lock')
         try:
             self.output.mkdir(exist_ok=True)
@@ -112,27 +116,59 @@ class Studio:
         return {"settings": self.settings(), "jobs": self.records("job"),
                 "library": [{k: v for k, v in a.items() if k != "path"} for a in self.records("asset")]}
 
-    def register(self, path, title=None):
+    @staticmethod
+    def ai_dependencies():
+        """Inspect optional AI modules without importing their GPU runtimes."""
+        import importlib.util
+        groups = {"separation": ("torch", "audio_separator", "onnxruntime"),
+                  "transcription": ("torch", "whisper", "stable_whisper"),
+                  "alignment": ("torch", "stable_whisper"), "kana": ("torch", "transformers")}
+        return {kind: all(importlib.util.find_spec(name) is not None for name in names) for kind, names in groups.items()}
+
+    def require_ai(self, *kinds):
+        """Explain the optional AI installation before queueing an unavailable job."""
+        available = self.ai_dependencies()
+        if any(not available[kind] for kind in kinds):
+            raise ValueError("当前核心安装尚未包含所需 AI 组件；请在工作室主机运行 install-ai 安装完整环境")
+
+    def register(self, path, title=None, **metadata):
         """Register a completed video or a validated editable lyric project."""
         path = Path(path).resolve()
         if not path.is_file():
             raise ValueError("资源文件不存在")
-        kind = "project" if path.suffix.lower() == ".json" else "video"
+        kind = {".json": "project", ".wav": "audio", ".flac": "audio", ".zip": "bundle"}.get(path.suffix.lower(), "video")
         if kind == "project":
             project = load_project(path)
             self.project_media(path, project, "video")
             self.project_media(path, project, "audio")
             title = title or project["title"]
         record = {"id": uuid.uuid4().hex, "title": title or path.stem, "kind": kind,
-                  "path": str(path), "created_at": time.time()}
-        return self.put("asset", record)
+                  "path": str(path), "created_at": time.time(), **metadata}
+        with self.lock:
+            canonical = os.path.normcase(str(path))
+            for existing in self.records("asset"):
+                if os.path.normcase(str(Path(existing["path"]).resolve())) == canonical:
+                    return existing
+            return self.put("asset", record)
+
+    def asset_busy(self, identifier):
+        """Share the project lease across historical library aliases of one file."""
+        with self.lock:
+            path = os.path.normcase(str(Path(self.get("asset", identifier)["path"]).resolve()))
+            return any(os.path.normcase(str(Path(self.get("asset", active)["path"]).resolve())) == path
+                       for active in self.busy_assets)
+
+    def check_revision(self, identifier, expected):
+        """Reject asynchronous writeback when another editor changed the project."""
+        if self.project(identifier)["revision"] != expected:
+            raise Conflict("工程在处理期间已被修改，请重新载入后再重试任务")
 
     @staticmethod
     def project_media(path, project, name):
         """Keep editable project media within its own directory."""
         folder = Path(path).resolve().parent
         target = (folder / project[name]).resolve()
-        if target.parent != folder or not target.is_file():
+        if not target.is_relative_to(folder) or target == folder or not target.is_file():
             raise ValueError("工程媒体缺失或路径不在工程目录中")
         return target
 
@@ -150,14 +186,14 @@ class Studio:
     def save(self, identifier, project):
         """Save only the current revision, preserving immutable media references."""
         with self.lock:
-            if identifier in self.busy_assets:
+            if self.asset_busy(identifier):
                 raise Conflict("工程正在对齐或导出，请等待任务完成")
             current = self.project(identifier)
             updated = copy.deepcopy(project)
             if updated.pop("revision", None) != current["revision"]:
                 raise Conflict("工程已被其他窗口修改，请重新载入后再保存")
-            for key in ("video", "audio", "duration", "key", "version"):
-                if updated.get(key) != current[key]:
+            for key in ("video", "audio", "duration", "key", "version", "stems", "inference", "preview", "separation_mode", "separation_quality", "harmony"):
+                if updated.get(key) != current.get(key):
                     raise ValueError("不能修改工程媒体引用、时长或音轨升降调")
             shape = copy.deepcopy(updated)
             if isinstance(shape.get("cues"), list):
@@ -165,12 +201,26 @@ class Studio:
                     if isinstance(cue, dict):
                         cue.pop("words", None)
             validate(shape)
-            from .subtitles import invalidate_word_timing
-            originals = {(cue["start"], cue["end"], cue_text(cue)): cue for cue in current["cues"]}
+            from .subtitles import invalidate_word_timing, validate_words
+            originals = {(cue["start"], cue["end"], cue_text(cue), cue.get("role", "lead")): cue for cue in current["cues"]}
+            timed_originals = {}
+            for old in current["cues"]:
+                timed_originals.setdefault((old["start"], old["end"], cue_text(old)), []).append(old)
             for cue in updated["cues"]:
-                original = originals.get((cue["start"], cue["end"], cue_text(cue)))
-                invalidate_word_timing(cue, original)
-                if original and cue.get("words") != original.get("words"):
+                original = originals.get((cue["start"], cue["end"], cue_text(cue), cue.get("role", "lead")))
+                if original is None:
+                    original = next((old for old in timed_originals.get((cue["start"], cue["end"], cue_text(cue)), [])
+                                     if cue.get("words") == old.get("words")), None)
+                manual = cue.get("word_timing_source") == "manual" and "words" in cue
+                shifted = original is None and self.shifted_words(cue, current["cues"])
+                if manual or shifted:
+                    validate_words(cue)
+                    if original is None or cue.get("words") != original.get("words") or cue["tokens"] != original["tokens"]:
+                        cue.pop("alignment", None)
+                        cue["reviewed"] = False
+                else:
+                    invalidate_word_timing(cue, original)
+                if original and (cue.get("words") != original.get("words") or cue.get("role", "lead") != original.get("role", "lead")):
                     cue["reviewed"] = False
             validate(updated)
             path = Path(self.get("asset", identifier)["path"])
@@ -178,13 +228,35 @@ class Studio:
             save_project(path, updated)
             return self.project(identifier)
 
+    @staticmethod
+    def shifted_words(cue, originals):
+        """Recognize whole-line offsets that preserve every existing word interval."""
+        words = cue.get("words")
+        if not isinstance(words, list) or not words:
+            return False
+        for original in originals:
+            previous = original.get("words", [])
+            if cue_text(cue) != cue_text(original) or cue.get("role", "lead") != original.get("role", "lead") or len(words) != len(previous):
+                continue
+            delta = cue["start"] - original["start"]
+            if not math.isclose(cue["end"] - original["end"], delta, abs_tol=1e-6):
+                continue
+            if all(isinstance(word, dict) and word.get("text") == old["text"]
+                   and all(type(word.get(edge)) in (int, float) and math.isfinite(word[edge])
+                           and math.isclose(word[edge] - old[edge], delta, abs_tol=1e-6) for edge in ("start", "end"))
+                   for word, old in zip(words, previous)):
+                return True
+        return False
+
     def media(self, identifier, audio=False):
         """Resolve a registered playable resource, never an arbitrary path."""
         asset = self.get("asset", identifier)
         path = Path(asset["path"])
         if asset["kind"] == "project":
-            name = "review.wav" if audio else "preview.mp4"
+            name = "review.wav" if audio else load_project(path).get("preview", "preview.mp4")
             return self.project_media(path, {"playback": name}, "playback")
+        if audio and asset["kind"] != "audio":
+            raise ValueError("该资源没有独立的原声试听音轨")
         if not path.is_file():
             raise ValueError("播放资源尚未生成或已被移动")
         return path
@@ -193,25 +265,27 @@ class Studio:
         """Create a browser-compatible preview with the processed accompaniment."""
         project = load_project(path)
         folder = Path(path).resolve().parent
-        preview = (folder / "preview.mp4").resolve()
+        preview = (folder / project.get("preview", "preview.mp4")).resolve()
         if preview.parent != folder:
             raise ValueError("预览路径不在工程目录中")
         if not preview.exists():
             render(self.project_media(path, project, "video"), self.project_media(path, project, "audio"),
                    preview, project["key"], runner, compatible=True)
 
-    def submit(self, title, action, asset_id=None):
+    def submit(self, title, action, asset_id=None, recipe=None):
         """Queue cancellable work and persist every terminal outcome."""
         with self.lock:
             if self._closing:
                 raise RuntimeError('处理服务正在关闭')
             if len(self.runners) >= 32:
                 raise ValueError("队列已满，请等待或取消部分任务")
-            if asset_id and asset_id in self.busy_assets:
+            if asset_id and self.asset_busy(asset_id):
                 raise Conflict("该工程已有对齐或导出任务")
             identifier = uuid.uuid4().hex
             job = {"id": identifier, "title": title[:200], "status": "queued", "stage": "等待处理",
-                   "created_at": time.time()}
+                   "created_at": time.time(), "retryable": recipe is not None}
+            if recipe is not None:
+                self.put("recipe", {"id": identifier, **recipe})
             self.put("job", job)
             runner = Runner()
             self.runners[identifier] = runner
@@ -231,13 +305,16 @@ class Studio:
                         self.put("job", job)
                     asset = action(runner, progress, identifier)
                     runner.check()
-                    job.update(status="review" if asset["kind"] == "project" else "completed",
-                               stage="等待歌词审核" if asset["kind"] == "project" else "已完成", asset_id=asset["id"])
+                    needs_review = asset["kind"] == "project" and any(not cue.get("reviewed") for cue in self.project(asset["id"])["cues"])
+                    job.update(status="review" if needs_review else "completed",
+                               stage="等待歌词审核" if needs_review else "工程已就绪" if asset["kind"] == "project" else "已完成", asset_id=asset["id"])
                 except Cancelled:
                     job.update(status="cancelled", stage="已取消")
                 except (ValueError, Conflict) as error:
                     job.update(status="failed", stage="处理失败", error=str(error)[:300])
-                except Exception:
+                except Exception as error:
+                    # Keep diagnostic categories without persisting URLs, paths or credentials.
+                    logging.getLogger(__name__).error("Media job %s failed: %s", identifier, type(error).__name__)
                     job.update(status="failed", stage="处理失败", error="媒体处理失败，请检查组件、模型、网络及可用空间")
                 finally:
                     with self.lock:
@@ -259,6 +336,10 @@ class Studio:
             raise ValueError("请选择一个链接或一个已上传的视频")
         upload = self.get("upload", request.upload_id) if request.upload_id else None
         link = parse_share(request.link, resolve_short_link) if not upload else None
+        if request.mode != "none" or request.lyrics_source == "transcribe":
+            self.require_ai("separation")
+        if request.lyrics_source == "transcribe":
+            self.require_ai("transcription")
         preferences = self.settings()
 
         def action(runner, progress, identifier):
@@ -271,7 +352,8 @@ class Studio:
                 "language": None if request.language == "auto" else request.language}
             path = make_ktv(bridge, link, request.page, request.mode, request.key, self.output, progress,
                             runner, local_video=upload["path"] if upload else None,
-                            subtitle_options=options, compatible=True)
+                            subtitle_options=options, compatible=True, keep_project=True,
+                            separation_quality=request.separation_quality)
             runner.check()
             if path.suffix == ".json":
                 project = load_project(path)
@@ -285,7 +367,8 @@ class Studio:
                 self.preview(path, runner)
             return self.register(path, upload["title"] if upload else None)
 
-        return self.submit(upload["title"] if upload else link.id, action)
+        return self.submit(upload["title"] if upload else link.id, action,
+                           recipe={"operation": "generate", "request": request.model_dump()})
 
     def export(self, identifier):
         """Export a reviewed snapshot while locking edits to that project."""
@@ -300,34 +383,584 @@ class Studio:
                 result = export_project(path, runner)
                 return self.register(result, project["title"])
 
-            return self.submit(project["title"], action, identifier)
+            return self.submit(project["title"], action, identifier,
+                               {"operation": "export", "asset_id": identifier})
 
-    def align(self, identifier):
+    def align(self, identifier, options=None):
         """Align the saved lyric text and retain a recovery copy before replacement."""
         from .alignment import align_project
+        options = options or {}
+        if not isinstance(options, dict) or set(options) - {"indices", "role"}:
+            raise ValueError("歌词对齐选项无效")
         with self.lock:
             project = self.project(identifier)
+            self.require_ai("alignment")
             path = Path(self.get("asset", identifier)["path"])
 
             def action(runner, progress, _):
-                result = align_project(project, path.parent, runner, progress)
+                result = align_project(project, path.parent, runner, progress, **options)
                 runner.check()
                 with self.lock:
+                    self.check_revision(identifier, project["revision"])
                     shutil.copy2(path, path.with_suffix(".backup.json"))
                     result.pop("revision", None)
                     save_project(path, result)
                 return self.get("asset", identifier)
 
-            return self.submit(project["title"] + " · 歌词对齐", action, identifier)
+            return self.submit(project["title"] + " · 歌词对齐", action, identifier,
+                               {"operation": "align", "asset_id": identifier, "options": options})
 
-    def import_lyrics(self, identifier, text):
+    def retry(self, identifier):
+        """Revalidate and enqueue the saved request of a failed or cancelled job."""
+        from .preferences import JobRequest
+        with self.lock:
+            job = self.get("job", identifier)
+            if job["status"] not in ("failed", "cancelled"):
+                raise Conflict("只能重试失败或已取消的任务")
+            recipe = self.get("recipe", identifier)
+            operation = recipe.get("operation")
+            if operation == "generate":
+                return self.generate(JobRequest.model_validate(recipe["request"]))
+            if operation == "export":
+                return self.export(recipe["asset_id"])
+            if operation == "align":
+                return self.align(recipe["asset_id"], recipe.get("options"))
+            if operation == "produce":
+                return self.produce(recipe["asset_id"], recipe["request"])
+            if operation == "separate":
+                return self.separate(recipe["asset_id"], recipe["mode"], recipe.get("quality", "standard"))
+            if operation == "import":
+                return self.import_asset(recipe["path"])
+            if operation == "stem":
+                return self.attach_stem(recipe["asset_id"], recipe["upload_id"], recipe["name"])
+            if operation == "preview_mix":
+                return self.preview_mix(recipe["asset_id"], recipe["mix"], recipe["start"])
+            if operation == "harmony":
+                return self.analyze_harmony(recipe["asset_id"], recipe.get("source", "auto"))
+            raise ValueError("该历史任务没有可重试的制作请求")
+
+    # region Song harmony
+    def harmony_context(self, identifier):
+        """Load a canonical asset's source-bound analysis and edit revision."""
+        with self.lock:
+            asset = self.get("asset", identifier)
+            if asset["kind"] not in ("project", "audio", "video"):
+                raise ValueError("请选择歌曲音频、视频或制作工程")
+            key = hashlib.sha256(os.path.normcase(str(Path(asset["path"]).resolve())).encode()).hexdigest()
+            project = self.project(identifier) if asset["kind"] == "project" else None
+            if project is not None:
+                record, revision = project.get("harmony"), project["revision"]
+            else:
+                try:
+                    record = self.get("harmony", key)["value"]
+                except KeyError:
+                    record = None
+                revision = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            if record is not None:
+                from .harmony import validate_analysis
+                if (not isinstance(record, dict) or not isinstance(record.get("binding"), dict)
+                        or record["binding"].get("selector") not in ("instrumental", "source", "review", "media")
+                        or not isinstance(record["binding"].get("fingerprint"), str)
+                        or len(record["binding"]["fingerprint"]) != 64
+                        or any(char not in "0123456789abcdef" for char in record["binding"]["fingerprint"])):
+                    raise ValueError("工程和声记录无效，请重新分析歌曲")
+                record = {"analysis": validate_analysis(record.get("analysis")), "binding": record["binding"]}
+            return asset, project, key, record, revision
+
+    def harmony_source(self, asset, project, source="auto"):
+        """Select original-pitch media using fixed source names, never client paths."""
+        if source not in ("auto", "instrumental", "source", "review", "media"):
+            raise ValueError("和声分析音源无效")
+        path = Path(asset["path"])
+        if project is None:
+            if source not in ("auto", "source", "media"):
+                raise ValueError("该资源没有独立伴奏音轨")
+            if not path.is_file():
+                raise ValueError("歌曲音源不存在")
+            return path, "media"
+        stems = project.get("stems", {})
+        candidates = ("instrumental", "source", "review", "media") if source == "auto" else (("source", "review", "media") if source == "source" else (source,))
+        for selector in candidates:
+            name = stems.get(selector) if selector in ("source", "instrumental") else "review.wav" if selector == "review" else project["video"]
+            if not name:
+                continue
+            try:
+                return self.project_media(path, {"source": name}, "source"), selector
+            except ValueError:
+                if source not in ("auto", "source"):
+                    raise
+        raise ValueError("歌曲音源缺失，请导入原曲或先分离伴奏")
+
+    @staticmethod
+    def source_signature(path):
+        """Snapshot filesystem identity before queueing expensive content reads."""
+        stat = path.stat()
+        return (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+
+    def source_fingerprint(self, path, runner=None, refresh=False):
+        """Hash content so a source binding survives portable-project relocation."""
+        key = self.source_signature(path)
+        with self.lock:
+            cached = self._fingerprints.get(key)
+        if cached and not refresh:
+            return cached
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            while block := handle.read(1024 * 1024):
+                if runner:
+                    runner.check()
+                digest.update(block)
+        if self.source_signature(path) != key:
+            raise Conflict("歌曲音源在读取期间发生变化，请重新分析")
+        result = digest.hexdigest()
+        with self.lock:
+            if len(self._fingerprints) >= 128:
+                self._fingerprints.clear()
+            self._fingerprints[key] = result
+        return result
+
+    def harmony_changed(self, asset, project, record):
+        """Detect a moved, replaced or missing analyzed source."""
+        try:
+            path, selector = self.harmony_source(asset, project, record["binding"]["selector"])
+            return selector != record["binding"]["selector"] or self.source_fingerprint(path) != record["binding"]["fingerprint"]
+        except (ValueError, OSError):
+            return True
+
+    def harmony(self, identifier):
+        """Expose analysis, stale-source state and a resumable queue identifier."""
+        asset, project, _, record, revision = self.harmony_context(identifier)
+        analysis = copy.deepcopy(record["analysis"]) if record else None
+        if analysis is not None:
+            kind = "instrumental" if record["binding"]["selector"] == "instrumental" else "source"
+            analysis["source"] = {"kind": kind, "label": "分离伴奏（原调原速）" if kind == "instrumental" else "原曲音轨（原调原速）"}
+        active = {job["id"] for job in self.records("job") if job["status"] in ("queued", "running")}
+        job_id = None
+        for recipe in self.records("recipe"):
+            if recipe["id"] not in active or recipe.get("operation") != "harmony":
+                continue
+            other = self.get("asset", recipe["asset_id"])
+            if os.path.normcase(str(Path(other["path"]).resolve())) == os.path.normcase(str(Path(asset["path"]).resolve())):
+                job_id = recipe["id"]
+                break
+        return {"analysis": analysis, "revision": revision,
+                "source_changed": self.harmony_changed(asset, project, record) if record else False, "job_id": job_id}
+
+    def store_harmony(self, identifier, record, expected):
+        """Commit a completed analysis or correction only at its original revision."""
+        with self.lock:
+            asset, project, key, _, revision = self.harmony_context(identifier)
+            if revision != expected:
+                raise Conflict("歌曲工程或和声分析已被修改，请重新载入")
+            if self.harmony_changed(asset, project, record):
+                raise Conflict("歌曲音源已改变，请重新分析")
+            if project is not None:
+                path = Path(asset["path"])
+                shutil.copy2(path, path.with_suffix(".backup.json"))
+                project.pop("revision", None)
+                project["harmony"] = record
+                save_project(path, project)
+            else:
+                self.put("harmony", {"id": key, "value": record})
+
+    def analyze_harmony(self, identifier, source="auto"):
+        """Queue cancellable song analysis with revision and source-content guards."""
+        if source not in ("auto", "source", "instrumental"):
+            raise ValueError("和声分析音源无效")
+        with self.lock:
+            asset, project, _, _, revision = self.harmony_context(identifier)
+            path, selector = self.harmony_source(asset, project, source)
+            signature = self.source_signature(path)
+
+            def action(runner, progress, job_id):
+                from .harmony import analyze_harmony, validate_analysis
+                runner.check()
+                if self.source_signature(path) != signature or self.harmony_context(identifier)[4] != revision:
+                    raise Conflict("歌曲音源已改变，请重新提交分析")
+                progress("核验歌曲音源")
+                fingerprint = self.source_fingerprint(path, runner, refresh=True)
+                result = validate_analysis(analyze_harmony(path, runner, progress))
+                runner.check()
+                record = {"analysis": result, "binding": {"selector": selector, "fingerprint": fingerprint}}
+                target = self.harmony_audio_path(asset, record)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                part = target.with_name(job_id + ".partial.wav")
+                try:
+                    progress("准备原调歌曲试听音轨")
+                    runner.ffmpeg("-i", path, "-map", "0:a:0", "-vn", "-t", str(result["duration"]),
+                                  "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", part)
+                    if self.source_fingerprint(path, runner, refresh=True) != fingerprint:
+                        raise Conflict("歌曲音源在分析期间发生变化，请重新分析")
+                    with self.lock:
+                        runner.check()
+                        if self.harmony_context(identifier)[4] != revision:
+                            raise Conflict("歌曲工程或和声分析已被修改，请重新载入")
+                        self.harmony_audio_path(asset, record)
+                        part.replace(target)
+                        self.store_harmony(identifier, record, revision)
+                finally:
+                    part.unlink(missing_ok=True)
+                return self.get("asset", identifier)
+
+            return self.submit(asset["title"] + " · 歌曲和声分析", action, identifier,
+                               {"operation": "harmony", "asset_id": identifier, "source": source})
+
+    def save_harmony(self, identifier, revision, analysis):
+        """Validate manual key and chord edits while preserving source provenance."""
+        from .harmony import validate_analysis
+        with self.lock:
+            if self.asset_busy(identifier):
+                raise Conflict("该歌曲正在处理，请等待任务完成")
+            _, _, _, record, current = self.harmony_context(identifier)
+            if revision != current:
+                raise Conflict("歌曲工程或和声分析已被修改，请重新载入")
+            if not record:
+                raise ValueError("请先分析歌曲，再修订和弦")
+            public = self.harmony(identifier)["analysis"]
+            if any(value != public.get(key) for key, value in analysis.items() if key not in ("key", "segments")):
+                raise ValueError("只能修订调性与和弦片段，不能修改分析音源或方法")
+            updated = copy.deepcopy(record)
+            updated["analysis"] = validate_analysis({**record["analysis"],
+                "key": analysis.get("key", record["analysis"]["key"]),
+                "segments": analysis.get("segments", record["analysis"]["segments"])}, duration=record["analysis"]["duration"])
+            self.store_harmony(identifier, updated, revision)
+            return self.harmony(identifier)
+
+    def harmony_audio(self, identifier, revision=None):
+        """Return the exact unshifted source used by the saved chord timeline."""
+        asset, project, _, record, current = self.harmony_context(identifier)
+        if revision is not None and revision != current:
+            raise Conflict("和声分析版本已更新，请重新载入")
+        if not record:
+            raise ValueError("请先分析歌曲")
+        if self.harmony_changed(asset, project, record):
+            raise Conflict("歌曲音源已改变，请重新分析")
+        path = self.harmony_audio_path(asset, record)
+        if not path.is_file():
+            raise ValueError("歌曲试听音轨缺失，请重新分析")
+        return path
+
+    @staticmethod
+    def harmony_audio_name(record):
+        """Derive a portable audio name from a validated content digest."""
+        binding = record.get("binding", {}) if isinstance(record, dict) else {}
+        digest = binding.get("fingerprint") if isinstance(binding, dict) else None
+        if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            raise ValueError("工程和声音轨标识无效")
+        return "harmony/" + digest + ".wav"
+
+    def harmony_audio_path(self, asset, record):
+        """Keep normalized listening audio inside its project or studio cache."""
+        folder = Path(asset["path"]).resolve().parent if asset["kind"] == "project" else self.root
+        expected = folder / self.harmony_audio_name(record)
+        target = expected.resolve()
+        if target != expected or not target.is_relative_to(folder) or any(
+                part.is_symlink() for part in (expected, *expected.parents) if part != folder and part.is_relative_to(folder)):
+            raise ValueError("歌曲试听音轨不在工程目录中")
+        return target
+    # endregion
+
+    @staticmethod
+    def bundle_names(project):
+        """Validate the media names before reading or extracting a project bundle."""
+        stems = project.get("stems", {})
+        if not isinstance(stems, dict) or any(not isinstance(name, str) for name in stems.values()):
+            raise ValueError("工程音轨清单无效")
+        names = {project["video"], project["audio"], *stems.values()}
+        if project.get("harmony") is not None:
+            names.add(Studio.harmony_audio_name(project["harmony"]))
+        return names
+
+    @staticmethod
+    def bundle_files(path, project):
+        """Collect only project-owned media references and useful review sidecars."""
+        folder = Path(path).resolve().parent
+        names = Studio.bundle_names(project)
+        names.update(name for name in ("review.wav", "vocals.wav", "inference.json") if (folder / name).is_file())
+        result = {}
+        for name in names:
+            relative = Path(name)
+            target = (folder / relative).resolve()
+            if (relative.is_absolute() or ".." in relative.parts or ":" in name or "\\" in name
+                    or not target.is_relative_to(folder) or target == folder or not target.is_file()
+                    or any(part.is_symlink() for part in (folder / relative, *(folder / relative).parents) if part != folder and part.is_relative_to(folder))):
+                raise ValueError("工程媒体缺失或路径不在工程目录中")
+            result[relative.as_posix()] = target
+        return result
+
+    def export_bundle(self, path, project, target, runner):
+        """Write a portable editable project with only its referenced local media."""
+        files = self.bundle_files(path, project)
+        snapshot = copy.deepcopy(project)
+        snapshot.pop("revision", None)
+        snapshot.pop("preview", None)
+        part = target.with_suffix(".partial.zip")
+        try:
+            with zipfile.ZipFile(part, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as archive:
+                archive.writestr("project.json", json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8"))
+                for name, source in sorted(files.items()):
+                    if name == "project.json":
+                        raise ValueError("工程媒体文件名与工程描述冲突")
+                    with source.open("rb") as incoming, archive.open(name, "w", force_zip64=True) as outgoing:
+                        while block := incoming.read(1024 * 1024):
+                            runner.check()
+                            outgoing.write(block)
+            runner.check()
+            part.rename(target)
+            return target
+        finally:
+            part.unlink(missing_ok=True)
+
+    def import_asset(self, source):
+        """Import existing media or unpack a bounded portable project for editing."""
+        path = Path(source).expanduser().resolve()
+        if path.suffix.lower() not in (".json", ".mp4", ".zip") or not path.is_file():
+            raise ValueError("请选择工程 JSON、工程 ZIP 或 MP4 成品")
+        if path.suffix.lower() == ".json":
+            self.bundle_files(path, load_project(path))
+
+        def action(runner, progress, _):
+            imported = path
+            if path.suffix.lower() == ".zip":
+                import tempfile
+                progress("检查并解包工程…")
+                with tempfile.TemporaryDirectory(prefix=".import-", dir=self.output) as temp:
+                    folder = Path(temp)
+                    with zipfile.ZipFile(path) as archive:
+                        entries = archive.infolist()
+                        names = [entry.filename for entry in entries]
+                        if (len(entries) > 64 or len(set(names)) != len(names) or "project.json" not in names
+                                or sum(entry.file_size for entry in entries) > 20 * 1024**3
+                                or archive.getinfo("project.json").file_size > 2_000_000):
+                            raise ValueError("工程包内容或大小无效")
+                        project = json.loads(archive.read("project.json").decode("utf-8-sig"))
+                        project.pop("preview", None)
+                        validate(project)
+                        expected = {"project.json", *self.bundle_names(project),
+                                    "review.wav", "vocals.wav", "inference.json"}
+                        for entry in entries:
+                            relative = Path(entry.filename)
+                            target = (folder / relative).resolve()
+                            if (entry.filename not in expected or relative.is_absolute() or ".." in relative.parts
+                                    or ":" in entry.filename or "\\" in entry.filename or entry.is_dir()
+                                    or not target.is_relative_to(folder) or target == folder):
+                                raise ValueError("工程包包含无效路径或未引用文件")
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            with archive.open(entry) as incoming, target.open("xb") as outgoing:
+                                size = 0
+                                while block := incoming.read(1024 * 1024):
+                                    runner.check()
+                                    size += len(block)
+                                    if size > entry.file_size:
+                                        raise ValueError("工程包文件大小无效")
+                                    outgoing.write(block)
+                    self.bundle_files(folder / "project.json", project)
+                    save_project(folder / "project.json", project)
+                    runner.check()
+                    self.preview(folder / "project.json", runner)
+                    destination = self.output / (safe_name(project["title"]) + "_project_" + uuid.uuid4().hex[:8])
+                    folder.rename(destination)
+                    imported = destination / "project.json"
+            elif path.suffix.lower() == ".json":
+                progress("准备工程播放预览…")
+                self.preview(path, runner)
+            return self.register(imported)
+
+        return self.submit(path.stem, action, recipe={"operation": "import", "path": str(path)})
+
+    def produce(self, identifier, request):
+        """Queue an audio, video, DAW or portable-project export from saved media."""
+        from .production import MixSettings, export_daw_bundle, render_mix
+        from .subtitles import write_ass
+        import tempfile
+        if (not isinstance(request, dict) or set(request) - {"format", "mix", "burn_subtitles"}
+                or request.get("format") not in ("audio", "video", "stems", "project")
+                or type(request.get("burn_subtitles", False)) is not bool):
+            raise ValueError("制作导出选项无效")
+        settings = MixSettings.model_validate(request.get("mix", {}))
+        format = request["format"]
+        with self.lock:
+            project = self.project(identifier)
+            path = Path(self.get("asset", identifier)["path"])
+            if request.get("burn_subtitles") and format == "video":
+                validate(project, reviewed=True)
+            request = {"format": format, "mix": settings.model_dump(), "burn_subtitles": request.get("burn_subtitles", False)}
+
+            def action(runner, progress, _):
+                suffix = {"audio": ".wav", "video": ".mp4", "stems": ".zip", "project": ".zip"}[format]
+                target = self.output / (safe_name(project["title"]) + "_" + format + "_" + uuid.uuid4().hex[:8] + suffix)
+                progress({"audio": "生成无损混音…", "video": "生成演唱视频…", "stems": "生成 DAW 分轨工程包…", "project": "打包可携带工程…"}[format])
+                if format == "project":
+                    self.export_bundle(path, project, target, runner)
+                elif format == "stems":
+                    export_daw_bundle(project, path.parent, target, settings, runner)
+                elif format == "audio":
+                    render_mix(project, path.parent, target, settings, runner)
+                else:
+                    with tempfile.TemporaryDirectory(prefix=".render-", dir=self.output) as folder:
+                        mixed = Path(folder) / "mix.wav"
+                        render_mix(project, path.parent, mixed, settings, runner)
+                        subtitles = None
+                        if request["burn_subtitles"]:
+                            snapshot = copy.deepcopy(project)
+                            snapshot["duration"] /= settings.tempo
+                            for cue in snapshot["cues"]:
+                                cue["start"] /= settings.tempo
+                                cue["end"] /= settings.tempo
+                                for word in cue.get("words", []):
+                                    word["start"] /= settings.tempo
+                                    word["end"] /= settings.tempo
+                            subtitles = Path(folder) / "lyrics.ass"
+                            write_ass(snapshot, subtitles)
+                        from .subtitles import font_path, subtitle_style
+                        fontsdir = font_path(project["language"], subtitle_style(project)["font_family"]).parent if subtitles else None
+                        render(self.project_media(path, project, "video"), mixed, target, 0, runner,
+                               subtitles=subtitles, compatible=True, tempo=settings.tempo, sample_rate=settings.sample_rate, fontsdir=fontsdir)
+                runner.check()
+                return self.register(target, project["title"], source_asset_id=identifier, production=request)
+
+            return self.submit(project["title"] + " · 制作导出", action, identifier,
+                               {"operation": "produce", "asset_id": identifier, "request": request})
+
+    def preview_mix(self, identifier, mix, start=0):
+        """Queue a short excerpt so a mix can be auditioned before full export."""
+        from .production import MixSettings, render_mix
+        import math
+        settings = MixSettings.model_validate(mix)
+        with self.lock:
+            project = self.project(identifier)
+            path = Path(self.get("asset", identifier)["path"])
+            if isinstance(start, bool) or not isinstance(start, (int, float)) or not math.isfinite(start) or not 0 <= start < project["duration"]:
+                raise ValueError("试听起点需要位于歌曲时长之内")
+            length = min(20, project["duration"] - start)
+
+            def action(runner, progress, _):
+                progress("生成混音试听片段…")
+                target = self.output / (safe_name(project["title"]) + "_preview_" + uuid.uuid4().hex[:8] + ".wav")
+                render_mix(project, path.parent, target, settings, runner, start=start, length=length)
+                return self.register(target, project["title"] + f" · {length:g} 秒试听", source_asset_id=identifier,
+                                     production={"format": "preview", "mix": settings.model_dump(), "start": start, "length": length})
+
+            return self.submit(project["title"] + " · 混音试听", action, identifier,
+                               {"operation": "preview_mix", "asset_id": identifier, "mix": settings.model_dump(), "start": start})
+
+    def separate(self, identifier, mode, quality="standard"):
+        """Reprocess retained source audio and replace project metadata atomically."""
+        from .production import separate_project
+        if mode not in ("all", "male", "female") or quality not in ("standard", "quality"):
+            raise ValueError("分离模式或质量无效")
+        with self.lock:
+            project = self.project(identifier)
+            self.require_ai("separation")
+            path = Path(self.get("asset", identifier)["path"])
+
+            def action(runner, progress, _):
+                result = separate_project(project, path.parent, mode, runner, progress, quality=quality)
+                runner.check()
+                progress("准备新伴奏预览…")
+                result["preview"] = "preview-" + uuid.uuid4().hex[:12] + ".mp4"
+                render(self.project_media(path, result, "video"), self.project_media(path, result, "audio"),
+                       path.parent / result["preview"], result["key"], runner, compatible=True)
+                runner.check()
+                with self.lock:
+                    self.check_revision(identifier, project["revision"])
+                    shutil.copy2(path, path.with_suffix(".backup.json"))
+                    result.pop("revision", None)
+                    save_project(path, result)
+                return self.get("asset", identifier)
+
+            return self.submit(project["title"] + " · 更新分轨", action, identifier,
+                               {"operation": "separate", "asset_id": identifier, "mode": mode, "quality": quality})
+
+    def attach_stem(self, identifier, upload_id, name):
+        """Add an imported band stem on the project's original zero-based timeline."""
+        if name not in ("drums", "bass", "other", "guitar", "keys", "harmony"):
+            raise ValueError("请选择鼓、贝斯、其他乐器、吉他、键盘或和声")
+        with self.lock:
+            project = self.project(identifier)
+            path = Path(self.get("asset", identifier)["path"])
+            upload = self.get("upload", upload_id)
+
+            def action(runner, progress, _):
+                progress("对齐并保存乐队音轨…")
+                folder = path.parent / ("stems-" + uuid.uuid4().hex[:12])
+                folder.mkdir()
+                target = folder / (name + ".wav")
+                try:
+                    runner.ffmpeg("-i", upload["path"], "-vn", "-af", "apad", "-t", str(project["duration"]),
+                                  "-ac", "2", "-ar", "44100", "-c:a", "pcm_f32le", target)
+                    runner.check()
+                    result = copy.deepcopy(project)
+                    result.setdefault("stems", {})[name] = target.relative_to(path.parent).as_posix()
+                    result.pop("revision", None)
+                    with self.lock:
+                        self.check_revision(identifier, project["revision"])
+                        shutil.copy2(path, path.with_suffix(".backup.json"))
+                        save_project(path, result)
+                    return self.get("asset", identifier)
+                except BaseException:
+                    if folder.resolve().parent == path.parent.resolve():
+                        shutil.rmtree(folder)
+                    raise
+
+            return self.submit(project["title"] + " · 导入乐队音轨", action, identifier,
+                               {"operation": "stem", "asset_id": identifier, "upload_id": upload_id, "name": name})
+
+    def waveform(self, identifier, bins=800, source="review", revision=None):
+        """Read a compact peak envelope from review audio or a bound harmony mix."""
+        import wave
+        import numpy as np
+        if type(bins) is not int or not 256 <= bins <= 2048:
+            raise ValueError("波形采样数需要介于 256 与 2048")
+        if source not in ("review", "harmony"):
+            raise ValueError("波形音源无效")
+        if source == "harmony" and not revision:
+            raise ValueError("和声波形需要当前分析版本")
+        path = self.harmony_audio(identifier, revision) if source == "harmony" else self.media(identifier, audio=True)
+        stat = path.stat()
+        cache_id = f"{identifier}:{source}:{path.name}:{bins}:{stat.st_size}:{stat.st_mtime_ns}"
+        try:
+            return self.get("waveform", cache_id)["value"]
+        except KeyError:
+            pass
+        with wave.open(str(path), "rb") as audio:
+            if audio.getsampwidth() != 2 or audio.getnchannels() not in (1, 2):
+                raise ValueError("波形预览需要 16 位单声道或立体声试听音轨")
+            total, rate = audio.getnframes(), audio.getframerate()
+            peaks = []
+            consumed = 0
+            for index in range(bins):
+                end = (index + 1) * total // bins
+                values = np.frombuffer(audio.readframes(end - consumed), dtype="<i2").astype(np.int32)
+                peaks.append(round(float(np.abs(values).max(initial=0)) / 32768, 4))
+                consumed = end
+        value = {"duration": total / rate, "peaks": peaks}
+        self.put("waveform", {"id": cache_id, "value": value})
+        return value
+
+    def import_lyrics(self, identifier, text, reference=None):
         """Seed a manual lyric draft; estimated line times remain unreviewed."""
         from .subtitles import annotate, replace_lyrics
+        from .lyrics_api import source_list
         if not isinstance(text, str) or not 0 < len(text.strip()) <= 10000:
             raise ValueError("歌词需要包含文字，整首最多 10000 字")
         with self.lock:
             project = self.project(identifier)
-            project["reference"] = {"text": text, "sources": [], "status": "lyrics_found"}
+            metadata = {"text": text, "sources": [], "status": "lyrics_found", "reviewed": False}
+            if reference is not None:
+                if not isinstance(reference, dict):
+                    raise ValueError("歌词来源信息无效")
+                sources = reference.get("sources", [])
+                if not isinstance(sources, list) or len(sources) > 100 or any(not isinstance(item, dict) for item in sources):
+                    raise ValueError("歌词来源列表无效")
+                metadata["sources"] = source_list(sources)[:25]
+                for field in ("retrieved_text", "song", "artist", "version", "provider", "retrieved_at"):
+                    value = reference.get(field)
+                    if value is not None:
+                        if not isinstance(value, str) or len(value) > (20000 if field == "retrieved_text" else 1000):
+                            raise ValueError("歌词来源信息无效或过长")
+                        metadata[field] = value
+            project["reference"] = metadata
             if project["cues"]:
                 project, _ = replace_lyrics(project, text)
             else:

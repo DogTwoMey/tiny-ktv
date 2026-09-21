@@ -17,7 +17,7 @@ def write(root, name, text="fixture"):
 
 
 def source_tree(root):
-    for name in (*DOCS, *LOCKS.values(), "requirements-web.lock", "scripts/build_studio.py"):
+    for name in (*DOCS, *LOCKS.values(), "requirements-web.lock", "requirements-core.lock", "scripts/build_studio.py"):
         write(root, name)
     write(root, "pyproject.toml", '[project]\nversion = "0.5.0"\n')
     write(root, "biliktv/server.py", "CURRENT_WORKING_SOURCE = True\n")
@@ -66,6 +66,10 @@ def test_bundle_allowlist_keeps_working_source_and_excludes_private_state(tmp_pa
     installer = (destination / f"install.{extension}").read_text()
     assert LOCKS[rid] in installer and "requirements-web.lock" in installer
     assert "uv pip sync" in installer
+    assert "requirements-core.lock" in (destination / f"install-core.{extension}").read_text()
+    assert (destination / f"install-ai.{extension}").read_text() == installer
+    manifest = json.loads((destination / "bundle.json").read_text())
+    assert manifest["component_bytes"][".build"] > 0
     assert "biliktv.server" in (destination / f"start.{extension}").read_text()
     assert "Python 3.12" in (destination / "BUNDLE.md").read_text()
 
@@ -117,3 +121,7 @@ def test_worker_and_web_locks_agree_for_target(rid, system, platform_name, machi
     shared = worker.keys() & web.keys()
     assert shared
     assert {name: worker[name] for name in shared} == {name: web[name] for name in shared}
+    core = pins("requirements-core.lock")
+    shared = core.keys() & worker.keys()
+    assert {name: core[name] for name in shared} == {name: worker[name] for name in shared}
+    assert not {"torch", "onnxruntime", "onnxruntime-gpu", "openai-whisper", "audio-separator"} & core.keys()

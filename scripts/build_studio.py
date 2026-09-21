@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCKS = {"win-x64": "requirements.lock", "linux-x64": "requirements-linux.lock", "osx-arm64": "requirements-macos.lock"}
-DOCS = ("README.md", "STUDIO.md", "STUDIO_VALIDATION.md", "SUBTITLES.md", "SUBTITLE_REQUIREMENTS.md", "BENCHMARK.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml")
+DOCS = ("README.md", "STUDIO.md", "STUDIO_VALIDATION.md", "SUBTITLES.md", "SUBTITLE_REQUIREMENTS.md", "BENCHMARK.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml", "docs/PLATFORM_REVIEW.md")
 WEB_TYPES = {".html", ".js", ".css", ".svg", ".png", ".webp", ".ico", ".woff", ".woff2", ".webmanifest", ".txt"}
 
 
@@ -51,8 +51,9 @@ def assemble(root, bridge, destination, rid):
     root, bridge, destination = Path(root), Path(bridge), Path(destination)
     lock = LOCKS[rid]
     destination.mkdir()
-    for name in (*DOCS, lock, "requirements-web.lock"):
+    for name in (*DOCS, lock, "requirements-web.lock", "requirements-core.lock"):
         copy_file(root / name, destination / name)
+    copy_types(root / "docs", destination / "docs", {".md"})
     for path in sorted((root / "biliktv").glob("*.py")):
         if not path.name.startswith("."):
             copy_file(path, destination / "biliktv" / path.name)
@@ -104,18 +105,29 @@ def assemble(root, bridge, destination, rid):
         install = '#!/usr/bin/env sh\nset -eu\ncd "$(dirname "$0")"\ncommand -v uv >/dev/null\nif [ ! -x .venv/bin/python ]; then uv venv --python 3.12 .venv; fi\nuv pip sync --python .venv/bin/python ' + lock + ' requirements-web.lock\nchmod +x .build/BiliKtv.Bridge\n'
         start = '#!/usr/bin/env sh\nset -eu\ncd "$(dirname "$0")"\nexec .venv/bin/python -m biliktv.server "$@"\n'
         extension = "sh"
-    for name, content in (("install", install), ("start", start)):
+    core_install = install.replace(lock + " requirements-web.lock", "requirements-core.lock")
+    for name, content in (("install", install), ("install-core", core_install), ("install-ai", install), ("start", start)):
         path = destination / f"{name}.{extension}"
         path.write_text(content, encoding="utf-8", newline="\r\n" if extension == "cmd" else "\n")
         path.chmod(0o755)
     (destination / "BUNDLE.md").write_text(
-        f"# BiliKTV Studio source-worker ({rid})\n\nInstall uv and Python 3.12, then run `install.{extension}`"
-        f" (use `sh install.sh` on macOS/Linux). Run `start.{extension}` to open the studio.\n\n"
+        f"# BiliKTV Studio source-worker ({rid})\n\nInstall uv and Python 3.12, then run `install-core.{extension}`"
+        f" (use `sh install-core.sh` on macOS/Linux). Run `start.{extension}` to open the studio.\n\n"
+        "The core profile supports local media, manual lyrics, mixing, song harmony analysis, DAW exports and stage displays. "
+        f"For local AI separation, transcription and alignment, run `install-ai.{extension}`. "
+        f"The existing `install.{extension}` entry point also installs the complete AI environment. "
+        "Switching profiles synchronizes this bundle's Python environment; install-core removes AI dependencies.\n\n"
         "The browser client and self-contained .NET bridge are included. Python, dependencies and models are installed on the worker. "
         "See STUDIO.md for platform requirements, account storage and LAN setup. Native device acceptance is required.\n",
         encoding="utf-8")
+    sizes = {}
+    for path in destination.rglob("*"):
+        if path.is_file():
+            section = path.relative_to(destination).parts[0]
+            sizes[section] = sizes.get(section, 0) + path.stat().st_size
     (destination / "bundle.json").write_text(json.dumps({"kind": "source-worker", "rid": rid,
-        "python": "3.12", "dependency_lock": lock, "models_included": False}, indent=2) + "\n", encoding="utf-8")
+        "python": "3.12", "dependency_lock": lock, "core_lock": "requirements-core.lock",
+        "models_included": False, "component_bytes": sizes}, indent=2) + "\n", encoding="utf-8")
 
 
 def build(rid, output_dir, root=ROOT):
