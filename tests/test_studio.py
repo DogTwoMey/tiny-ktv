@@ -197,6 +197,7 @@ def test_async_alignment_rejects_external_project_revision_change(workspace, mon
         assert release.wait(5)
         return project
     monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     job = studio.align(identifier)
     assert entered.wait(2)
     external = load_project(path)
@@ -231,12 +232,24 @@ def test_alignment_scope_is_forwarded_and_persisted_for_retry(workspace, monkeyp
         captured.append(kwargs)
         return project
     monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     response = client.post(f"/api/assets/{identifier}/align", json={"indices": [0], "role": "lead"})
     assert response.status_code == 202
     studio.executor.submit(lambda: None).result(timeout=5)
     assert captured == [{"indices": [0], "role": "lead"}]
     assert studio.get("recipe", response.json()["id"])["options"] == captured[0]
     assert client.post(f"/api/assets/{identifier}/align", json={"indices": [-1]}).status_code == 422
+
+
+def test_alignment_without_ai_dependencies_is_rejected_before_queueing(workspace, monkeypatch):
+    client, studio, identifier, path = workspace
+    before = path.read_bytes()
+    monkeypatch.setattr(studio, "ai_dependencies", lambda: {"alignment": False})
+    monkeypatch.setattr("biliktv.alignment.align_project", lambda *_args, **_kwargs: pytest.fail("Unavailable AI must not run"))
+    response = client.post(f"/api/assets/{identifier}/align")
+    assert response.status_code == 400 and "install-ai" in response.json()["detail"]
+    assert studio.records("job") == [] and not studio.runners
+    assert path.read_bytes() == before
 
 
 def test_project_playback_rejects_links_outside_project(workspace, tmp_path):
@@ -405,6 +418,7 @@ def test_alignment_job_locks_project_and_saves_recovery_revision(workspace, monk
         result["cues"][0]["reviewed"] = False
         return result
     monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     job = client.post(f"/api/assets/{identifier}/align")
     assert job.status_code == 202 and entered.wait(2)
     try:
