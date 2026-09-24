@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import zipfile
@@ -16,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCKS = {"win-x64": "requirements.lock", "linux-x64": "requirements-linux.lock", "osx-arm64": "requirements-macos.lock"}
 DOCS = ("README.md", "STUDIO.md", "STUDIO_VALIDATION.md", "SUBTITLES.md", "SUBTITLE_REQUIREMENTS.md", "BENCHMARK.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml", "docs/PLATFORM_REVIEW.md", "docs/MODEL_DISTRIBUTION.md", "docs/MODEL_OPTIONS.md", "docs/MODEL_VALIDATION.md")
 WEB_TYPES = {".html", ".js", ".css", ".svg", ".png", ".webp", ".ico", ".woff", ".woff2", ".webmanifest", ".txt"}
+CORE_PYTHONS = {"win-x64": "cpython-3.12.13-windows-x86_64-none",
+                "osx-arm64": "cpython-3.12.13-macos-aarch64-none"}
 
 
 def native_rid():
@@ -130,13 +133,86 @@ def assemble(root, bridge, destination, rid):
         "models_included": False, "component_bytes": sizes}, indent=2) + "\n", encoding="utf-8")
 
 
-def build(rid, output_dir, root=ROOT):
+def add_core_runtime(bundle, python, site, rid):
+    """Include the target interpreter and installed core wheels in a runnable bundle."""
+    bundle, python, site = Path(bundle), Path(python), Path(site)
+    windows = rid == "win-x64"
+    executable = "python.exe" if windows else "bin/python3.12"
+    license_file = "LICENSE.txt" if windows else "lib/python3.12/LICENSE.txt"
+    site_path = "Lib/site-packages" if windows else "lib/python3.12/site-packages"
+    ffmpeg_pattern = "ffmpeg-win-x86_64-*.exe" if windows else "ffmpeg-macos-aarch64-*"
+    if rid not in CORE_PYTHONS or not (python / executable).is_file() or not (python / license_file).is_file():
+        raise ValueError("The target Python runtime is incomplete")
+    ffmpeg = list(site.glob(f"imageio_ffmpeg/binaries/{ffmpeg_pattern}"))
+    if len(ffmpeg) != 1 or not ffmpeg[0].is_file() or not (site / "fastapi").is_dir():
+        raise ValueError("The core dependencies are incomplete")
+    if any(path.is_symlink() for path in python.rglob("*")) or any(path.is_symlink() for path in site.rglob("*")):
+        raise ValueError("A bundled runtime contains a filesystem link")
+    runtime = bundle / "runtime/python"
+    runtime.mkdir(parents=True)
+    sources = (path for path in python.iterdir() if path.name != "Scripts") if windows else (python / name for name in ("bin", "include", "lib", "share"))
+    for path in sources:
+        if path.is_dir():
+            ignore = shutil.ignore_patterns("pip", "pip-*.dist-info") if path.name.lower() == "lib" else None
+            shutil.copytree(path, runtime / path.name, ignore=ignore)
+        else:
+            copy_file(path, runtime / path.name)
+    target = runtime / site_path
+    for path in site.iterdir():
+        if path.name == "bin":
+            continue  # Cross-platform uv generates Windows console wrappers on Windows builders.
+        if path.is_dir():
+            shutil.copytree(path, target / path.name, dirs_exist_ok=True)
+        else:
+            copy_file(path, target / path.name)
+    extension = "cmd" if windows else "sh"
+    for name in ("install", "install-core", "install-ai"):
+        (bundle / f"{name}.{extension}").unlink()
+    if windows:
+        (bundle / "start.cmd").write_text(
+            '@echo off\r\ncd /d "%~dp0"\r\n"runtime\\python\\python.exe" -m biliktv.server %*\r\n',
+            encoding="utf-8", newline="")
+    else:
+        (bundle / "start.sh").write_text(
+            '#!/usr/bin/env sh\nset -eu\ncd "$(dirname "$0")"\n'
+            'if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then\n'
+            '  echo "This package requires an Apple Silicon Mac." >&2\n  exit 1\nfi\n'
+            'for executable in runtime/python/bin/python3.12 .build/BiliKtv.Bridge '
+            'runtime/python/lib/python3.12/site-packages/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-*; do\n'
+            '  if [ ! -x "$executable" ]; then chmod +x "$executable"; fi\n'
+            'done\nexec runtime/python/bin/python3.12 -m biliktv.server "$@"\n',
+            encoding="utf-8", newline="\n")
+    (bundle / "BUNDLE.md").write_text(
+        f"# BiliKTV Studio {rid} core worker\n\n"
+        f"Extract the complete ZIP and run `start.{extension}` in its folder. "
+        + ("Requires Windows 10/11 x64. " if windows else "Requires macOS 14 or later on Apple Silicon. ")
+        + "Python 3.12, all core Python dependencies, the browser client, FFmpeg and the .NET bridge are included. "
+        "No system Python, uv, Node.js or .NET SDK is needed.\n\n"
+        "The core profile supports local media, manual lyrics, mixing, song harmony analysis, "
+        "DAW exports and stage displays. Models and AI processing dependencies are separate. "
+        "See STUDIO.md for account storage, LAN setup and platform acceptance status.\n",
+        encoding="utf-8")
+    manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
+    manifest.update(kind="core-worker", python="3.12.13", dependency_lock="requirements-core.lock",
+                    core_dependencies_included=True)
+    sizes = {}
+    for path in bundle.rglob("*"):
+        if path.is_file():
+            section = path.relative_to(bundle).parts[0]
+            sizes[section] = sizes.get(section, 0) + path.stat().st_size
+    manifest["component_bytes"] = sizes
+    (bundle / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
+def build(rid, output_dir, root=ROOT, *, core_runtime=False):
     """Build fresh assets and publish one ZIP without replacing existing outputs."""
     root, output = Path(root).resolve(), Path(output_dir).resolve()
     version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     if rid not in LOCKS or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
         raise ValueError("Unsupported worker target or project version")
-    name = f"BiliKTV-Studio-{version}-{rid}-source-worker"
+    if core_runtime and (rid not in CORE_PYTHONS or sys.version_info[:2] != (3, 12)):
+        raise ValueError("Bundled core runtime requires win-x64 or osx-arm64 and a Python 3.12 builder")
+    name = f"BiliKTV-Studio-{version}-{rid}-{'core' if core_runtime else 'source'}-worker"
     target = output / f"{name}.zip"
     checksum = target.with_suffix(".zip.sha256")
     if target.exists() or checksum.exists():
@@ -155,11 +231,35 @@ def build(rid, output_dir, root=ROOT):
                         "--self-contained", "true", "-p:PublishTrimmed=false", "-p:DebugType=None", "-o", str(work / "bridge")], cwd=root, check=True)
         bundle = work / name
         assemble(root, work / "bridge", bundle, rid)
+        if core_runtime:
+            uv = shutil.which("uv")
+            if not uv:
+                raise RuntimeError("Building a core bundle requires uv")
+            managed = work / "managed-python"
+            site = work / "core-site"
+            environment = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "14.0"} if rid == "osx-arm64" else os.environ.copy()
+            subprocess.run([uv, "python", "install", CORE_PYTHONS[rid], "--install-dir", str(managed), "--no-bin"],
+                           cwd=root, env=environment, check=True)
+            subprocess.run([uv, "pip", "install", "--target", str(site), "--python", sys.executable,
+                            "--python-platform", "x86_64-pc-windows-msvc" if rid == "win-x64" else "aarch64-apple-darwin", "--python-version", "3.12",
+                            "--only-binary", ":all:", "-r", str(root / "requirements-core.lock")],
+                           cwd=root, env=environment, check=True)
+            add_core_runtime(bundle, managed / CORE_PYTHONS[rid], site, rid)
         archive = work / "bundle.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as handle:
             for path in sorted(bundle.rglob("*")):
                 if path.is_file():
-                    handle.write(path, (Path(name) / path.relative_to(bundle)).as_posix())
+                    arcname = (Path(name) / path.relative_to(bundle)).as_posix()
+                    if core_runtime and rid == "osx-arm64":
+                        info = zipfile.ZipInfo.from_file(path, arcname)
+                        info.create_system = 3
+                        info.compress_type = zipfile.ZIP_DEFLATED
+                        executable = arcname.endswith(("/start.sh", "/bin/python3.12", "/.build/BiliKtv.Bridge")) or "/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-" in arcname
+                        info.external_attr = ((0o100755 if executable else 0o100644) << 16)
+                        with path.open("rb") as source, handle.open(info, "w") as target_file:
+                            shutil.copyfileobj(source, target_file)
+                    else:
+                        handle.write(path, arcname)
         os.link(archive, target)
     with target.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
@@ -173,10 +273,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rid", choices=LOCKS, default=native_rid())
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument("--core-runtime", action="store_true", help="Bundle the Windows x64 or macOS ARM64 core runtime and dependencies")
     args = parser.parse_args()
     if args.rid is None:
         parser.error("Select an explicit supported --rid")
-    print(build(args.rid, args.output_dir))
+    print(build(args.rid, args.output_dir, core_runtime=args.core_runtime))
 
 
 if __name__ == "__main__":

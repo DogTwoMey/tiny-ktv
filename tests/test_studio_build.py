@@ -6,7 +6,7 @@ from packaging.markers import default_environment
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
-from scripts.build_studio import DOCS, LOCKS, assemble, build, native_rid
+from scripts.build_studio import DOCS, LOCKS, add_core_runtime, assemble, build, native_rid
 
 
 def write(root, name, text="fixture"):
@@ -85,6 +85,50 @@ def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypat
     with pytest.raises(FileExistsError):
         build("win-x64", tmp_path, source)
     assert archive.read_text() == "existing"
+
+
+@pytest.mark.parametrize("rid", ("win-x64", "osx-arm64"))
+def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid):
+    source, bridge, bundle = (tmp_path / name for name in ("source", "bridge", "bundle"))
+    source_tree(source)
+    write(bridge, "BiliKtv.Bridge.exe" if rid == "win-x64" else "BiliKtv.Bridge")
+    assemble(source, bridge, bundle, rid)
+    python, site = tmp_path / "python", tmp_path / "site"
+    if rid == "win-x64":
+        write(python, "python.exe", "WINDOWS_RUNTIME")
+        write(python, "LICENSE.txt", "Python license")
+        write(python, "Lib/site-packages/README.txt")
+        write(python, "Scripts/pip.exe", "EXCLUDED_WRAPPER")
+        site_path = "runtime/python/Lib/site-packages"
+        ffmpeg = "ffmpeg-win-x86_64-v7.1.exe"
+    else:
+        write(python, "bin/python3.12", "ARM64_RUNTIME")
+        write(python, "lib/python3.12/LICENSE.txt", "Python license")
+        write(python, "include/python3.12/Python.h")
+        write(python, "share/doc/readme")
+        site_path = "runtime/python/lib/python3.12/site-packages"
+        ffmpeg = "ffmpeg-macos-aarch64-v7.1"
+    write(site, "fastapi/__init__.py")
+    write(site, f"imageio_ffmpeg/binaries/{ffmpeg}", "FFMPEG")
+    write(site, "bin/uvicorn.exe", "WINDOWS_WRAPPER")
+
+    add_core_runtime(bundle, python, site, rid)
+
+    manifest = json.loads((bundle / "bundle.json").read_text())
+    assert manifest["kind"] == "core-worker"
+    assert manifest["core_dependencies_included"] is True
+    assert manifest["models_included"] is False
+    assert (bundle / site_path / "fastapi/__init__.py").is_file()
+    assert not (bundle / site_path / "bin").exists()
+    extension = "cmd" if rid == "win-x64" else "sh"
+    assert not (bundle / f"install-core.{extension}").exists()
+    if rid == "win-x64":
+        assert (bundle / "runtime/python/python.exe").read_text() == "WINDOWS_RUNTIME"
+        assert not (bundle / "runtime/python/Scripts").exists()
+        assert "runtime\\python\\python.exe" in (bundle / "start.cmd").read_text()
+    else:
+        assert (bundle / "runtime/python/bin/python3.12").read_text() == "ARM64_RUNTIME"
+        assert "exec runtime/python/bin/python3.12 -m biliktv.server" in (bundle / "start.sh").read_text()
 
 
 def test_unknown_host_needs_explicit_target(monkeypatch):

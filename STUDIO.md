@@ -33,6 +33,8 @@ npm --prefix web run build
 
 核心环境支持本地音视频、保留原声、手动歌词与注音、字体、混音、WAV / 视频 / DAW 导出、歌曲和弦解析与听辨、舞台播放。仅安装核心依赖时，在偏好设置中选择“仅保留原声”，创建时可选择“导入自己的歌词”或“暂不添加歌词”。歌曲和声解析复用核心音频依赖，不下载新模型权重；需要自动分离、歌词识别或对齐时再安装 AI 依赖。设置页显示组件状态和各模型占用。
 
+**core-worker 核心便携包**分别面向 Windows 10/11 x64 与 macOS 14+ Apple Silicon，附带 Python 3.12、全部核心 Python 依赖、FFmpeg、已构建界面和独立下载组件。完整解压后，Windows 运行 `start.cmd`，macOS 在包目录运行 `sh start.sh`；不需安装 Python、uv、Node.js 或 .NET SDK。该包提供本地素材、手工歌词、混音、和声分析、DAW 导出和舞台显示；模型与 AI 处理依赖单独准备。macOS 原生运行与设备功能仍需实机验收。
+
 **source-worker 源码运行包**附带已构建界面与下载组件。安装 uv 和 Python 3.12 后，在包目录选择：
 
 | 安装内容 | Windows | macOS / Linux |
@@ -204,6 +206,8 @@ DLNA 媒体链接绑定目标设备 IP 与选定资源，最长有效 6 小时�
 ## 构建与模块边界
 
 构建机准备 Node.js、.NET 10 SDK、Python 3.12 及递归子模块后，可运行 `python scripts/build_studio.py --rid win-x64 --output-dir dist/studio`。目标也可选 `linux-x64`、`osx-arm64`。脚本从当前源码生成按平台命名的 ZIP、SHA-256 和包内组成大小，拒绝覆盖已有输出。源码运行包附带界面、独立下载组件、依赖锁、源码与许可证；Python 依赖和模型在目标主机安装。GitHub Actions 配置了相应平台构建，具体通过情况以验证记录为准。
+
+构建核心便携包时还需 uv 和 Python 3.12 构建解释器，运行 `python scripts/build_studio.py --rid win-x64 --core-runtime --output-dir dist/studio-core`，或将目标换成 `osx-arm64`。构建脚本下载固定版本的目标平台 Python 运行时，并按 `requirements-core.lock` 安装预编译依赖；ZIP 不含模型。发布前需核对归档内容、目标架构与 SHA-256，并在目标系统验证实际启动与媒体功能。
 
 | 模块 | 职责 |
 | --- | --- |
