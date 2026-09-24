@@ -101,7 +101,7 @@ type Page = (typeof navigation)[number]["id"];
 const statuses: Record<Job["status"], string> = {
   queued: "等待中",
   running: "处理中",
-  review: "待审核歌词",
+  review: "已完成",
   completed: "已完成",
   failed: "失败",
   cancelled: "已取消",
@@ -129,7 +129,7 @@ function Jobs({
         <div>
           <Typography variant="h6">创作任务</Typography>
           <Typography variant="body2" color="text.secondary">
-            进度、歌词审核和完成的作品，都在这里。
+            制作进度和已完成的工程，都在这里。
           </Typography>
         </div>
         <Chip
@@ -196,7 +196,7 @@ function Jobs({
               />
               {job.asset_id && (
                 <Tooltip
-                  title={job.status === "review" ? "审核歌词" : "打开作品"}
+                  title="打开作品"
                 >
                   <IconButton
                     aria-label="打开作品"
@@ -254,11 +254,11 @@ function Create({
   const [resolved, setResolved] = useState<Resolved>();
   const [page, setPage] = useState(1);
   const [upload, setUpload] = useState<{ id: string; title: string }>();
-  const [mode, setMode] = useState(settings.default_mode);
   const [key, setKey] = useState(settings.default_key);
   const [lyrics, setLyrics] = useState(settings.lyrics_source);
   const [language, setLanguage] = useState(settings.language);
   const [model, setModel] = useState(settings.model);
+  const [singerMode, setSingerMode] = useState(settings.singer_mode);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [advanced, setAdvanced] = useState(false);
@@ -277,55 +277,6 @@ function Create({
 
   return (
     <div className="create-page page-enter">
-      <section className="hero">
-        <div className="hero-content">
-          <span className="eyebrow">
-            <span className="tiny-dot" /> YOUR PRIVATE MUSIC STUDIO
-          </span>
-          <Typography variant="h3">
-            喜欢的歌，
-            <br />
-            <span className="gradient-text">现在就开唱。</span>
-          </Typography>
-          <Typography color="text.secondary">
-            从一个链接开始，把音乐变成你的舞台。
-            <br className="desktop-break" />
-            伴奏、同步歌词、大屏欢唱，一次完成。
-          </Typography>
-          <div className="hero-tags">
-            <span>
-              <GraphicEqRounded /> 本地音频处理
-            </span>
-            <span>
-              <EditNoteRounded /> 同步歌词
-            </span>
-            <span>
-              <CastRounded /> 大屏欢唱
-            </span>
-          </div>
-        </div>
-        <div className="record-art" aria-hidden="true">
-          <div className="record-orbit orbit-one" />
-          <div className="record-orbit orbit-two" />
-          <div className="record">
-            <div className="record-center">
-              <GraphicEqRounded />
-            </div>
-          </div>
-          <div className="floating-note note-one">♪</div>
-          <div className="floating-note note-two">♫</div>
-          <div className="waveform">
-            {[20, 33, 52, 29, 67, 43, 82, 51, 31, 54, 24, 39, 18].map(
-              (height, index) => (
-                <span
-                  key={index}
-                  style={{ height, animationDelay: `${index * 0.13}s` }}
-                />
-              ),
-            )}
-          </div>
-        </div>
-      </section>
       <section className="panel composer">
         <div className="section-heading">
           <div className="heading-icon">
@@ -473,26 +424,15 @@ function Create({
         <div className="option-grid creator-options">
           <TextField
             select
-            label="伴奏模式"
-            size="small"
-            value={mode}
-            onChange={(event) => setMode(event.target.value as typeof mode)}
-          >
-            <MenuItem value="all">移除全部人声</MenuItem>
-            <MenuItem value="male">移除男声</MenuItem>
-            <MenuItem value="female">移除女声</MenuItem>
-            <MenuItem value="none">保留原声</MenuItem>
-          </TextField>
-          <TextField
-            select
             label="歌词方式"
             size="small"
             value={lyrics}
             onChange={(event) => setLyrics(event.target.value as typeof lyrics)}
           >
-            <MenuItem value="transcribe">自动识别与对齐</MenuItem>
+            <MenuItem value="online">在线搜索歌词</MenuItem>
+            <MenuItem value="transcribe">本地识别与对齐</MenuItem>
             <MenuItem value="import">导入自己的歌词</MenuItem>
-            <MenuItem value="none">仅生成伴奏</MenuItem>
+            <MenuItem value="none">暂不添加歌词</MenuItem>
           </TextField>
           <TextField
             select
@@ -512,6 +452,9 @@ function Create({
             )}
           </TextField>
         </div>
+        {settings.default_mode === "none" && <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>
+          当前按偏好设置仅保留原声；如需自动准备伴奏，可在偏好设置中调整。
+        </Typography>}
         {advanced && (
           <div className="option-grid" style={{ marginTop: 18 }}>
             <TextField
@@ -546,12 +489,23 @@ function Create({
               select
               size="small"
               label="识别模型"
-              value={model}
-              onChange={(event) => setModel(event.target.value as typeof model)}
+              value={lyrics === "online" ? "online" : model}
+              onChange={(event) => {
+                if (event.target.value === "online") setLyrics("online");
+                else { setModel(event.target.value as typeof model); setLyrics("transcribe"); }
+              }}
             >
+              <MenuItem value="online">使用在线模型搜索</MenuItem>
               <MenuItem value="turbo">Turbo · 均衡</MenuItem>
               <MenuItem value="small">Small · 轻量</MenuItem>
               <MenuItem value="large-v3">Large v3 · 精度优先</MenuItem>
+            </TextField>
+            <TextField select size="small" label="演唱者识别" value={singerMode}
+              helperText="本地识别时自动分辨男女声；在线歌词可在对齐后识别。多人音色聚类仍属实验。"
+              onChange={(event) => setSingerMode(event.target.value as typeof singerMode)}>
+              <MenuItem value="gender">自动区分男声 / 女声</MenuItem>
+              <MenuItem value="voices">区分同类多名演唱者 · 实验</MenuItem>
+              <MenuItem value="off">暂不识别</MenuItem>
             </TextField>
           </div>
         )}
@@ -585,11 +539,12 @@ function Create({
                 const job = await post<Job>("/jobs", {
                   link: resolved?.link || "",
                   page,
-                  mode,
+                  mode: settings.default_mode === "none" ? "none" : "all",
                   key,
                   lyrics_source: lyrics,
                   language,
                   model,
+                  singer_mode: singerMode,
                   ...(upload ? { upload_id: upload.id } : {}),
                 });
                 onJob(job);
@@ -840,6 +795,7 @@ function CastPanel({ asset }: { asset?: Asset }) {
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     setError("");
+    setMessage("");
     try {
       await fn();
     } catch (cause) {
@@ -858,28 +814,44 @@ function CastPanel({ asset }: { asset?: Asset }) {
         <Chip size="small" variant="outlined" label="DLNA" />
       </div>
       <Typography variant="body2" color="text.secondary">
-        在同一网络发现电视、播放器或 BubbleUPnP 接收设备。
+        由运行 BiliKTV 的电脑搜索同一局域网中的 DLNA 设备，播放已导出的 MP4。
       </Typography>
       <Stack spacing={1.5} sx={{ mt: 2 }}>
+        <details>
+          <summary>KTV 扫码投屏连接指引</summary>
+          <Typography component="div" variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+            <ol style={{ paddingLeft: 20, margin: 0 }}>
+              <li>按包厢屏幕提示，在指定手机应用中扫码并完成连接。</li>
+              <li>让运行 BiliKTV 的电脑也接入包厢允许的投屏网络，再搜索设备。</li>
+              <li>核对设备名称与包厢后，选择设备并投屏成片。</li>
+            </ol>
+            <p style={{ marginBottom: 0 }}>
+              包厢须开放标准 DLNA 接收。仅手机连上 Wi-Fi，无法让异地电脑发现设备。
+              若包厢要求专用应用或投屏码，可下载成片后按该应用支持的方式投屏。
+              扫码连接是否兼容本面板，需在具体门店验证。
+            </p>
+          </Typography>
+        </details>
         <Button
           variant="outlined"
           disabled={busy}
           onClick={() =>
             void run(async () => {
+              setDevices([]);
+              setSelected("");
               const result = await api<{ devices: CastDevice[] }>(
                 "/cast/devices",
               );
               setDevices(result.devices);
-              if (result.devices.length) setSelected(result.devices[0].id);
               setMessage(
                 result.devices.length
-                  ? `发现 ${result.devices.length} 台设备`
-                  : "未发现设备。请确认接收端已开启 DLNA，并与主机处于同一网络。",
+                  ? `发现 ${result.devices.length} 台设备，请选择当前包厢或大屏。`
+                  : "未发现 DLNA 设备。请确认电脑和接收端在同一投屏网络，接收端已开启 DLNA；访客网络隔离、防火墙或 VPN 也可能影响发现。",
               );
             })
           }
         >
-          {busy ? "正在连接…" : "发现投屏设备"}
+          {busy ? "正在处理…" : "发现投屏设备"}
         </Button>
         {devices.length > 0 && (
           <TextField
@@ -887,11 +859,12 @@ function CastPanel({ asset }: { asset?: Asset }) {
             size="small"
             label="接收设备"
             value={selected}
+            helperText="请核对包厢或大屏名称后再投屏。"
             onChange={(event) => setSelected(event.target.value)}
           >
             {devices.map((device) => (
               <MenuItem key={device.id} value={device.id}>
-                {device.name}
+                {device.name}{device.address ? ` · ${device.address}` : ""}
               </MenuItem>
             ))}
           </TextField>
@@ -954,6 +927,7 @@ function Stage({
   settings,
   goLibrary,
   suspended,
+  keyboardEnabled,
 }: {
   assets: Asset[];
   queue: string[];
@@ -963,6 +937,7 @@ function Stage({
   settings: Preferences;
   goLibrary: () => void;
   suspended?: boolean;
+  keyboardEnabled?: boolean;
 }) {
   const current = assets.find((asset) => asset.id === currentId);
   const [project, setProject] = useState<Project | null>(null);
@@ -1025,6 +1000,7 @@ function Stage({
               }}
               autoPlay
               suspended={suspended}
+              keyboardEnabled={keyboardEnabled}
             />
           ) : (
             <div className="empty-stage">
@@ -1450,6 +1426,7 @@ export default function App() {
                 {workTab === "lyrics" ? <Editor
                   asset={editing}
                   settings={state.settings}
+                  jobs={state.jobs}
                   onBack={() => go("library")}
                   onDirty={setDirty}
                   onJob={onJob}
@@ -1486,7 +1463,8 @@ export default function App() {
               {ready && <div hidden={page !== "stage" || !!editing}>
                 <Stage assets={state.library} queue={queue} setQueue={setQueue}
                   currentId={currentId} setCurrentId={setCurrentId} settings={state.settings}
-                  goLibrary={() => go("library")} suspended={!!editing || page === "harmony"} />
+                  goLibrary={() => go("library")} suspended={!!editing || page === "harmony"}
+                  keyboardEnabled={page === "stage" && !editing} />
               </div>}
             </Suspense>
             <footer className="page-footer">

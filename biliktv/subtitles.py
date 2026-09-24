@@ -15,8 +15,10 @@ MODELS = ("turbo", "large-v3", "small")
 LANGUAGES = {"自动": None, "日语": "ja", "中文": "zh", "英语": "en", "韩语": "ko", "法语": "fr", "西班牙语": "es", "德语": "de", "俄语": "ru", "意大利语": "it", "葡萄牙语": "pt", "泰语": "th"}
 ROLES = ("lead", "male", "female", "duet")
 ROLE_COLORS = {"male": "#78C8FF", "female": "#FF91C3", "duet": "#C9A1FF"}
+SINGER_PALETTES = {"male": ("#78C8FF", "#69D5C5", "#9CAEFF", "#6CB7E6"),
+                   "female": ("#FF91C3", "#F4AD83", "#DCA5F0", "#F1BE77")}
 STYLE_DEFAULTS = {"mode": "static", "font_size": 48, "color": "#FFD54F", "bottom": 110,
-                  "next_line": False, "countdown": False, "font_family": ""}
+                  "next_line": False, "countdown": False, "font_family": "", "layout": "ktv", "show_chords": False}
 
 
 def save_project(path, project):
@@ -45,7 +47,7 @@ def load_project(path):
 
 
 def validate(project, reviewed=False):
-    """Reject invalid timing, missing text and unreviewed exports."""
+    """Reject invalid timing and malformed lyric projects."""
     if not isinstance(project, dict) or project.get("version") != 1:
         raise ValueError("不支持的字幕工程版本")
     for name in ("title", "language", "video", "audio"):
@@ -78,6 +80,16 @@ def validate(project, reviewed=False):
         role = cue.get("role", "lead")
         if not isinstance(role, str) or role not in ROLES:
             raise ValueError("歌词角色必须是主唱、男声、女声或合唱")
+        singer_id = cue.get("singer_id")
+        if singer_id is not None and (not isinstance(singer_id, str) or not re.fullmatch(r"(male|female)-[1-9]\d?", singer_id)
+                                      or not singer_id.startswith(role + "-")):
+            raise ValueError("演唱者编号与歌词角色不匹配")
+        if cue.get("role_source") is not None and cue["role_source"] not in ("auto", "manual"):
+            raise ValueError("歌词角色来源无效")
+        for field in ("role_score", "singer_score"):
+            score = cue.get(field)
+            if score is not None and (type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 1):
+                raise ValueError("演唱者匹配分数无效")
         conflicts = ROLES if role in ("lead", "duet") else ("lead", "duet", role)
         if not 0 <= start < end <= duration + 0.05 or start < previous or any(start < lane_ends[r] for r in conflicts):
             raise ValueError("字幕须按开始时间排列且在视频时长内；仅男声与女声歌词可互相重叠")
@@ -112,10 +124,23 @@ def validate(project, reviewed=False):
             for key in ("signature", "confirmed_signature", "expected", "heard"):
                 if not isinstance(reading.get(key, ""), str) or len(reading.get(key, "")) > 2000:
                     raise ValueError("假名检查记录过长或格式无效")
-        if reviewed and cue.get("reviewed") is not True:
-            raise ValueError("请逐行审核字幕、注音及时间后再导出")
-    if reviewed and not cues:
-        raise ValueError("请先添加字幕并完成审核")
+    singers = project.get("singers", {})
+    if not isinstance(singers, dict) or len(singers) > 40:
+        raise ValueError("演唱者名单无效")
+    role_colors = project.get("role_colors", {})
+    if not isinstance(role_colors, dict) or any(role not in ROLES or not isinstance(color, str)
+                                                or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color)
+                                                for role, color in role_colors.items()):
+        raise ValueError("歌词角色颜色无效")
+    for singer_id, singer in singers.items():
+        if not isinstance(singer_id, str) or not re.fullmatch(r"(male|female)-[1-9]\d?", singer_id) or not isinstance(singer, dict):
+            raise ValueError("演唱者编号无效")
+        name = singer.get("display_name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 40 or any(ord(char) < 32 for char in name):
+            raise ValueError("演唱者显示名需为 1 至 40 字")
+        color = singer.get("color")
+        if color is not None and (not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color)):
+            raise ValueError("演唱者颜色无效")
     reference = project.get("reference")
     if reference is not None:
         if not isinstance(reference, dict) or not isinstance(reference.get("text"), str) or not isinstance(reference.get("sources"), list):
@@ -377,6 +402,8 @@ def subtitle_style(project):
             raise ValueError("字幕字号或底部距离超出范围")
     if any(type(style[field]) is not bool for field in ("next_line", "countdown")):
         raise ValueError("字幕提示设置无效")
+    if style["layout"] not in ("center", "ktv") or type(style["show_chords"]) is not bool:
+        raise ValueError("歌词布局或和弦设置无效")
     family = style["font_family"]
     if not isinstance(family, str) or len(family) > 100 or re.search(r"[,{}\\\r\n\x00]", family):
         raise ValueError("字幕字体名称无效")
@@ -398,16 +425,42 @@ def layout(cue, width=1280, height=720, language="ja", style=None):
         base = load_font(font_path(language, style.get("font_family", "")), size)
         ruby = load_font(font_path(language, style.get("font_family", "")), max(9, size // 2))
         widths = [max(base.getlength(t["text"]), ruby.getlength(t.get("ruby", ""))) + 3 for t in cue["tokens"]]
-        if sum(widths) <= width * 0.92:
+        if sum(widths) <= width * (0.82 if style["layout"] == "ktv" else 0.92):
             break
         size -= 2
-    if sum(widths) > width * 0.92:
+    if sum(widths) > width * (0.82 if style["layout"] == "ktv" else 0.92):
         raise ValueError("字幕行过长，请拆分为多行并调整时间")
     gap = max(80, style["font_size"] + 40) if style["next_line"] else 0
     if cue.get("role") == "male":
         gap += max(100, round(style["font_size"] * 1.8))
-    x, y = (width - sum(widths)) / 2, height - max(style["bottom"], size + 30) - gap
+    x = (width - sum(widths)) / 2
+    if style["layout"] == "ktv":
+        x = width * .05 if style.get("_side", "left") == "left" else width * .95 - sum(widths)
+    y = height - max(style["bottom"], size + 30) - gap
     return base, ruby, [(t, (x := x + w) - w / 2, y) for t, w in zip(cue["tokens"], widths)]
+
+
+def chord_label(segment):
+    """Name a confirmed chord segment for lyric-side captions."""
+    names = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+    suffix = {"maj": "", "min": "m", "7": "7", "maj7": "maj7", "min7": "m7", "dim": "dim", "sus2": "sus2", "sus4": "sus4"}
+    root, quality = segment.get("root"), segment.get("quality")
+    return names[root] + suffix[quality] if type(root) is int and 0 <= root < 12 and quality in suffix else ""
+
+
+def cue_color(project, cue, style):
+    """Resolve a singer's lyric color consistently for preview and export."""
+    role = cue.get("role", "lead")
+    singer_id = cue.get("singer_id")
+    singer = project.get("singers", {}).get(singer_id, {}) if singer_id else {}
+    configured = singer.get("color") or project.get("role_colors", {}).get(role)
+    if configured:
+        return configured
+    palette = SINGER_PALETTES.get(role)
+    if palette:
+        number = int(singer_id.split("-")[1]) if singer_id else 1
+        return palette[(number - 1) % len(palette)]
+    return ROLE_COLORS.get(role, style["color"])
 
 
 def preview(cue, language="ja", style=None, progress=0, full_frame=False):
@@ -416,11 +469,11 @@ def preview(cue, language="ja", style=None, progress=0, full_frame=False):
     picture = Image.new("RGB", (1280, 720 if full_frame else 240), "#17202d")
     draw = ImageDraw.Draw(picture)
     style = {**(style or STYLE_DEFAULTS)}
-    style["color"] = ROLE_COLORS.get(cue.get("role"), style["color"])
+    style["color"] = style.get("_cue_color") or ROLE_COLORS.get(cue.get("role"), style["color"])
     base, ruby, groups = layout(cue, language=language, style=style)
     for token, x, y in groups:
         top = y if full_frame else {"male": 65, "female": 170}.get(cue.get("role"), 90)
-        fill = style["color"] if cue.get("role", "lead") != "lead" and (style["mode"] == "static" or style["mode"] == "karaoke" and not cue.get("words")) else "white"
+        fill = style["color"] if style.get("_has_role_color", cue.get("role", "lead") != "lead") and (style["mode"] == "static" or style["mode"] == "karaoke" and not cue.get("words")) else "white"
         draw.text((x, top), token["text"], font=base, fill=fill, anchor="mt", stroke_width=2, stroke_fill="black")
         draw.text((x, top - ruby.size - 8), token.get("ruby", ""), font=ruby, fill="white", anchor="mt", stroke_width=1, stroke_fill="black")
     if style["mode"] == "sweep" and groups:
@@ -460,6 +513,22 @@ def lyric_bounds(base, ruby, groups):
     return min(a for a, _ in spans), max(b for _, b in spans)
 
 
+def cue_side(cue, index, style):
+    """Place successive KTV lines on alternating sides."""
+    if style["layout"] == "ktv":
+        return "right" if index % 2 else "left"
+    return "left" if cue.get("role") == "male" or cue.get("role") not in ("male", "female") and index % 2 == 0 else "right"
+
+
+def gap_countdown_start(cues, index):
+    """Return the three-second cue after an instrumental gap longer than 20 seconds."""
+    if index == 0:
+        return None
+    next_start = cues[index]["start"]
+    previous_end = max(cue["end"] for cue in cues[:index])
+    return next_start - 3 if next_start - previous_end > 20 else None
+
+
 def preview_scene(project, position, full_frame=False):
     """Render the active lyric, approaching line and gap countdown at a playhead."""
     from PIL import Image, ImageDraw, ImageChops
@@ -468,23 +537,54 @@ def preview_scene(project, position, full_frame=False):
     current = [c for c in project["cues"] if c["start"] <= position < c["end"]]
     upcoming = next((c for c in project["cues"] if c["start"] > position), None)
     for cue in current:
-        rendered = preview(cue, project["language"], style, (position - cue["start"]) / (cue["end"] - cue["start"]), full_frame)
+        index = project["cues"].index(cue)
+        side = cue_side(cue, index, style)
+        cue_style = {**style, "_side": side, "_cue_color": cue_color(project, cue, style),
+                     "_has_role_color": cue.get("role", "lead") != "lead" or "lead" in project.get("role_colors", {})}
+        rendered = preview(cue, project["language"], cue_style, (position - cue["start"]) / (cue["end"] - cue["start"]), full_frame)
         mask = ImageChops.difference(rendered, Image.new("RGB", rendered.size, "#17202d")).convert("L").point(lambda p: 255 if p else 0)
         picture.paste(rendered, (0, 0), mask)
     draw = ImageDraw.Draw(picture)
-    if upcoming and upcoming["start"] - position <= 3:
-        if style["next_line"] and len(current) < 2:
+    if style["show_chords"] and current:
+        segments = (project.get("harmony") or {}).get("analysis", {}).get("segments", [])
+        segment = next((item for item in segments if item["start"] <= position < item["end"] and chord_label(item)), None)
+        if segment:
+            font = load_font(font_path(project["language"], style["font_family"]), 28)
+            for cue in current:
+                index = project["cues"].index(cue)
+                side = cue_side(cue, index, style)
+                base, ruby, groups = layout(cue, language=project["language"], style={**style, "_side": side})
+                left, _ = lyric_bounds(base, ruby, groups)
+                top = max(12, groups[0][2] - ruby.size - 55) if full_frame else {"male": 12, "female": 115}.get(cue.get("role"), 35)
+                draw.text((max(40, left), top), chord_label(segment), font=font,
+                          fill="#FFE29B", stroke_width=1, stroke_fill="black")
+    if upcoming:
+        if style["next_line"] and len(current) < 2 and (upcoming["start"] - position <= 3 or style["layout"] == "ktv" and current):
+            index = project["cues"].index(upcoming)
+            side = cue_side(upcoming, index, style)
             base, ruby, groups = layout(upcoming, language=project["language"],
-                                        style={**style, "font_size": 32, "next_line": False})
+                                        style={**style, "font_size": 32, "next_line": False, "_side": side})
+            singer = project.get("singers", {}).get(upcoming.get("singer_id"), {})
+            if singer:
+                bounds = lyric_bounds(base, ruby, groups)
+                x = max(40, bounds[0]) if side == "left" else min(1240, bounds[1])
+                top = (groups[0][2] - ruby.size - 35) if full_frame else 155
+                font = load_font(font_path(project["language"], style["font_family"]), 22)
+                draw.text((x, top), singer["display_name"], font=font, fill="#acb9ca",
+                          anchor="lt" if side == "left" else "rt", stroke_width=1, stroke_fill="black")
             for token, x, y in groups:
                 top = y if full_frame else 195
                 draw.text((x, top), token["text"], font=base,
                           fill="#acb9ca", anchor="mt", stroke_width=2, stroke_fill="black")
                 draw.text((x, top - ruby.size - 8), token.get("ruby", ""), font=ruby,
                           fill="#acb9ca", anchor="mt", stroke_width=1, stroke_fill="black")
-        if style["countdown"] and not current:
+        countdown_start = gap_countdown_start(project["cues"], project["cues"].index(upcoming))
+        if style["countdown"] and not current and countdown_start is not None and countdown_start <= position < upcoming["start"]:
+            dots = " ".join("●" for _ in range(math.ceil(upcoming["start"] - position)))
             top = 720 - style["bottom"] - 80 if full_frame else 90
-            draw.text((110, top), str(math.ceil(upcoming["start"] - position)), font=load_font(font_path(project["language"], style["font_family"]), 48), fill=style["color"], anchor="mt")
+            font = load_font(font_path(project["language"], style["font_family"]), 48)
+            left = (1280 - font.getlength("● ● ●")) / 2
+            draw.text((left + font.getlength(dots) / 2, top), dots, font=font, fill=style["color"], anchor="mt")
     return picture
 
 
@@ -500,7 +600,7 @@ def cue_warning(cue):
 
 
 def shift_cues(project, indices, seconds):
-    """Move selected timings atomically, preserving gaps and invalidating review."""
+    """Move selected timings atomically, preserving gaps and word timing."""
     result = copy.deepcopy(project)
     for index in indices:
         cue = result["cues"][index]
@@ -514,8 +614,8 @@ def shift_cues(project, indices, seconds):
 
 
 def export_text(project, path):
-    """Export reviewed ASS, SRT or LRC with original line order and repetitions."""
-    validate(project, reviewed=True)
+    """Export ASS, SRT or LRC with original line order and repetitions."""
+    validate(project)
     path = Path(path)
     if path.suffix.lower() == ".ass":
         return write_ass(project, path)
@@ -566,13 +666,14 @@ def karaoke_text(cue, offset, length):
 
 
 def write_ass(project, path):
-    """Build positioned ASS events for approved lyrics and ruby readings."""
-    validate(project, reviewed=True)
+    """Build positioned ASS lyric, ruby and optional chord events."""
+    validate(project)
     from PIL import ImageFont
     style = subtitle_style(project)
     family = ImageFont.truetype(str(font_path(project["language"], style["font_family"])), 48).getname()[0]
     rgb = style["color"][1:]
     color = "&H" + rgb[4:6] + rgb[2:4] + rgb[:2] + "&"
+    countdown_color = color
     lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1280", "PlayResY: 720", "WrapStyle: 2", "",
              "[V4+ Styles]", "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
              f"Style: Default,{family},48,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,8,0,0,0,1", "",
@@ -580,10 +681,19 @@ def write_ass(project, path):
     def event(start, end, text, tags, layer=0, markup=False):
         lines.append(f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{{{tags}}}" + (text if markup else ass_text(text)))
     for index, cue in enumerate(project["cues"]):
-        rgb = ROLE_COLORS.get(cue.get("role"), style["color"])[1:]
+        rgb = cue_color(project, cue, style)[1:]
         color = "&H" + rgb[4:6] + rgb[2:4] + rgb[:2] + "&"
-        base, ruby, groups = layout(cue, language=project["language"], style=style)
+        side = cue_side(cue, index, style)
+        base, ruby, groups = layout(cue, language=project["language"], style={**style, "_side": side})
         left, right = lyric_bounds(base, ruby, groups)
+        singer_id = cue.get("singer_id")
+        singer = project.get("singers", {}).get(singer_id, {}) if singer_id else {}
+        if singer:
+            x = max(40, left) if side == "left" else min(1240, right)
+            anchor = 7 if side == "left" else 9
+            top = max(20, groups[0][2] - ruby.size - (90 if style["show_chords"] else 35))
+            event(cue["start"], cue["end"], singer["display_name"],
+                  f"\\an{anchor}\\pos({x:.0f},{top:.0f})\\fs26\\1c{color}", 2)
         milliseconds = round((cue["end"] - cue["start"]) * 1000)
         offset = 0
         for token, x, y in groups:
@@ -595,29 +705,54 @@ def write_ass(project, path):
                     tags = f"\\an8\\pos({x:.2f},{top})\\fs{size}"
                     timed = style["mode"] == "karaoke" and bool(cue.get("words")) and font is base
                     content = karaoke_text(cue, offset, len(text)) if timed else text
-                    role_color = cue.get("role", "lead") != "lead" and (style["mode"] == "static" or style["mode"] == "karaoke" and not cue.get("words"))
+                    role_color = (cue.get("role", "lead") != "lead" or "lead" in project.get("role_colors", {})) and (style["mode"] == "static" or style["mode"] == "karaoke" and not cue.get("words"))
                     event(cue["start"], cue["end"], content, tags + (f"\\1c{color}\\2c&HFFFFFF&" if timed else f"\\1c{color}" if role_color else ""), markup=timed)
                     if style["mode"] == "sweep":
                         sweep = f"\\1c{color}\\clip({int(left)},0,{int(left)},720)\\t(0,{milliseconds},\\clip({int(left)},0,{math.ceil(right)},720))"
                         event(cue["start"], cue["end"], text, tags + sweep, 1)
             offset += len(token["text"])
+        if style["show_chords"]:
+            for item in (project.get("harmony") or {}).get("analysis", {}).get("segments", []):
+                label = chord_label(item)
+                start, end = max(cue["start"], item["start"]), min(cue["end"], item["end"])
+                if label and start < end:
+                    x = max(40, left)
+                    top = max(20, groups[0][2] - ruby.size - 55)
+                    event(start, end, label, f"\\an8\\pos({x:.0f},{top:.0f})\\fs32\\1c&H9BE2FF&")
         lead = max(project["cues"][index - 1]["start"] if index else 0, cue["start"] - 3)
         if style["next_line"] and lead < cue["start"]:
             base, ruby, groups = layout(cue, language=project["language"],
-                                        style={**style, "font_size": 32, "next_line": False})
-            for token, x, y in groups:
-                for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
-                    if text:
-                        top -= font.getbbox(text)[1]
-                        event(lead, cue["start"], text, f"\\an8\\pos({x:.2f},{top})\\fs{sum(font.getmetrics())}\\1c&HCAB9AC&")
-        if style["countdown"]:
-            lead = max(lead, project["cues"][index - 1]["end"] if index else 0)
+                                        style={**style, "font_size": 32, "next_line": False, "_side": side})
+            preview_left, preview_right = lyric_bounds(base, ruby, groups)
+            preview_ranges = [(lead, cue["start"])]
+            if style["layout"] == "ktv" and index:
+                previous = project["cues"][index - 1]
+                previous_end = min(previous["end"], cue["start"])
+                if previous_end >= lead:
+                    preview_ranges = [(previous["start"], cue["start"])]
+                elif previous["start"] < previous_end:
+                    preview_ranges.insert(0, (previous["start"], previous_end))
+            for start, end in preview_ranges:
+                if singer:
+                    x = max(40, preview_left) if side == "left" else min(1240, preview_right)
+                    top = max(20, groups[0][2] - ruby.size - 35)
+                    event(start, end, singer["display_name"],
+                          f"\\an{7 if side == 'left' else 9}\\pos({x:.0f},{top:.0f})\\fs22\\1c&HCAB9AC&")
+                for token, x, y in groups:
+                    for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
+                        if text:
+                            top -= font.getbbox(text)[1]
+                            event(start, end, text, f"\\an8\\pos({x:.2f},{top})\\fs{sum(font.getmetrics())}\\1c&HCAB9AC&")
+        countdown_start = gap_countdown_start(project["cues"], index)
+        if style["countdown"] and countdown_start is not None:
             for count in (3, 2, 1):
-                start, end = max(lead, cue["start"] - count), cue["start"] - count + 1
-                if start < end:
-                    font = load_font(font_path(project["language"], style["font_family"]), 48)
-                    top = 720 - style["bottom"] - 80 - font.getbbox(str(count))[1]
-                    event(start, end, str(count), f"\\an8\\pos(110,{top})\\fs{sum(font.getmetrics())}\\1c{color}")
+                start, end = cue["start"] - count, cue["start"] - count + 1
+                dots = " ".join("●" for _ in range(count))
+                font = load_font(font_path(project["language"], style["font_family"]), 48)
+                left = (1280 - font.getlength("● ● ●")) / 2
+                x = left + font.getlength(dots) / 2
+                top = 720 - style["bottom"] - 80 - font.getbbox(dots)[1]
+                event(start, end, dots, f"\\an8\\pos({x:.0f},{top})\\fs{sum(font.getmetrics())}\\1c{countdown_color}")
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
 
 
@@ -625,7 +760,7 @@ def export_project(path, runner):
     """Burn approved subtitles into a new MP4 while preserving project assets."""
     from .pipeline import render
     project = load_project(path)
-    validate(project, reviewed=True)
+    validate(project)
     folder = Path(path).resolve().parent
     assets = []
     for name in ("video", "audio"):

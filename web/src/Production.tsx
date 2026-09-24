@@ -6,6 +6,7 @@ import Player from "./Player";
 
 interface Mix {
   key: number; tempo: number; gains: Record<string, number>; sample_rate: 44100 | 48000;
+  singer_gains?: Record<string, number>; singer_solo?: string[];
   quality: "standard" | "rubberband"; bpm: number | null; beats_per_bar: number;
   beat_offset: number; markers: { time: number; label: string }[]; click: boolean;
 }
@@ -32,6 +33,7 @@ export default function Production({ asset, settings, onJob, onDirty, onBack }: 
   const [stemName, setStemName] = useState("harmony");
   const [previewJob, setPreviewJob] = useState("");
   const [previewAsset, setPreviewAsset] = useState("");
+  const [mixResetKey, setMixResetKey] = useState(0);
   const file = useRef<HTMLInputElement>(null);
   const dirty = useRef(false);
   const loadGeneration = useRef(0);
@@ -48,6 +50,7 @@ export default function Production({ asset, settings, onJob, onDirty, onBack }: 
     mixVersion.current++;
     setPreviewAsset("");
     setProject(value); setInfo(details); setMix(details.mix_defaults);
+    setMixResetKey(previous => previous + 1);
     setBurn(value.cues.length > 0);
     setMarkers(details.mix_defaults.markers.map((marker) => `${marker.time} ${marker.label}`).join("\n"));
     markDirty(false);
@@ -117,7 +120,8 @@ export default function Production({ asset, settings, onJob, onDirty, onBack }: 
     {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>{error}</Alert>}
     {message && <Alert severity="success" sx={{ mb: 2 }}>{message}</Alert>}
     <fieldset disabled={!!busy} className="production-grid">
-      <div><Player asset={asset} project={project} settings={settings} compact onTime={setTime} />
+      <div><Player asset={asset} project={project} settings={settings} compact onTime={setTime} mixResetKey={mixResetKey}
+        onApplyTrackMix={(gains, singer_gains, singer_solo) => { update({ gains, singer_gains, singer_solo }); setMessage("已将音轨组合与角色音量应用到混音配方；保存后即可生成资源。"); }} />
         <div className="panel production-panel"><Typography variant="h6">声部混音</Typography>
           <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1, my: 2 }}>{presets.map((preset) => <Button key={preset.label} size="small" disabled={Object.keys(preset.gains).some((id) => !available.has(id))} onClick={() => update({ gains: preset.gains as Record<string, number> })}>{preset.label}</Button>)}</Stack>
           {info.stems.filter((stem) => stem.available).map((stem) => <div className="mixer-row" key={stem.id}>
@@ -125,7 +129,8 @@ export default function Production({ asset, settings, onJob, onDirty, onBack }: 
             <Slider aria-label={`${stem.label}增益`} disabled={!(stem.id in mix.gains)} value={mix.gains[stem.id] ?? 0} min={-60} max={12} step={.5} valueLabelDisplay="auto" valueLabelFormat={(value) => `${value} dB`} onChange={(_, value) => update({ gains: { ...mix.gains, [stem.id]: Number(value) } })} />
             <span>{stem.id in mix.gains ? `${mix.gains[stem.id]} dB` : "静音"}</span>
           </div>)}
-          <Typography variant="caption" color="text.secondary">原声、当前混音与完整人声包含重复声部。选择所需分轨即可；“我唱男声”保留女声伴唱。上方播放的是已保存预览，下方试听使用当前配方。</Typography>
+          <Typography variant="caption" color="text.secondary">原声、当前混音与完整人声包含重复声部。选择所需分轨即可；“我唱男声”保留女声伴唱。上方音轨可实时试听并应用到混音配方，播放器总音量不计入导出；下方试听使用当前配方。</Typography>
+          {!!(Object.keys(mix.singer_gains || {}).length || mix.singer_solo?.length) && <Alert severity="info" sx={{ mt: 2 }} action={<Button size="small" onClick={() => update({ singer_gains: {}, singer_solo: [] })}>重置角色音量</Button>}>配方已包含角色片段音量与独奏设置，将按歌词时间应用于男女声轨。</Alert>}
           <Stack direction="row" sx={{ gap: 1, mt: 2, alignItems: "center" }}><Button variant="contained" disabled={!!previewJob || !Object.keys(mix.gains).length} onClick={() => void run("preview", async () => { previewVersion.current = mixVersion.current; const job = await post<Job>(`/assets/${asset.id}/preview-mix`, { mix: currentMix(), start: Math.min(time, project.duration - .1) }); setPreviewJob(job.id); setPreviewAsset(""); onJob(job); })}>{previewJob ? "正在制作试听…" : `从 ${time.toFixed(1)} 秒试听原曲 20 秒`}</Button></Stack>
           {previewAsset && <audio className="mix-preview-audio" aria-label="当前混音试听" controls src={mediaUrl(previewAsset)} />}
         </div>
@@ -152,7 +157,7 @@ export default function Production({ asset, settings, onJob, onDirty, onBack }: 
         <FormControlLabel label="混音加入节拍器" control={<Checkbox checked={mix.click} onChange={(_, click) => update({ click })} />} />
       </div><TextField sx={{ mt: 2 }} fullWidth multiline minRows={3} label="段落标记（秒数 名称）" placeholder="0 前奏\n32.5 副歌" value={markers} onChange={(e) => { setMarkers(e.target.value); markDirty(true); }} /><Button size="small" onClick={() => { setMarkers(`${markers}${markers ? "\n" : ""}${time.toFixed(2)} 新段落`); markDirty(true); }}>在播放位置添加段落</Button><Typography variant="caption" component="p" color="text.secondary">节拍器使用恒定 BPM；自由速度歌曲需在 DAW 中编辑速度图。DAW 包的节拍轨独立导出。</Typography></div>
       <div className="panel production-panel"><Typography variant="h6">输出资源</Typography><TextField select fullWidth sx={{ my: 2 }} label="用途" value={format} onChange={(e) => setFormat(e.target.value)}><MenuItem value="video">KTV / 投屏 MP4</MenuItem><MenuItem value="audio">无损混音 WAV · 24 bit</MenuItem><MenuItem value="stems">DAW 分轨包 · WAV / 标记 / 配方</MenuItem><MenuItem value="project">完整可携带工程 ZIP</MenuItem></TextField>
-        {format === "video" && <FormControlLabel label="烧录已审核歌词" control={<Checkbox checked={burn} onChange={(_, checked) => setBurn(checked)} />} />}
+        {format === "video" && <FormControlLabel label="烧录当前歌词" control={<Checkbox checked={burn} onChange={(_, checked) => setBurn(checked)} />} />}
         <Button variant="contained" fullWidth disabled={format !== "project" && !Object.keys(mix.gains).length} onClick={() => void run("export", async () => { await save(); onJob(await post<Job>(`/assets/${asset.id}/produce`, { format, mix: currentMix(), burn_subtitles: format === "video" && burn })); setMessage("导出已加入任务，完成后在资源库下载。"); })}>生成资源</Button>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>DAW 包的各轨具有相同起点、长度与采样率，附带配方说明。请在宿主中从零秒导入；原始分轨与导出配方均保留。</Typography>
       </div></div>

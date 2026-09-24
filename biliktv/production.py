@@ -4,11 +4,13 @@ import csv
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import uuid
 import zipfile
+from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -42,6 +44,8 @@ class MixSettings(BaseModel):
     key: int = Field(default=0, ge=-12, le=12)
     tempo: float = Field(default=1, ge=.5, le=1.5, allow_inf_nan=False)
     gains: dict[str, float] = Field(default_factory=lambda: {"processed": 0})
+    singer_gains: dict[str, float] = Field(default_factory=dict, max_length=40)
+    singer_solo: list[str] = Field(default_factory=list, max_length=40)
     sample_rate: Literal[44100, 48000] = 48000
     quality: Literal["standard", "rubberband"] = "rubberband"
     bpm: float | None = Field(default=None, ge=40, le=240, allow_inf_nan=False)
@@ -59,6 +63,16 @@ class MixSettings(BaseModel):
         if any(name not in STEM_LABELS or not math.isfinite(db) or not -60 <= db <= 12
                for name, db in value.items()):
             raise ValueError("音轨增益需要在 -60 至 +12 dB 之间")
+        return value
+
+    @field_validator("singer_gains", "singer_solo")
+    @classmethod
+    def known_singers(cls, value):
+        """Validate role controls before applying them to saved lyric intervals."""
+        if any(not re.fullmatch(r"(male|female)-[1-9]\d?", name) for name in value):
+            raise ValueError("角色音轨标识无效")
+        if isinstance(value, dict) and any(not math.isfinite(gain) or not 0 <= gain <= 1 for gain in value.values()):
+            raise ValueError("角色音量需要在 0 至 1 之间")
         return value
 
 
@@ -139,6 +153,62 @@ def audio_filter(settings):
     return ",".join(filters)
 
 
+def singer_gain_windows(project, stem, settings):
+    """Resolve shared gender audio to non-overlapping role gain intervals."""
+    if stem not in ("male", "female"):
+        return []
+    gains = settings.singer_gains
+    singers = {cue.get("singer_id") for cue in project["cues"] if cue.get("role") == stem}
+    solo = set(settings.singer_solo) & singers
+    if not solo and not any(name.startswith(stem + "-") and gain != 1 for name, gain in gains.items()):
+        return []
+    events = defaultdict(list, {0: [], project["duration"]: []})
+    for cue in project["cues"]:
+        if cue.get("role") not in (stem, "duet"):
+            continue
+        singer = cue.get("singer_id")
+        gain = gains.get(singer, 1) if not solo or singer in solo else 0
+        events[cue["start"]].append((gain, 1))
+        events[min(cue["end"], project["duration"])].append((gain, -1))
+    boundaries = sorted(events)
+    active = Counter()
+    windows = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        for gain, change in events[start]:
+            active[gain] += change
+            if not active[gain]:
+                del active[gain]
+        gain = max(active, default=0 if solo else 1)
+        if gain == 1:
+            continue
+        if windows and windows[-1][1] == start and windows[-1][2] == gain:
+            windows[-1] = (windows[-1][0], end, gain)
+        else:
+            windows.append((start, end, gain))
+    return windows
+
+
+def _singer_filter(project, stem, settings, start, duration):
+    """Apply role gain before pitch and tempo changes on the original song clock."""
+    branches = []
+    for begin, end, gain in singer_gain_windows(project, stem, settings):
+        begin, end = max(0, begin - start), min(duration, end - start)
+        if end > begin:
+            branches.append((begin, f"if(gte(t,{begin:.9f})*lt(t,{end:.9f}),{gain:.12f},1)"))
+    # NOTE: Balanced conditions bound FFmpeg expression depth for long lyric projects.
+    while len(branches) > 1:
+        merged = []
+        for index in range(0, len(branches), 2):
+            left = branches[index]
+            if index + 1 == len(branches):
+                merged.append(left)
+            else:
+                right = branches[index + 1]
+                merged.append((left[0], f"if(lt(t,{right[0]:.9f}),{left[1]},{right[1]})"))
+        branches = merged
+    return f"asetpts=PTS-STARTPTS,volume='{branches[0][1]}':eval=frame," if branches else ""
+
+
 def _publish(part, target):
     """Publish complete media without replacing a concurrently created file."""
     if os.name == "nt":
@@ -200,7 +270,7 @@ def render_mix(project, folder, target, settings, runner=None, start=0, length=N
             args, filters, labels = [], [], []
             for index, (name, db) in enumerate(gains.items()):
                 args.extend(["-ss", f"{start:.9f}", "-t", f"{duration:.9f}", "-i", paths[name]])
-                filters.append(f"[{index}:a:0]{audio_filter(settings)},volume={10 ** (db / 20):.12f},"
+                filters.append(f"[{index}:a:0]{_singer_filter(project, name, settings, start, duration)}{audio_filter(settings)},volume={10 ** (db / 20):.12f},"
                                f"apad,atrim=end_sample={frames},asetpts=PTS-STARTPTS[a{index}]")
                 labels.append(f"[a{index}]")
             if settings.click:
@@ -212,7 +282,10 @@ def render_mix(project, folder, target, settings, runner=None, start=0, length=N
                 labels.append(f"[a{index}]")
             filters.append("".join(labels) + f"amix=inputs={len(labels)}:normalize=0,"
                            f"alimiter=limit=0.98:level=false:latency=1,apad,atrim=end_sample={frames}[mix]")
-            runner.ffmpeg(*args, "-filter_complex", ";".join(filters), "-map", "[mix]",
+            # NOTE: Long lyric projects can exceed Windows' command-line limit.
+            graph = Path(temporary) / "mix.ffgraph"
+            graph.write_text(";".join(filters), encoding="utf-8")
+            runner.ffmpeg(*args, "-filter_complex_script", graph, "-map", "[mix]",
                           "-ac", "2", "-ar", str(settings.sample_rate), "-c:a", "pcm_s24le", part)
             runner.check()
             _publish(part, target)
@@ -237,7 +310,8 @@ def export_daw_bundle(project, folder, target, settings, runner=None):
             names = [name for name in paths if name != "processed"] or ["processed"]
             for name in names:
                 runner.check()
-                solo = settings.model_copy(update={"gains": {name: 0}, "click": False})
+                solo = settings.model_copy(update={"gains": {name: 0}, "click": False,
+                                                   "singer_gains": {}, "singer_solo": []})
                 render_mix(project, folder, work / f"{name}.wav", solo, runner)
             render_mix(project, folder, work / "mix.wav", settings.model_copy(update={"click": False}), runner)
             if settings.click:

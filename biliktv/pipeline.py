@@ -117,18 +117,27 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
         runner.ffmpeg("-i", audio, "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_f32le", wav)
         processed = wav
         if mode != "none" or (subtitle_options and subtitle_options.get("source", "transcribe") == "transcribe"):
-            progress("正在使用内置模型分离人声…" if PACKAGED else "正在本地分离人声；首次运行可能需要下载模型…")
-            runner.run(separator_command(wav, work, mode if mode != "none" else "all", separation_quality), env=media_environment())
+            from .model_catalog import CATALOG, model_path
+            identify = (subtitle_options and subtitle_options.get("source") == "transcribe"
+                        and subtitle_options.get("singer_mode", "gender") != "off")
+            separation_mode = mode if mode in ("male", "female") else "roles" if identify else mode if mode != "none" else "all"
+            files = CATALOG["gender" if separation_mode in ("male", "female", "roles") else "vocal"]["files"]
+            missing = any(not model_path(name).is_file() or model_path(name).stat().st_size != size for name, _, size, _ in files)
+            progress("正在准备人声分离模型…" if missing else "正在本地分离人声…")
+            runner.run(separator_command(wav, work, separation_mode, separation_quality), env=media_environment())
             processed = work / "processed.wav" if mode != "none" else wav
             if not processed.exists():
                 raise RuntimeError("分离器未生成所需音轨")
         if subtitle_options or keep_project:
             from .subtitles import save_project
             import av
-            if not subtitle_options or subtitle_options.get("source") == "import":
+            if not subtitle_options or subtitle_options.get("source") in ("import", "online"):
                 result = {"language": (subtitle_options or {}).get("language") or "zh", "cues": []}
             else:
-                progress("本地生成字幕草稿；首次使用需下载 Whisper 模型（turbo 约 1.6 GB）…")
+                from .model_catalog import CATALOG, model_path
+                name, _, size, _ = CATALOG[subtitle_options["model"]]["files"][0]
+                missing = not model_path(name).is_file() or model_path(name).stat().st_size != size
+                progress("正在准备歌词识别模型…" if missing else "正在本地识别歌词…")
                 draft = work / "draft.json"
                 runner.run(transcription_command(work / "vocals.wav", draft, subtitle_options["model"], subtitle_options["language"]), env=media_environment())
                 result = json.loads(draft.read_text(encoding="utf-8"))
@@ -138,6 +147,12 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
             for cue in result["cues"]:
                 cue["end"] = min(cue["end"], duration)
             result["cues"] = [cue for cue in result["cues"] if cue["start"] < cue["end"]]
+            singer_mode = (subtitle_options or {}).get("singer_mode", "gender")
+            if subtitle_options and subtitle_options.get("source") == "transcribe" and singer_mode != "off" and result["cues"]:
+                from .singers import identify_singers
+                progress("识别歌词中的男声与女声…" if singer_mode == "gender" else "识别演唱者并聚类音色…")
+                result = identify_singers(result, work / "male.wav", work / "female.wav", singer_mode)
+                runner.check()
             folder = output_dir / (safe_name(title) + "_project_" + uuid.uuid4().hex[:8])
             folder.mkdir()
             try:
@@ -162,7 +177,7 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
                 result.update(version=1, title=title, duration=duration, key=key,
                               video="video" + Path(video).suffix, audio="audio.wav", reference=None,
                               stems=stems, separation_mode=mode, separation_quality=separation_quality,
-                              transcription_model=(subtitle_options or {}).get("model", "turbo"))
+                              transcription_model=(subtitle_options or {}).get("model", "turbo"), singer_mode=singer_mode)
                 path = folder / "subtitles.json"
                 save_project(path, result)
                 progress("制作工程已保存，可调整混音、歌词并导出素材")

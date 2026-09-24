@@ -46,7 +46,7 @@ export default function Settings({
   settings: Preferences;
   onSave: (settings: Preferences) => void;
 }) {
-  const [draft, setDraft] = useState(settings);
+  const [draft, setDraft] = useState<Preferences>({ ...settings, default_mode: settings.default_mode === "none" ? "none" : "all" });
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -168,23 +168,21 @@ export default function Settings({
         </Alert>
       )}
       <fieldset className="settings-grid" disabled={!!busy || stopped}>
-        <RuntimePanel />
+        <RuntimePanel preferredModel={draft.model} />
         <section className="panel settings-panel">
           <Typography variant="h6">创作默认值</Typography>
           <Typography variant="body2" color="text.secondary">
-            创建任务时仍可单独调整。
+            创建时使用这里的音轨准备方式，工程内可继续混音和分离。
           </Typography>
           <div className="option-grid">
             <TextField
               select
-              label="人声处理"
+              label="音轨准备"
               value={draft.default_mode}
               onChange={(event) => update("default_mode", event.target.value)}
             >
-              <MenuItem value="all">移除全部人声</MenuItem>
-              <MenuItem value="male">移除男声</MenuItem>
-              <MenuItem value="female">移除女声</MenuItem>
-              <MenuItem value="none">保留原声</MenuItem>
+              <MenuItem value="all">自动准备伴奏与人声</MenuItem>
+              <MenuItem value="none">仅保留原声 · 无本地分离</MenuItem>
             </TextField>
             <TextField
               type="number"
@@ -201,9 +199,10 @@ export default function Settings({
               value={draft.lyrics_source}
               onChange={(event) => update("lyrics_source", event.target.value)}
             >
-              <MenuItem value="transcribe">自动识别并对齐</MenuItem>
+              <MenuItem value="online">在线搜索歌词</MenuItem>
+              <MenuItem value="transcribe">本地识别并对齐</MenuItem>
               <MenuItem value="import">自行导入歌词</MenuItem>
-              <MenuItem value="none">仅生成伴奏</MenuItem>
+              <MenuItem value="none">暂不添加歌词</MenuItem>
             </TextField>
             <TextField
               select
@@ -239,6 +238,13 @@ export default function Settings({
               <MenuItem value="turbo">Turbo · 均衡</MenuItem>
               <MenuItem value="small">Small · 轻量</MenuItem>
               <MenuItem value="large-v3">Large v3 · 精度优先</MenuItem>
+            </TextField>
+            <TextField select label="演唱者识别" value={draft.singer_mode}
+              helperText="本地识别后自动区分男女声；同类多人区分为实验功能。"
+              onChange={(event) => update("singer_mode", event.target.value)}>
+              <MenuItem value="gender">自动区分男声 / 女声</MenuItem>
+              <MenuItem value="voices">区分同类多名演唱者 · 实验</MenuItem>
+              <MenuItem value="off">暂不识别</MenuItem>
             </TextField>
           </div>
         </section>

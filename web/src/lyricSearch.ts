@@ -1,6 +1,13 @@
 export const searchProviders = ["Qwen", "OpenAI", "Gemini"] as const;
 
+// Drop leading video labels before searching for the song itself.
+export function normalizeLyricSongTitle(title: string): string {
+  const trimmed = title.trim();
+  return trimmed.replace(/^(?:(?:【[^】]+】|\[[^\]]+\])\s*)+/u, "").trim() || trimmed;
+}
+
 export interface LyricSearchResult {
+  song?: string;
   text: string;
   status: string;
   sources: { title: string; url: string }[];
@@ -36,4 +43,38 @@ export function selectSearchProvider(
 // Missing-result explanations must never become an editable lyric candidate.
 export function referenceLyrics(result: LyricSearchResult): string {
   return result.status === "lyrics_found" ? result.text || "" : "";
+}
+
+const lyricUnits = (line: string) => (line.match(/\{[^{}|]+\|[^{}|]+\}|./gu) || []).map(raw => {
+  const display = raw.startsWith("{") ? raw.slice(1, -1).split("|")[0] : raw;
+  return { raw, length: Array.from(display).length, breakAfter: /[，。！？、；：,.!?;:\s]$/u.test(display) };
+});
+
+// Count the sung text, excluding optional ruby notation.
+export function visibleLyricLength(line: string): number {
+  return lyricUnits(line).reduce((total, unit) => total + unit.length, 0);
+}
+
+// Split lyric lines at a readable boundary without breaking a ruby group.
+export function wrapLyrics(text: string, limit: number): string {
+  if (!Number.isInteger(limit) || limit < 6 || limit > 80) throw new Error("每句长度须为 6 至 80 字。");
+  if (/\[\d+:\d/.test(text)) throw new Error("LRC 已包含行时间，请在歌词时间轴中拆句。");
+  return text.split(/\r?\n/).flatMap((line) => {
+    const result: string[] = [];
+    let units = lyricUnits(line.trim());
+    while (units.reduce((total, unit) => total + unit.length, 0) > limit) {
+      let length = 0, cut = 0, boundary = 0;
+      for (let i = 0; i < units.length && length + units[i].length <= limit; i++) {
+        length += units[i].length;
+        cut = i + 1;
+        if (length >= limit * .6 && units[i].breakAfter) boundary = cut;
+      }
+      if (!cut) throw new Error("注音词组超过单句长度，请先手动拆分词组。");
+      result.push(units.slice(0, boundary || cut).map(unit => unit.raw).join("").trim());
+      units = units.slice(boundary || cut);
+      while (units[0]?.raw === " ") units.shift();
+    }
+    result.push(units.map(unit => unit.raw).join(""));
+    return result;
+  }).join("\n");
 }

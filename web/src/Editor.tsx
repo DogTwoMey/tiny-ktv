@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Alert,
   Button,
@@ -6,6 +6,10 @@ import {
   Chip,
   CircularProgress,
   Collapse,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   FormControlLabel,
   IconButton,
   MenuItem,
@@ -18,9 +22,9 @@ import {
   AddRounded,
   ArrowBackRounded,
   AutoFixHighRounded,
-  CheckRounded,
   DeleteOutlineRounded,
   DownloadRounded,
+  ExpandMoreRounded,
   FileUploadOutlined,
   RefreshRounded,
   SaveOutlined,
@@ -28,6 +32,9 @@ import {
   TuneRounded,
   UndoRounded,
   RedoRounded,
+  MyLocationRounded,
+  ZoomInRounded,
+  ZoomOutRounded,
 } from "@mui/icons-material";
 import { api, downloadSubtitles, post } from "./api";
 import {
@@ -37,21 +44,26 @@ import {
   formatTime,
   notation,
   parseLrc,
-  roleColors,
+  singerTimelineColor,
   replaceCue,
+  roleColors,
   roleLabels,
+  singerLabel,
   rolesConflict,
   shiftCues,
   timingWarning,
 } from "./lyrics";
 import type { Asset, Cue, Job, LyricRole, Project, Settings, Word } from "./types";
 import Player from "./Player";
-import { lyricCandidates, referenceLyrics, type LyricCandidate, type LyricSearchResult } from "./lyricSearch";
+import { lyricCandidates, normalizeLyricSongTitle, referenceLyrics, visibleLyricLength, wrapLyrics, type LyricCandidate, type LyricSearchResult } from "./lyricSearch";
+import { timelineScrollLeft, timelineTickStep } from "./timelineView";
+import { activeEditorJob } from "./jobs";
 import "./lyrics.css";
 
 interface Props {
   asset: Asset;
   settings: Settings;
+  jobs: Job[];
   onBack: () => void;
   onDirty: (dirty: boolean) => void;
   onJob: (job: Job) => void;
@@ -60,6 +72,7 @@ interface Props {
 export default function Editor({
   asset,
   settings,
+  jobs,
   onBack,
   onDirty,
   onJob,
@@ -67,7 +80,7 @@ export default function Editor({
   const [project, setProject] = useState<Project | null>(null);
   const [dirty, setDirty] = useState(false);
   const [selected, setSelected] = useState(0);
-  const [draft, setDraft] = useState<{ text: string; start: number; end: number; role: LyricRole; words?: Word[] }>({ text: "", start: 0, end: 0, role: "lead" });
+  const [draft, setDraft] = useState<{ text: string; start: number; end: number; role: LyricRole; singer_id?: string; words?: Word[] }>({ text: "", start: 0, end: 0, role: "lead" });
   const [time, setTime] = useState(0);
   const [seek, setSeek] = useState<{ time: number; key: number }>();
   const [busy, setBusy] = useState("");
@@ -75,14 +88,20 @@ export default function Editor({
   const [error, setError] = useState("");
   const [importOpen, setImportOpen] = useState(false);
   const [styleOpen, setStyleOpen] = useState(false);
+  const [roleAnalysisOpen, setRoleAnalysisOpen] = useState(false);
   const [importText, setImportText] = useState("");
-  const [song, setSong] = useState(asset.title);
+  const [confirmImportOpen, setConfirmImportOpen] = useState(false);
+  const [trustMaster, setTrustMaster] = useState(false);
+  const [lineLimit, setLineLimit] = useState(24);
+  const [song, setSong] = useState(() => normalizeLyricSongTitle(asset.title));
   const [artist, setArtist] = useState("");
   const [version, setVersion] = useState("");
   const [candidates, setCandidates] = useState<LyricCandidate[]>([]);
   const [chosenCandidate, setChosenCandidate] = useState<number | null>(null);
   const [searchResult, setSearchResult] = useState<LyricSearchResult | null>(null);
+  const [searchWarningClearedFor, setSearchWarningClearedFor] = useState("");
   const [alignScope, setAlignScope] = useState("all");
+  const [singerMode, setSingerMode] = useState<"gender" | "voices">(settings.singer_mode === "voices" ? "voices" : "gender");
   const [downloadFormat, setDownloadFormat] = useState<"srt" | "lrc" | "ass">(
     "ass",
   );
@@ -91,15 +110,34 @@ export default function Editor({
   const [filter, setFilter] = useState("all");
   const [offset, setOffset] = useState(0.1);
   const [shiftScope, setShiftScope] = useState("selected");
+  const [timelineZoom, setTimelineZoom] = useState(1);
   const file = useRef<HTMLInputElement>(null);
+  const timelineScroll = useRef<HTMLDivElement>(null);
+  const editorGrid = useRef<HTMLFieldSetElement>(null);
+  const [previewHeight, setPreviewHeight] = useState(0);
   const undoStack = useRef<Project[]>([]);
   const redoStack = useRef<Project[]>([]);
   const cue = project?.cues[selected];
+  const activeJob = activeEditorJob(jobs, asset.id);
+  const locked = !!busy || !!activeJob;
+  const aligning = busy === "align" || activeJob?.operation === "align";
+  const recognizing = busy === "singers" || activeJob?.operation === "singers";
   const pending =
     !!cue &&
     (draft.text !== notation(cue) ||
       draft.start !== cue.start ||
-      draft.end !== cue.end || draft.role !== (cue.role || "lead") || JSON.stringify(draft.words) !== JSON.stringify(cue.words));
+      draft.end !== cue.end || draft.role !== (cue.role || "lead") || draft.singer_id !== cue.singer_id || JSON.stringify(draft.words) !== JSON.stringify(cue.words));
+
+  const focusTimelineAt = (position: number) => {
+    const view = timelineScroll.current;
+    if (!view || !project) return;
+    view.scrollLeft = timelineScrollLeft(project.duration, position, view.clientWidth, view.scrollWidth);
+  };
+  const focusTimeline = () => focusTimelineAt(time);
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(focusTimeline);
+    return () => window.cancelAnimationFrame(frame);
+  }, [timelineZoom, project?.duration, asset.id]);
 
   useEffect(() => {
     void api<{ families: string[] }>("/fonts").then(result => setFonts(result.families)).catch(() => setFonts([]));
@@ -121,7 +159,7 @@ export default function Editor({
     setSelected(index);
     setDraft(
       next
-        ? { text: notation(next), start: next.start, end: next.end, role: next.role || "lead", words: next.words?.map(word => ({ ...word })) }
+        ? { text: notation(next), start: next.start, end: next.end, role: next.role || "lead", singer_id: next.singer_id, words: next.words?.map(word => ({ ...word })) }
         : { text: "", start: 0, end: 0, role: "lead" },
     );
   };
@@ -136,6 +174,15 @@ export default function Editor({
     try {
       const value = await api<Project>(`/assets/${asset.id}/project`);
       setProject(value);
+      const reference = value.reference as LyricSearchResult | undefined;
+      if (reference?.sources) setSources(reference.sources);
+      const defaultSong = normalizeLyricSongTitle(asset.title);
+      setSong(current => !current.trim() || current === asset.title || current === defaultSong ? reference?.song || defaultSong : current);
+      if (value.lyrics_search) {
+        setImportOpen(true);
+        setSearchResult({ text: "", status: (value.lyrics_search as { status: string }).status,
+          sources: reference?.sources || [] });
+      }
       undoStack.current = [];
       redoStack.current = [];
       setDirty(false);
@@ -146,6 +193,7 @@ export default function Editor({
       setBusy("");
     }
   };
+  useEffect(() => setSong(normalizeLyricSongTitle(asset.title)), [asset.id]);
   useEffect(() => {
     void load();
   }, [asset.id]);
@@ -178,6 +226,13 @@ export default function Editor({
     if (!cue || !pending) return { value: project, index: selected };
     const cues = [...project.cues];
     cues[selected] = { ...editCue(cue, draft.text, draft.start, draft.end), role: draft.role };
+    if (draft.role !== (cue.role || "lead") || draft.singer_id !== cue.singer_id) {
+      cues[selected].role_source = "manual";
+      delete cues[selected].role_score;
+      delete cues[selected].singer_score;
+      if (draft.singer_id) cues[selected].singer_id = draft.singer_id;
+      else delete cues[selected].singer_id;
+    }
     if (JSON.stringify(draft.words) !== JSON.stringify(cue.words)) {
       if (draft.words?.length) {
         cues[selected].words = draft.words.map(word => ({ ...word }));
@@ -188,7 +243,12 @@ export default function Editor({
       }
       delete cues[selected].alignment;
     }
-    return replaceCue(project, selected, cues[selected]);
+    const value = replaceCue(project, selected, cues[selected]);
+    if (draft.singer_id && !value.value.singers?.[draft.singer_id]) {
+      const [gender, number] = draft.singer_id.split("-");
+      value.value.singers = { ...value.value.singers, [draft.singer_id]: { display_name: `${gender === "male" ? "男声" : "女声"} ${number}` } };
+    }
+    return value;
   };
   const apply = () => {
     try {
@@ -222,6 +282,7 @@ export default function Editor({
       if (pending) change(value);
       pick(value, nextIndex);
       setSeek({ time: value.cues[nextIndex].start, key: Date.now() });
+      window.requestAnimationFrame(() => focusTimelineAt(value.cues[nextIndex].start));
       setError("");
     } catch (cause) {
       setError((cause as Error).message);
@@ -250,40 +311,74 @@ export default function Editor({
       setBusy("");
     }
   };
+  const searchLyrics = (querySong: string, queryArtist: string, queryVersion: string) =>
+    action("search", async () => {
+      setSong(querySong); setArtist(queryArtist); setVersion(queryVersion);
+      const result = await post<LyricSearchResult>("/lyrics/search", {
+        song: querySong, artist: queryArtist, version: queryVersion,
+      });
+      setSearchWarningClearedFor(asset.id);
+      const editions = lyricCandidates(result);
+      setSearchResult(result);
+      setCandidates(editions);
+      setChosenCandidate(null);
+      setImportText(editions.length ? "" : referenceLyrics(result));
+      setSources(result.sources || []);
+      if (editions.length) setMessage(`找到 ${editions.length} 个歌词候选，请核对歌手、版本和来源后选择。`);
+      else if (result.status === "lyrics_found") setMessage("服务返回了单份歌词，请核对下方来源与演唱版本后应用。");
+      else if (result.sources?.length) setMessage("已找到检索来源，但尚未形成可确认的歌词候选；请打开来源核对后手动粘贴。");
+      else setMessage("尚未找到可用歌词，请补充歌手或演唱版本，也可手动粘贴母本。");
+    });
+  const alignImportedWhenReady = async (value: Project) => {
+    const available = await api<{ models: { id: string; installed: boolean }[]; dependencies: Record<string, boolean> }>("/capabilities").catch(() => null);
+    const model = typeof value.transcription_model === "string" ? value.transcription_model : settings.model;
+    if (!available?.dependencies.alignment || !available.models.some(item => item.id === model && item.installed)) return false;
+    onJob(await post<Job>(`/assets/${asset.id}/align`, { cached_only: true }));
+    return true;
+  };
   const importLyrics = () =>
     action("import", async () => {
       if (!project) return;
       if (!importText.trim()) throw new Error("请先粘贴或打开歌词。");
       const candidate = chosenCandidate === null ? null : candidates[chosenCandidate];
       const provenance = candidate || (searchResult?.status === "lyrics_found" && !candidates.length ? searchResult : null);
-      const reference = provenance ? { ...provenance, retrieved_text: provenance.text, provider: searchResult?.provider || "search", retrieved_at: searchResult?.retrieved_at || "", text: importText, reviewed: false } : { text: importText, sources: [], status: "lyrics_found", reviewed: false };
-      if (
-        project.cues.length &&
-        !window.confirm("导入将替换当前歌词，并重新标记为待审核，继续吗？")
-      )
-        return;
+      const reference = provenance ? { ...provenance, retrieved_text: provenance.text, provider: searchResult?.provider || "search", retrieved_at: searchResult?.retrieved_at || "", text: importText, reviewed: trustMaster } : { text: importText, sources: [], status: "lyrics_found", reviewed: trustMaster };
       if (/\[\d+:\d/.test(importText)) {
         const value = {
           ...project,
-          cues: parseLrc(importText, project.duration),
+          cues: parseLrc(importText, project.duration).map(cue => ({ ...cue, reviewed: trustMaster })),
           reference,
+          lyrics_search: undefined,
         };
         change(value);
         pick(value, 0);
-        setMessage("LRC 已导入，请检查时间后保存。");
+        setMessage("LRC 已导入，可调整行时间并保存。");
       } else {
         await save();
         const value = await post<Project>(`/assets/${asset.id}/lyrics`, {
           text: importText,
           reference,
+          trust_master: trustMaster,
         });
         setProject(value);
         setDirty(false);
         pick(value, 0);
-        setMessage("歌词已导入。可运行音频对齐，再逐行审核。");
+        let queued = false;
+        try { queued = await alignImportedWhenReady(value); }
+        catch (cause) { setError(`歌词已导入，但自动对齐未启动：${(cause as Error).message}`); }
+        setMessage(queued ? "歌词已导入，音频对齐已加入任务；完成后重新加载查看。" : "歌词已导入，当前行时间待对齐；准备好本地模型后可点击“音频对齐”。");
       }
       setImportOpen(false);
+      setConfirmImportOpen(false);
     });
+
+  useEffect(() => {
+    const preview = editorGrid.current?.querySelector(".player");
+    if (!preview || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setPreviewHeight(preview.getBoundingClientRect().height));
+    observer.observe(preview);
+    return () => observer.disconnect();
+  }, [asset.id, Boolean(project)]);
 
   if (!project)
     return (
@@ -310,38 +405,33 @@ export default function Editor({
         )}
       </Stack>
     );
-  const reviewed = project.cues.filter((item) => item.reviewed).length;
   const timed = project.cues.filter((item) => item.words?.length).length;
+  const provisional = project.cues.filter((item) => (item.alignment as { estimated?: boolean } | undefined)?.estimated).length;
+  const lyricsSearchIssue = project.lyrics_search as { status: string; message: string } | undefined;
   const current = activeCues(project.cues, time - settings.lyric_offset);
+  const timelineDuration = Math.max(1, project.duration);
+  const tickStep = timelineTickStep(timelineDuration, timelineZoom);
+  const timelineRoles = (["male", "female", "duet", "lead"] as LyricRole[])
+    .filter(role => project.cues.some(item => (item.role || "lead") === role));
   const style = project.subtitle_style || {
-    mode: "karaoke" as const,
-    font_size: settings.lyric_font_size,
-    color: settings.lyric_color,
+    mode: "static" as const,
+    layout: "ktv" as const,
+    font_size: 48,
+    color: "#FFD54F",
     bottom: 110,
-    next_line: settings.show_next_line,
-    countdown: true,
+    next_line: false,
+    countdown: false,
     font_family: "",
   };
-
   return (
     <section className="editor page-enter" onKeyDown={event => {
-      if (busy) return;
+      if (locked) return;
       if (event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault();
         const index = Math.max(0, Math.min(project.cues.length - 1, selected + (event.key === "ArrowDown" ? 1 : -1)));
         if (project.cues[index]) select(index);
       }
-      if (event.ctrlKey && event.key === "Enter") {
-        event.preventDefault();
-        try {
-          const { value, index } = applied();
-          if (!value.cues[index]) return;
-          const updated = { ...value, cues: value.cues.map((item, i) => i === index ? { ...item, reviewed: true } : item) };
-          change(updated);
-          pick(updated, Math.min(index + 1, updated.cues.length - 1));
-          setError("");
-        } catch (cause) { setError((cause as Error).message); }
-      }
+      if (event.ctrlKey && event.key === "Enter") { event.preventDefault(); apply(); }
     }}>
       <div className="section-heading">
         <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
@@ -351,7 +441,7 @@ export default function Editor({
           <div>
             <Typography variant="h5">{asset.title}</Typography>
             <Typography variant="body2" color="text.secondary">
-              歌词工作台 · {reviewed}/{project.cues.length} 行已审核 · {timed}{" "}
+              歌词工作台 · {project.cues.length} 行歌词 · {timed}{" "}
               行带逐字时间
             </Typography>
           </div>
@@ -360,14 +450,14 @@ export default function Editor({
           <Button
             startIcon={<RefreshRounded />}
             onClick={() => void load()}
-            disabled={!!busy}
+            disabled={locked}
           >
             重新加载
           </Button>
           <Button
             variant="outlined"
             startIcon={<SaveOutlined />}
-            disabled={!!busy || (!dirty && !pending)}
+            disabled={locked || (!dirty && !pending)}
             onClick={() => void action("save", save)}
           >
             保存{dirty || pending ? "修改" : ""}
@@ -376,7 +466,7 @@ export default function Editor({
             <span>
               <IconButton
                 aria-label="撤销歌词修改"
-                disabled={!!busy || (!pending && !undoStack.current.length)}
+                disabled={locked || (!pending && !undoStack.current.length)}
                 onClick={() => restore()}
               >
                 <UndoRounded />
@@ -387,7 +477,7 @@ export default function Editor({
             <span>
               <IconButton
                 aria-label="重做歌词修改"
-                disabled={!!busy || pending || !redoStack.current.length}
+                disabled={locked || pending || !redoStack.current.length}
                 onClick={() => restore(true)}
               >
                 <RedoRounded />
@@ -398,9 +488,8 @@ export default function Editor({
             variant="contained"
             startIcon={<DownloadRounded />}
             disabled={
-              !!busy ||
+              locked ||
               !project.cues.length ||
-              reviewed !== project.cues.length ||
               pending
             }
             onClick={() =>
@@ -425,7 +514,18 @@ export default function Editor({
           {message}
         </Alert>
       )}
-      <fieldset className="editor-grid" disabled={!!busy}>
+      {!!lyricsSearchIssue && searchWarningClearedFor !== asset.id && <Alert severity="warning" sx={{ mb: 2 }}>
+        {lyricsSearchIssue.status === "error" ? "上次在线搜索未完成。可重试搜索或导入歌词母本。" : lyricsSearchIssue.message}
+        <Button size="small" disabled={locked} onClick={() => {
+          setImportOpen(true);
+          if (lyricsSearchIssue.status === "error") void searchLyrics(normalizeLyricSongTitle(song || asset.title), artist, version);
+        }}>{lyricsSearchIssue.status === "error" ? "重试搜索" : "查找歌词"}</Button>
+      </Alert>}
+      {provisional > 0 && <Alert severity="warning" sx={{ mb: 2 }}>
+        {provisional} 行歌词仍使用占位时间，播放和导出前请运行“音频对齐”并试听核对。
+      </Alert>}
+      <fieldset className="editor-grid" disabled={locked} ref={editorGrid}
+        style={{ "--editor-preview-height": previewHeight ? `${previewHeight}px` : undefined } as CSSProperties}>
         <div className="editor-preview">
           <Player
             asset={asset}
@@ -434,9 +534,10 @@ export default function Editor({
             seek={seek}
             onTime={setTime}
             compact
+            splitMixer
           />
           <div className="panel editor-tools">
-            <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
+            <Stack direction="row" className="editor-tools-toolbar" sx={{ flexWrap: "wrap", gap: 1 }}>
               <Button
                 startIcon={<FileUploadOutlined />}
                 onClick={() => setImportOpen(!importOpen)}
@@ -444,12 +545,13 @@ export default function Editor({
                 导入 / 查找歌词
               </Button>
               <Button
-                startIcon={<AutoFixHighRounded />}
-                disabled={!!busy || !project.cues.length}
+                startIcon={aligning ? <CircularProgress size={18} color="inherit" /> : <AutoFixHighRounded />}
+                aria-busy={aligning}
+                disabled={locked || !project.cues.length}
                 onClick={() =>
                   void action("align", async () => {
                     const { value: saved, index } = await save();
-                    const options = alignScope === "current" ? { indices: [index] } : alignScope === "role" ? { role: saved.cues[index]?.role || "lead" } : alignScope === "uncertain" ? { indices: saved.cues.flatMap((item, i) => ["时间待打点", "对齐待试听"].includes(timingWarning(item)) ? [i] : []) } : {};
+                    const options = alignScope === "current" ? { indices: [index] } : alignScope === "role" ? { role: saved.cues[index]?.role || "lead" } : alignScope === "uncertain" ? { indices: saved.cues.flatMap((item, i) => ["时间待打点", "对齐待试听", "逐字待校"].includes(timingWarning(item)) ? [i] : []) } : {};
                     if ("indices" in options && !options.indices?.length) throw new Error("当前范围没有待对齐歌词。");
                     onJob(await post<Job>(`/assets/${asset.id}/align`, options));
                     setMessage(
@@ -458,119 +560,19 @@ export default function Editor({
                   })
                 }
               >
-                音频对齐
+                {aligning ? (busy === "align" ? "正在提交对齐…" : "音频对齐中…") : "音频对齐"}
               </Button>
               <TextField select size="small" label="对齐范围" value={alignScope} onChange={event => setAlignScope(event.target.value)} sx={{ minWidth: 135 }}>
                 <MenuItem value="all">全曲按角色</MenuItem><MenuItem value="current">当前行附近</MenuItem><MenuItem value="role">当前角色全部</MenuItem><MenuItem value="uncertain">待打点 / 待试听</MenuItem>
               </TextField>
-              <Button
-                startIcon={<TuneRounded />}
-                onClick={() => setStyleOpen(!styleOpen)}
-              >
-                画面样式
-              </Button>
-              <TextField
-                select
-                size="small"
-                label="字幕格式"
-                value={downloadFormat}
-                onChange={(event) =>
-                  setDownloadFormat(event.target.value as typeof downloadFormat)
-                }
-                sx={{ minWidth: 90 }}
-              >
-                <MenuItem value="ass">ASS</MenuItem>
-                <MenuItem value="srt">SRT</MenuItem>
-                <MenuItem value="lrc">LRC</MenuItem>
-              </TextField>
-              <Button
-                startIcon={<DownloadRounded />}
-                disabled={
-                  !!busy ||
-                  !project.cues.length ||
-                  reviewed !== project.cues.length ||
-                  pending
-                }
-                onClick={() =>
-                  void action("subtitle", async () => {
-                    await save();
-                    await downloadSubtitles(asset.id, downloadFormat);
-                  })
-                }
-              >
-                下载字幕
-              </Button>
+              <Button startIcon={recognizing ? <CircularProgress size={18} color="inherit" /> : <AutoFixHighRounded />}
+                aria-busy={recognizing} disabled={locked || !project.cues.length}
+                onClick={() => void action("singers", async () => {
+                  await save();
+                  onJob(await post<Job>(`/assets/${asset.id}/singers`, { mode: singerMode }));
+                  setMessage("演唱者识别已加入任务；完成后重新加载，可为识别出的角色设置名称和歌词颜色。");
+                })}>{recognizing ? (busy === "singers" ? "正在提交识别…" : "演唱者识别中…") : singerMode === "voices" ? "分析多个演唱者 · 实验" : "识别男声 / 女声"}</Button>
             </Stack>
-            <Collapse in={styleOpen}>
-              <div className="option-grid" style={{ marginTop: 20 }}>
-                <TextField select size="small" label="歌词字体" value={style.font_family || ""} onChange={event => change({ ...project, subtitle_style: { ...style, font_family: event.target.value } })} helperText="系统字体用于本机预览与导出，字体按需读取">
-                  <MenuItem value="">按语言自动选择</MenuItem>
-                  {style.font_family && !fonts.includes(style.font_family) && <MenuItem value={style.font_family}>{style.font_family}（需安装）</MenuItem>}
-                  {fonts.map(family => <MenuItem key={family} value={family}>{family}</MenuItem>)}
-                </TextField>
-                <TextField
-                  select
-                  size="small"
-                  label="歌词高亮"
-                  value={style.mode}
-                  onChange={(event) =>
-                    change({
-                      ...project,
-                      subtitle_style: {
-                        ...style,
-                        mode: event.target.value as typeof style.mode,
-                      },
-                    })
-                  }
-                >
-                  <MenuItem value="karaoke">逐字跟唱（需时间戳）</MenuItem>
-                  <MenuItem value="static">整行显示</MenuItem>
-                  <MenuItem value="sweep">整行匀速扫色</MenuItem>
-                </TextField>
-                <TextField
-                  size="small"
-                  type="number"
-                  label="字号"
-                  value={style.font_size}
-                  slotProps={{ htmlInput: { min: 24, max: 80 } }}
-                  onChange={(event) =>
-                    change({
-                      ...project,
-                      subtitle_style: {
-                        ...style,
-                        font_size: Number(event.target.value),
-                      },
-                    })
-                  }
-                />
-                <TextField
-                  size="small"
-                  type="color"
-                  label="高亮颜色"
-                  value={style.color}
-                  onChange={(event) =>
-                    change({
-                      ...project,
-                      subtitle_style: { ...style, color: event.target.value },
-                    })
-                  }
-                />
-                <FormControlLabel
-                  control={
-                    <Checkbox
-                      checked={style.next_line}
-                      onChange={(_, checked) =>
-                        change({
-                          ...project,
-                          subtitle_style: { ...style, next_line: checked },
-                        })
-                      }
-                    />
-                  }
-                  label="显示下一行"
-                />
-              </div>
-            </Collapse>
             <Collapse in={importOpen}>
               <Stack spacing={2} sx={{ mt: 2 }}>
                 <Stack direction="row" sx={{ gap: 1 }}>
@@ -590,25 +592,8 @@ export default function Editor({
                   />
                   <Button
                     aria-label="搜索歌词"
-                    disabled={!!busy || !song.trim()}
-                    onClick={() =>
-                      void action("search", async () => {
-                        const result = await post<LyricSearchResult>(
-                          "/lyrics/search",
-                          { song, artist, version },
-                        );
-                        const editions = lyricCandidates(result);
-                        setSearchResult(result);
-                        setCandidates(editions);
-                        setChosenCandidate(null);
-                        setImportText(editions.length ? "" : referenceLyrics(result));
-                        setSources(result.sources || []);
-                        if (editions.length) setMessage(`找到 ${editions.length} 个歌词候选，请核对歌手、版本和来源后选择。`);
-                        else if (result.status === "lyrics_found") setMessage("服务返回了单份歌词，请核对下方来源与演唱版本后应用。");
-                        else if (result.sources?.length) setMessage("已找到检索来源，但尚未形成可确认的歌词候选；请打开来源核对后手动粘贴。");
-                        else setMessage("尚未找到可用歌词，请补充歌手或演唱版本，也可手动粘贴母本。");
-                      })
-                    }
+                    disabled={locked || !song.trim()}
+                    onClick={() => void searchLyrics(song, artist, version)}
                   >
                     <SearchRounded />
                   </Button>
@@ -633,6 +618,27 @@ export default function Editor({
                   onChange={(event) => setImportText(event.target.value)}
                   placeholder="每行一句歌词，或粘贴带时间标签的 LRC"
                 />
+                <Stack direction="row" sx={{ alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+                  <TextField size="small" type="number" label="每句最多字数" value={lineLimit} sx={{ width: 140 }}
+                    slotProps={{ htmlInput: { min: 6, max: 80 } }} onChange={event => setLineLimit(Number(event.target.value))} />
+                  <Button variant="outlined" disabled={!importText.trim() || /\[\d+:\d/.test(importText)} onClick={() => {
+                    try { setImportText(wrapLyrics(importText, lineLimit)); setError(""); }
+                    catch (cause) { setError((cause as Error).message); }
+                  }}>一键换行</Button>
+                  <Typography variant="caption" color="text.secondary">{importText.split(/\r?\n/).filter(Boolean).length} 行 · {importText.split(/\r?\n/).filter(line => visibleLyricLength(line) > lineLimit).length} 行超长</Typography>
+                </Stack>
+                {importText.trim() && !/\[\d+:\d/.test(importText) && <div className="lyric-wrap-preview" aria-label="歌词长度预览">
+                  {importText.split(/\r?\n/).filter(Boolean).slice(0, 24).map((line, index) => <div key={index} className={visibleLyricLength(line) > lineLimit ? "too-long" : ""}>
+                    <span>{index + 1} · {visibleLyricLength(line)} 字</span>{line}
+                  </div>)}
+                </div>}
+                {/\[\d+:\d/.test(importText) && <Typography variant="caption" color="text.secondary">LRC 的时间标签与每行绑定；导入后可在时间轴拆句并设置时间。</Typography>}
+                {searchResult && searchResult.status !== "lyrics_found" && <Alert severity="warning">{searchResult.status === "error" ? "自动搜索未完成。请简化歌名重试，或直接粘贴歌词母本。" : "没有找到可直接使用的歌词。可核对以下相关来源，或调整歌名、歌手、版本重新搜索。"}</Alert>}
+                {searchResult && searchResult.status !== "lyrics_found" && <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", alignItems: "center" }}>
+                  <Typography variant="caption">{searchResult.status === "error" ? "重试搜索" : "关联搜索"}</Typography>
+                  <Button size="small" variant="outlined" disabled={locked} onClick={() => void searchLyrics(song, "", "")}>仅按歌名重搜</Button>
+                  <Button size="small" variant="outlined" disabled={locked} onClick={() => void searchLyrics(asset.title, "", "")}>按视频标题重搜</Button>
+                </Stack>}
                 {sources.map(
                   (source, i) =>
                     /^https?:\/\//.test(source.url) && (
@@ -650,6 +656,8 @@ export default function Editor({
                   纯文本导入后运行音频对齐。LRC
                   保留行时间；逐词高亮使用对齐或手工校准的时间。
                 </Typography>
+                <FormControlLabel control={<Checkbox checked={trustMaster} onChange={(_, checked) => setTrustMaster(checked)} />}
+                  label="信任母本，一键审批" />
                 <Stack direction="row" sx={{ gap: 1 }}>
                   <Button
                     variant="outlined"
@@ -659,8 +667,8 @@ export default function Editor({
                   </Button>
                   <Button
                     variant="contained"
-                    disabled={!!busy || !importText.trim()}
-                    onClick={() => void importLyrics()}
+                    disabled={locked || !importText.trim()}
+                    onClick={() => project.cues.length ? setConfirmImportOpen(true) : void importLyrics()}
                   >
                     应用歌词
                   </Button>
@@ -682,7 +690,170 @@ export default function Editor({
                 />
               </Stack>
             </Collapse>
+            <div className="editor-tool-section editor-subtitle-export">
+              <TextField
+                select
+                size="small"
+                label="字幕格式"
+                value={downloadFormat}
+                onChange={(event) =>
+                  setDownloadFormat(event.target.value as typeof downloadFormat)
+                }
+                sx={{ minWidth: 90 }}
+              >
+                <MenuItem value="ass">ASS</MenuItem>
+                <MenuItem value="srt">SRT</MenuItem>
+                <MenuItem value="lrc">LRC</MenuItem>
+              </TextField>
+              <Button
+                startIcon={<DownloadRounded />}
+                disabled={
+                  locked ||
+                  !project.cues.length ||
+                  pending
+                }
+                onClick={() =>
+                  void action("subtitle", async () => {
+                    await save();
+                    await downloadSubtitles(asset.id, downloadFormat);
+                  })
+                }
+              >
+                下载字幕
+              </Button>
+            </div>
+            <div className="editor-tool-section">
+              <Button className="editor-section-toggle" fullWidth
+                aria-expanded={roleAnalysisOpen}
+                aria-controls="singer-analysis-panel"
+                startIcon={<AutoFixHighRounded />}
+                endIcon={<ExpandMoreRounded sx={{ transform: roleAnalysisOpen ? "rotate(180deg)" : "none" }} />}
+                onClick={() => setRoleAnalysisOpen(!roleAnalysisOpen)}>
+                高级角色分析
+              </Button>
+              <Collapse in={roleAnalysisOpen}>
+                <div className="singer-analysis-panel" id="singer-analysis-panel">
+                  <TextField select size="small" label="识别方式" value={singerMode} onChange={event => setSingerMode(event.target.value as typeof singerMode)} sx={{ minWidth: 190 }}>
+                    <MenuItem value="gender">男声 / 女声</MenuItem><MenuItem value="voices">多个演唱者 · 实验</MenuItem>
+                  </TextField>
+                  <Typography variant="caption" color="text.secondary">多人分析标记歌词中的演唱者时段，可在音轨面板展开男声或女声，调整各角色。</Typography>
+                </div>
+              </Collapse>
+            </div>
+            <div className="editor-tool-section">
+              <Button className="editor-section-toggle" fullWidth
+                aria-expanded={styleOpen}
+                aria-controls="lyric-style-panel"
+                startIcon={<TuneRounded />}
+                endIcon={<ExpandMoreRounded sx={{ transform: styleOpen ? "rotate(180deg)" : "none" }} />}
+                onClick={() => setStyleOpen(!styleOpen)}>
+                画面样式
+              </Button>
+              <Collapse in={styleOpen}>
+                <div className="option-grid" id="lyric-style-panel" style={{ marginTop: 16 }}>
+                  <TextField select size="small" label="歌词字体" value={style.font_family || ""} onChange={event => change({ ...project, subtitle_style: { ...style, font_family: event.target.value } })} helperText="系统字体用于本机预览与导出，字体按需读取">
+                    <MenuItem value="">按语言自动选择</MenuItem>
+                    {style.font_family && !fonts.includes(style.font_family) && <MenuItem value={style.font_family}>{style.font_family}（需安装）</MenuItem>}
+                    {fonts.map(family => <MenuItem key={family} value={family}>{family}</MenuItem>)}
+                  </TextField>
+                  <TextField
+                    select
+                    size="small"
+                    label="歌词高亮"
+                    value={style.mode}
+                    onChange={(event) =>
+                      change({
+                        ...project,
+                        subtitle_style: {
+                          ...style,
+                          mode: event.target.value as typeof style.mode,
+                        },
+                      })
+                    }
+                  >
+                    <MenuItem value="karaoke">逐字跟唱（需时间戳）</MenuItem>
+                    <MenuItem value="static">整行显示</MenuItem>
+                    <MenuItem value="sweep">整行匀速扫色</MenuItem>
+                  </TextField>
+                  <TextField select size="small" label="歌词布局" value={style.layout || "ktv"}
+                    onChange={event => change({ ...project, subtitle_style: { ...style, layout: event.target.value as "center" | "ktv" } })}>
+                    <MenuItem value="center">居中</MenuItem>
+                    <MenuItem value="ktv">KTV 左右交替</MenuItem>
+                  </TextField>
+                  <FormControlLabel control={<Checkbox checked={!!style.show_chords} disabled={!project.harmony}
+                    onChange={(_, checked) => change({ ...project, subtitle_style: { ...style, show_chords: checked } })} />}
+                    label="歌词旁显示和弦" />
+                  {!project.harmony && <Typography variant="caption" color="text.secondary">先在和声练习中分析并保存和弦，才可显示和弦字幕。</Typography>}
+                  <TextField
+                    size="small"
+                    type="number"
+                    label="字号"
+                    value={style.font_size}
+                    slotProps={{ htmlInput: { min: 24, max: 80 } }}
+                    onChange={(event) =>
+                      change({
+                        ...project,
+                        subtitle_style: {
+                          ...style,
+                          font_size: Number(event.target.value),
+                        },
+                      })
+                    }
+                  />
+                  <TextField
+                    size="small"
+                    type="color"
+                    label="高亮颜色"
+                    value={style.color}
+                    onChange={(event) =>
+                      change({
+                        ...project,
+                        subtitle_style: { ...style, color: event.target.value },
+                      })
+                    }
+                  />
+                  <FormControlLabel
+                    control={
+                      <Checkbox
+                        checked={style.next_line}
+                        onChange={(_, checked) =>
+                          change({
+                            ...project,
+                            subtitle_style: { ...style, next_line: checked },
+                          })
+                        }
+                      />
+                    }
+                    label="显示下一行"
+                  />
+                </div>
+              </Collapse>
+            </div>
           </div>
+          {(!!Object.keys(project.singers || {}).length || project.cues.some(item => item.role === "duet")) && <div className="panel">
+            <details>
+              <summary>演唱者名称与歌词颜色（{Object.keys(project.singers || {}).length}）</summary>
+              <Typography variant="caption" color="text.secondary">每位演唱者设置一次，即应用到其所有歌词、时间轴及字幕导出；请试听核对识别结果。</Typography>
+              <div className="singer-config-list">
+                {Object.entries(project.singers || {}).sort(([a], [b]) => a.localeCompare(b)).map(([id, singer]) => {
+                  const sample = project.cues.find(item => item.singer_id === id);
+                  const color = singer.color || (sample ? singerTimelineColor(sample, project) : id.startsWith("male") ? roleColors.male : roleColors.female);
+                  return <div className="singer-config-row" key={id}>
+                    <TextField size="small" label={id.replace("male", "男声").replace("female", "女声")}
+                      value={singer.display_name} slotProps={{ htmlInput: { maxLength: 40 } }}
+                      onChange={event => change({ ...project, singers: { ...project.singers, [id]: { ...singer, display_name: event.target.value } } })} />
+                    <TextField size="small" type="color" label="歌词颜色" value={color}
+                      onChange={event => change({ ...project, singers: { ...project.singers, [id]: { ...singer, color: event.target.value } } })} />
+                  </div>;
+                })}
+                {project.cues.some(item => item.role === "duet") && <div className="singer-config-row">
+                  <Typography variant="body2">男女合唱</Typography>
+                  <TextField size="small" type="color" label="合唱歌词颜色" value={project.role_colors?.duet || roleColors.duet}
+                    onChange={event => change({ ...project, role_colors: { ...project.role_colors, duet: event.target.value } })} />
+                </div>}
+              </div>
+            </details>
+          </div>}
           {cue && (
             <div className="panel cue-editor">
               <div className="section-heading">
@@ -703,16 +874,22 @@ export default function Editor({
               <TextField
                 fullWidth
                 label="歌词与注音"
-                helperText="任意语言可写 {文字|读音}，如 {你好|nǐ hǎo}、{世界|せかい}。Ctrl+Enter 审核并下一行；Alt+↑/↓ 切行。"
+                helperText="任意语言可写 {文字|读音}，如 {你好|nǐ hǎo}、{世界|せかい}。Ctrl+Enter 应用修改；Alt+↑/↓ 切行。"
                 value={draft.text}
                 onChange={(event) =>
                   setDraft({ ...draft, text: event.target.value })
                 }
               />
               <div className="option-grid" style={{ marginTop: 16 }}>
-                <TextField select size="small" label="演唱角色" value={draft.role} onChange={event => setDraft({ ...draft, role: event.target.value as LyricRole })}>
+                <TextField select size="small" label="演唱角色" value={draft.role} onChange={event => setDraft({ ...draft, role: event.target.value as LyricRole, singer_id: undefined })}>
                   {Object.entries(roleLabels).map(([role, label]) => <MenuItem key={role} value={role}>{label}</MenuItem>)}
                 </TextField>
+                {(draft.role === "male" || draft.role === "female") && <TextField select size="small" label="演唱者" value={draft.singer_id || ""} onChange={event => setDraft({ ...draft, singer_id: event.target.value || undefined })}
+                  helperText={cue.role_source === "auto" && !cue.singer_id ? "音色尚未可靠区分，可手动指定" : undefined}>
+                  <MenuItem value="">仅显示{roleLabels[draft.role]}</MenuItem>
+                  {Object.entries(project.singers || {}).filter(([id]) => id.startsWith(draft.role + "-")).map(([id, singer]) => <MenuItem key={id} value={id}>{singer.display_name}</MenuItem>)}
+                  {Array.from({ length: 9 }, (_, i) => `${draft.role}-${i + 1}`).filter(id => !project.singers?.[id]).slice(0, 1).map(id => <MenuItem key={id} value={id}>新增{roleLabels[draft.role]} {id.split("-")[1]}</MenuItem>)}
+                </TextField>}
                 <TextField
                   type="number"
                   size="small"
@@ -773,7 +950,7 @@ export default function Editor({
         <div className="panel lyrics-panel">
           <Stack spacing={1} sx={{ mb: 2 }}>
             <TextField select size="small" label="显示歌词" value={filter} onChange={event => setFilter(event.target.value)}>
-              <MenuItem value="all">全部角色</MenuItem><MenuItem value="unreviewed">待审核</MenuItem><MenuItem value="uncertain">对齐待试听 / 待打点</MenuItem>
+              <MenuItem value="all">全部角色</MenuItem><MenuItem value="uncertain">待试听 / 待辨认</MenuItem>
               {Object.entries(roleLabels).map(([role, label]) => <MenuItem key={role} value={role}>{label}</MenuItem>)}
             </TextField>
             <Stack direction="row" spacing={1}>
@@ -783,10 +960,6 @@ export default function Editor({
             </Stack>
             <Typography variant="caption">正数延后，负数提前；保留逐词间隔。播放器校准偏移仅影响试听。</Typography>
           </Stack>
-          <div className="lyric-timeline" aria-label="歌词角色时间总览">
-            {project.cues.map((item, index) => <button key={index} aria-label={`第 ${index + 1} 行 ${roleLabels[item.role || "lead"]} ${cueText(item)}`} aria-pressed={index === selected} title={`${roleLabels[item.role || "lead"]} ${item.start.toFixed(2)}—${item.end.toFixed(2)} ${cueText(item)}`} onClick={() => select(index)} style={{ left: `${item.start / project.duration * 100}%`, width: `${(item.end - item.start) / project.duration * 100}%`, top: item.role === "male" ? 4 : item.role === "female" ? 35 : 66, background: roleColors[item.role || "lead"] || "#b8ccd4" }}>{cueText(item)}</button>)}
-            <div className="lyric-timeline-cursor" style={{ left: `${time / project.duration * 100}%` }} />
-          </div>
           <div className="section-heading">
             <Typography variant="subtitle1">歌词时间轴</Typography>
             <Tooltip title="在当前播放位置添加一行">
@@ -842,33 +1015,19 @@ export default function Editor({
             </div>
           )}
           <div className="cue-list">
-            {project.cues.map((item, index) => (filter === "all" || (filter === "unreviewed" ? !item.reviewed : filter === "uncertain" ? ["时间待打点", "对齐待试听"].includes(timingWarning(item)) : (item.role || "lead") === filter)) && (
+            {project.cues.map((item, index) => (filter === "all" || (filter === "uncertain" ? ["时间待打点", "对齐待试听", "逐字待校"].includes(timingWarning(item)) || item.role_source === "auto" && (item.role === "lead" || project.singer_mode === "voices" && !item.singer_id) : (item.role || "lead") === filter)) && (
               <div
                 key={index}
                 className={`cue-row ${index === selected ? "selected" : ""} ${current.includes(item) ? "current" : ""}`}
+                style={{ "--cue-color": singerTimelineColor(item, project) } as CSSProperties}
               >
-                <Checkbox
-                  checked={item.reviewed}
-                  size="small"
-                  slotProps={{
-                    input: { "aria-label": `第 ${index + 1} 行已审核` },
-                  }}
-                  onChange={(_, checked) => {
-                    if (pending) {
-                      setError("请先应用当前行的修改，再标记审核。");
-                      return;
-                    }
-                    const cues = [...project.cues];
-                    cues[index] = { ...item, reviewed: checked };
-                    change({ ...project, cues });
-                  }}
-                />
                 <button className="cue-content" onClick={() => select(index)}>
                   <span className="cue-time">
                     {String(index + 1).padStart(2, "0")} ·{" "}
                     {formatTime(item.start)} — {formatTime(item.end)}
                   </span>
-                  <span>{item.role && item.role !== "lead" ? `${roleLabels[item.role]} · ` : ""}{cueText(item)}</span>
+                  <span>{item.role && item.role !== "lead" ? `${singerLabel(item, project)} · ` : ""}{cueText(item)}</span>
+                  {item.role_source === "auto" && (item.role === "lead" || project.singer_mode === "voices" && !item.singer_id) && <span className="cue-word-mark">演唱者待辨认</span>}
                   {timingWarning(item) && <span className="cue-word-mark">{timingWarning(item)}</span>}
                   {item.words?.length ? (
                     <span className="cue-word-mark">{item.word_timing_source === "manual" ? "手工逐词时间" : "逐字时间已就绪"}</span>
@@ -898,14 +1057,63 @@ export default function Editor({
               </div>
             ))}
           </div>
-          <div className="review-footer">
-            <CheckRounded fontSize="small" />
-            <Typography variant="caption">
-              逐行检查歌词、注音和时间后勾选，全部审核后即可导出。
-            </Typography>
+        </div>
+        <div className="lyric-overview panel">
+          <div className="lyric-timeline-heading">
+            <div>
+              <Typography variant="subtitle2">歌词总览</Typography>
+              <Typography variant="caption" color="text.secondary">点击色块选中歌词 · 放大查看句子</Typography>
+            </div>
+            <div className="lyric-timeline-toolbar">
+            <Typography variant="caption" color="text.secondary">横向缩放</Typography>
+            <IconButton size="small" aria-label="缩小歌词时间轴" disabled={timelineZoom === 1} onClick={() => setTimelineZoom(timelineZoom / 2)}><ZoomOutRounded fontSize="small" /></IconButton>
+            <input aria-label="歌词时间轴横向缩放" type="range" min="0" max="4" step="1" value={Math.log2(timelineZoom)} onChange={event => setTimelineZoom(2 ** Number(event.target.value))} />
+            <IconButton size="small" aria-label="放大歌词时间轴" disabled={timelineZoom === 16} onClick={() => setTimelineZoom(timelineZoom * 2)}><ZoomInRounded fontSize="small" /></IconButton>
+            <Typography variant="caption" sx={{ minWidth: 28 }}>{timelineZoom}×</Typography>
+            <Tooltip title="将当前播放位置移到时间轴中央"><IconButton size="small" aria-label="定位当前播放头" onClick={focusTimeline}><MyLocationRounded fontSize="small" /></IconButton></Tooltip>
+            </div>
           </div>
+          <div className="lyric-timeline-layout">
+            <div className="lyric-timeline-labels" aria-hidden="true">
+              <span className="lyric-timeline-label-heading">角色</span>
+              {timelineRoles.map(role => <div key={role} className="lyric-timeline-label">
+                <i style={{ background: project.role_colors?.[role] || roleColors[role] || "#B8CCD4" }} />{roleLabels[role]}
+              </div>)}
+            </div>
+          <div className="lyric-timeline-scroll" ref={timelineScroll} aria-label="可横向滚动的歌词角色时间总览">
+            <div className="lyric-timeline" style={{ width: `${timelineZoom * 100}%`, height: 34 + Math.max(1, timelineRoles.length) * 42 }}>
+              {timelineRoles.map((role, index) => <div key={role} className="lyric-timeline-lane" style={{ top: 34 + index * 42 }} />)}
+              {Array.from({ length: Math.floor(timelineDuration / tickStep) + 1 }, (_, index) => index * tickStep).map(tick =>
+                <div key={tick} className="lyric-timeline-tick" style={{ left: `${tick / timelineDuration * 100}%` }}><span>{formatTime(tick)}</span></div>)}
+              {project.cues.map((item, index) => <Tooltip key={index} arrow title={`${singerLabel(item, project)} · ${formatTime(item.start)} — ${formatTime(item.end)} · ${cueText(item)}`}>
+                <button className={`lyric-timeline-segment${current.includes(item) ? " playing" : ""}`}
+                  aria-label={`第 ${index + 1} 行 ${singerLabel(item, project)} ${cueText(item)}`}
+                  aria-pressed={index === selected} onClick={() => select(index)}
+                  style={{ left: `${item.start / timelineDuration * 100}%`, width: `${(item.end - item.start) / timelineDuration * 100}%`, top: 40 + timelineRoles.indexOf(item.role || "lead") * 42, "--cue-color": singerTimelineColor(item, project) } as CSSProperties}>
+                  <span className="lyric-timeline-segment-text">{cueText(item)}</span>
+                </button>
+              </Tooltip>)}
+              <div className="lyric-timeline-cursor" style={{ left: `${time / timelineDuration * 100}%` }} />
+            </div>
+          </div>
+          </div>
+          {cue ? <div className="lyric-timeline-selection" style={{ "--cue-color": singerTimelineColor(cue, project) } as CSSProperties}>
+            <span className="lyric-timeline-selection-meta">第 {selected + 1} 行 · {singerLabel(cue, project)}<span>{formatTime(cue.start)} — {formatTime(cue.end)}</span></span>
+            <span className="lyric-timeline-selection-text">{cueText(cue)}</span>
+          </div> : <Typography variant="body2" color="text.secondary" sx={{ pt: 1.5 }}>导入歌词后，在这里查看全曲角色与句子分布。</Typography>}
         </div>
       </fieldset>
+      <Dialog open={confirmImportOpen} onClose={() => setConfirmImportOpen(false)} maxWidth="sm" fullWidth>
+        <DialogTitle>应用歌词母本</DialogTitle>
+        <DialogContent>
+          <Typography>当前歌词会替换为这份母本，工程中的时间轴仍可随时修改。</Typography>
+          <Typography variant="body2" color="text.secondary">{trustMaster ? "这份母本将标记为可信。" : "导入后仍可继续核对来源和逐行时间。"}</Typography>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setConfirmImportOpen(false)}>取消</Button>
+          <Button variant="contained" onClick={() => void importLyrics()}>应用歌词</Button>
+        </DialogActions>
+      </Dialog>
     </section>
   );
 }

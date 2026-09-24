@@ -3,7 +3,9 @@ import { Alert, Button, Checkbox, Chip, CircularProgress, FormControlLabel, Menu
 import { api, post, readToken } from "./api";
 import { formatTime } from "./lyrics";
 import { activeSegmentIndex, chordLabel, chordNotes, chordRoman, noteNames, songHarmonyMidi, type SongHarmony } from "./musicTheory";
-import type { Asset, Job } from "./types";
+import { leadSheetBars, leadSheetSvg } from "./leadSheet";
+import { cueText, singerLabel } from "./lyrics";
+import type { Asset, Job, Project } from "./types";
 import Waveform from "./Waveform";
 
 type Segment = SongHarmony["segments"][number];
@@ -45,6 +47,10 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
   const [assetId, setAssetId] = useState(initialAssetId || songs[0]?.id || "");
   const [result, setResult] = useState<Result>();
   const [analysis, setAnalysis] = useState<SongHarmony>();
+  const [lyricProject, setLyricProject] = useState<Project>();
+  const [scoreBpm, setScoreBpm] = useState("");
+  const [scoreBeats, setScoreBeats] = useState(4);
+  const [scoreOffset, setScoreOffset] = useState(0);
   const [source, setSource] = useState("auto");
   const [busy, setBusy] = useState(false);
   const [jobId, setJobId] = useState("");
@@ -97,9 +103,11 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
     setBusy(true); setError("");
     try {
       const value = await api<Result>(`/assets/${assetId}/harmony`);
+      const lyrics = asset?.kind === "project" ? await api<Project>(`/assets/${assetId}/project`) : undefined;
       if (request !== generation.current) return;
       if (value.revision !== result?.revision) restorePosition.current = position.current;
       setResult(value); setAnalysis(value.analysis || undefined); setSelected(0); setPage(0);
+      setLyricProject(lyrics);
       setStartDraft(String(value.analysis?.segments[0]?.start ?? "")); setEndDraft(String(value.analysis?.segments[0]?.end ?? ""));
       setJobId(value.job_id || ""); setLoop(false); setRevealed(false); setAnswerMessage(""); markDirty(false);
     } catch (cause) { if (request === generation.current) setError((cause as Error).message); }
@@ -107,7 +115,7 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
   };
   useEffect(() => {
     restorePosition.current = null; position.current = 0;
-    setResult(undefined); setAnalysis(undefined); setTime(0); setJobId(""); setMessage("");
+    setResult(undefined); setAnalysis(undefined); setLyricProject(undefined); setTime(0); setJobId(""); setMessage("");
     setPlaying(false); setLoop(false); setQuiz(false); setFollow(true); setSource("auto");
     if (assetId) void load();
     return () => { generation.current++; };
@@ -176,13 +184,15 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
     setFollow(false); setLoop(false);
     setAnalysis({ ...analysis, segments: analysis.segments.map((item, index) => index === selected ? { ...item, ...value, reviewed: true } : item) }); markDirty(true);
   };
-  const download = (blob: Blob, suffix: string) => {
+  const download = (blob: Blob, suffix: string, kind = "harmony") => {
     const url = URL.createObjectURL(blob), link = document.createElement("a");
-    link.href = url; link.download = `${asset?.title || "song"}-harmony.${suffix}`;
+    link.href = url; link.download = `${asset?.title || "song"}-${kind}.${suffix}`;
     document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   const audioUrl = `/api/assets/${encodeURIComponent(assetId)}/harmony/audio?${new URLSearchParams({ token: readToken(), revision: result?.revision || "" })}`;
   const visibleSegments = analysis?.segments.slice(page * 40, (page + 1) * 40) || [];
+  const visibleCue = lyricProject?.cues.find(cue => cue.start <= time && time < cue.end)
+    || lyricProject?.cues.find(cue => cue.start > time && cue.start - time < 3);
 
   return <section className="page-enter harmony-page song-harmony">
     <div className="section-heading"><div><Typography variant="h4">和声练习</Typography><Typography color="text.secondary">解析歌曲的和弦进行，沿时间轴查看、循环听辨和校正。</Typography></div><Button onClick={onCreate}>导入歌曲</Button></div>
@@ -219,6 +229,14 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
           if (loop && segment && audio.current) { audio.current.currentTime = segment.start; void audio.current.play().catch(() => setError("请点击播放继续循环。")); } else setPlaying(false);
         }} onError={() => setError("歌曲试听音轨无法读取，请检查素材并重新载入。")} />
         {asset && <Waveform assetId={assetId} time={time} onSeek={seek} source="harmony" revision={result?.revision} />}
+        {visibleCue && <div className="harmony-lyric-pair" aria-label="和弦与歌词同步视图">
+          <div className="harmony-lyric-chords">{analysis.segments.map((item, index) => item.start < visibleCue.end && item.end > visibleCue.start && chordLabel(item) !== "N" ?
+            <button key={index} style={{ left: `${Math.max(0, Math.min(95, (item.start - visibleCue.start) / (visibleCue.end - visibleCue.start) * 100))}%` }}
+              onClick={() => selectSegment(index)} aria-label={`跳转到 ${chordLabel(item)} 和弦`}>{concealed ? "?" : chordLabel(item)}</button> : null)}</div>
+          {visibleCue.singer_id && lyricProject && <div className="harmony-lyric-singer">{singerLabel(visibleCue, lyricProject)}</div>}
+          <div className="harmony-lyric-text">{cueText(visibleCue)}</div>
+        </div>}
+        {lyricProject && !lyricProject.cues.length && <Typography variant="body2" color="text.secondary">为工程添加歌词后，这里会显示和弦与歌词的同步视图。</Typography>}
         <Stack direction="row" sx={{ gap: 2, flexWrap: "wrap", alignItems: "center", mt: 1 }}><Typography>{formatTime(time)} / {formatTime(analysis.duration)}</Typography>
           <TextField select size="small" label="练习速度" value={rate} onChange={(event) => setRate(Number(event.target.value))} sx={{ minWidth: 110 }}>{[.5, .75, 1, 1.25].map((value) => <MenuItem key={value} value={value}>{value}×</MenuItem>)}</TextField>
           <FormControlLabel label="跟随播放" control={<Checkbox disabled={timingDraft} checked={follow} onChange={(_, value) => { setFollow(value); if (value) setLoop(false); }} />} /><FormControlLabel label="隐藏答案听辨" control={<Checkbox disabled={timingDraft} checked={quiz} onChange={(_, value) => setQuiz(value)} />} />
@@ -261,8 +279,15 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
         <Button variant="contained" disabled={pending || timingDraft || result?.source_changed} onClick={async () => { setBusy(true); setError(""); const request = generation.current; try { const saved = await api<Result>(`/assets/${assetId}/harmony`, { method: "PUT", body: JSON.stringify({ revision: result?.revision, analysis }) }); if (request === generation.current) { if (saved.revision !== result?.revision) restorePosition.current = position.current; setResult(saved); setAnalysis(saved.analysis || undefined); markDirty(false); setMessage("和声校正已保存。"); } } catch (cause) { if (request === generation.current) setError((cause as Error).message); } finally { if (request === generation.current) setBusy(false); } }}>保存校正</Button>
         <Button disabled={pending || timingDraft} onClick={() => { try { download(new Blob([songHarmonyMidi(analysis.segments, analysis.duration)], { type: "audio/midi" }), "mid"); } catch (cause) { setError((cause as Error).message); } }}>导出歌曲和弦 MIDI</Button>
         <Button disabled={pending || timingDraft} onClick={() => download(new Blob([JSON.stringify(analysis, null, 2)], { type: "application/json" }), "json")}>导出分析 JSON</Button>
+        <TextField size="small" type="number" label="功能谱 BPM" value={scoreBpm} sx={{ width: 130 }} slotProps={{ htmlInput: { min: 40, max: 240 } }} onChange={event => setScoreBpm(event.target.value)} />
+        <TextField size="small" type="number" label="每小节拍数" value={scoreBeats} sx={{ width: 130 }} slotProps={{ htmlInput: { min: 2, max: 12 } }} onChange={event => setScoreBeats(Number(event.target.value))} />
+        <TextField size="small" type="number" label="首小节起点（秒）" value={scoreOffset} sx={{ width: 155 }} slotProps={{ htmlInput: { min: 0, step: .1 } }} onChange={event => setScoreOffset(Number(event.target.value))} />
+        <Button disabled={pending || timingDraft || !lyricProject?.cues.length} onClick={() => { try {
+          const bars = leadSheetBars(analysis, lyricProject!.cues, Number(scoreBpm), scoreBeats, scoreOffset, lyricProject!.singers);
+          download(new Blob([leadSheetSvg(bars)], { type: "image/svg+xml" }), "svg", "score");
+        } catch (cause) { setError((cause as Error).message); } }}>导出功能谱 SVG</Button>
         <Button disabled={pending} onClick={() => { if (!dirty.current || window.confirm("重新载入会放弃未保存的校正，继续吗？")) void load(); }}>重新载入</Button>
-      </Stack><Typography variant="caption" color="text.secondary">MIDI 保留每段的实际起止时间与空白段，便于导入 DAW 对照原曲。自动解析适合作为听审起点，转位、密集配器、转调和扩展和弦可能需要校正。</Typography></div>
+      </Stack><Typography variant="caption" color="text.secondary">功能谱按填写的 BPM、每小节拍数和起点划分小节；请按原曲核对节拍。MIDI 保留每段的实际起止时间与空白段，便于导入 DAW 对照原曲。</Typography></div>
     </>}
     {!analysis && !pending && result && <div className="panel harmony-empty"><Typography variant="h6">从这首歌的和声开始</Typography><Typography>点击“分析歌曲”生成和弦时间轴。已有伴奏可减少主唱旋律干扰；也可以直接分析原曲。</Typography></div>}
   </section>;

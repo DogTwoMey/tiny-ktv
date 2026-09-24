@@ -12,6 +12,9 @@ from .subtitles import ROLES, aligned_words, annotate, cue_text, load_project, s
 
 ALIGN_OPTIONS = {"original_split": True, "token_step": 400, "verbose": None, "vad": False,
                  "q_levels": 100, "k_size": 3, "remove_instant_words": False}
+# NOTE: Bound the extra per-line pass so long songs never trigger another full-song inference.
+CHARACTER_REFINE_LIMIT = 64
+CHARACTER_REFINE_SECONDS = 360
 
 
 def timing_quality(words):
@@ -27,6 +30,73 @@ def timing_quality(words):
                  or max(lengths) > gap_limit
                  or any(b["start"] - a["end"] > gap_limit for a, b in zip(words, words[1:])))
     return {"uncertain": bool(uncertain), "probability": round(float(probability), 3)}
+
+
+def character_timing_ready(text, source_words):
+    """Check that every Chinese character has its own acoustic interval."""
+    if not any("\u3400" <= char <= "\u9fff" for char in text):
+        return True
+    return bool(source_words) and all(sum(char.isalnum() for char in word.get("word", "")) <= 1
+                                      for word in source_words)
+
+
+def refine_character_segments(model, source, segments, language):
+    """Try short, bounded Chinese character alignment using the loaded model."""
+    if language != "zh" or not hasattr(model, "align"):
+        return segments, 0
+    import whisper
+    audio, attempted, refined, seconds = None, 0, 0, 0
+    for segment in segments:
+        text = segment.get("text", "").strip()
+        if not any("\u3400" <= char <= "\u9fff" for char in text):
+            continue
+        units = [char for char in text if not char.isspace()]
+        start, end = float(segment["start"]), float(segment["end"])
+        length = end - start
+        cue = {"start": start, "end": end, "tokens": [{"text": text, "ruby": ""}]}
+        current = segment.get("words", [])
+        if (character_timing_ready(text, current) and not timing_quality(current)["uncertain"]
+                and aligned_words(cue, current)):
+            continue
+        if (not .02 <= length <= 12 or len(units) > 48 or attempted >= CHARACTER_REFINE_LIMIT
+                or seconds + length > CHARACTER_REFINE_SECONDS):
+            continue
+        if audio is None:
+            audio = whisper.load_audio(str(source))
+        clip = audio[max(0, round(start * 16000)):round(end * 16000)]
+        if len(clip) < 320:
+            continue
+        attempted += 1
+        seconds += length
+        try:
+            aligned = model.align(clip, "\n".join(units), language=language,
+                                  **{**ALIGN_OPTIONS, "token_step": 100})
+        except (ValueError, RuntimeError):
+            continue
+        if aligned is None:
+            continue
+        words = [{**word, "start": round(float(word["start"]) + start, 3),
+                  "end": round(float(word["end"]) + start, 3)}
+                 for item in aligned.to_dict().get("segments", []) for word in item.get("words", [])]
+        if (not character_timing_ready(text, words) or timing_quality(words)["uncertain"]
+                or not aligned_words(cue, words)):
+            continue
+        segment["words"] = words
+        refined += 1
+    return segments, refined
+
+
+def alignment_model_cached(project):
+    """Check the selected alignment weight without starting a download."""
+    from .model_catalog import CATALOG, model_path
+    from .models import sha256
+    generator = project.get("generator")
+    name = project.get("transcription_model") or (generator.get("model", "turbo") if isinstance(generator, dict) else "turbo")
+    if name not in ("small", "turbo", "large-v3"):
+        return False
+    filename, _, size, digest = CATALOG[name]["files"][0]
+    path = model_path(filename)
+    return path.is_file() and path.stat().st_size == size and sha256(path) == digest
 
 
 def repair_trailing_outliers(model, source, segments, language):
@@ -103,18 +173,33 @@ def apply_alignment(project, segments):
         cue.pop("words", None)
         cue.pop("word_timing_source", None)
         cue.update(reviewed=False, alignment=timing_quality(segment.get("words", [])))
+        if project["language"] == "zh" and not character_timing_ready(cue_text(cue), segment.get("words", [])):
+            cue["alignment"]["word_detail"] = "unavailable"
+        acoustic = [word for word in segment.get("words", []) if any(char.isalnum() for char in word["word"])]
+        characters = sum(char.isalnum() for char in cue_text(cue))
+        length = end - start
+        # NOTE: A low-confidence word span must not anchor neighboring lyric lines.
+        credible = (not acoustic or cue["alignment"]["probability"] >= .35)
+        if project["language"] == "zh":
+            credible = credible and max(.18, .06 * characters) <= length <= max(10, 1.2 * characters)
         # NOTE: Reserve space for unlocated lines between acoustic anchors.
-        if (end - start >= .02 - 1e-6 and start >= boundary + .02 * (index - previous - 1)
+        if (credible and length >= .02 - 1e-6 and start >= boundary + .02 * (index - previous - 1)
                 and end <= project["duration"] - .02 * (len(segments) - index - 1)):
             cue.update(start=start, end=end)
             if not cue["alignment"]["uncertain"]:
                 words = aligned_words(cue, segment.get("words", []))
-                if words:
+                if words and "word_detail" not in cue["alignment"]:
                     cue["words"] = words
                     cue["word_timing_source"] = "aligned"
+                elif project["language"] == "zh":
+                    cue["alignment"]["word_detail"] = "unavailable"
             anchors.append((index, end))
         else:
             cue["alignment"].update(uncertain=True, estimated=True)
+            if project["language"] == "zh":
+                cue["alignment"]["word_detail"] = "unavailable"
+        if project["language"] == "zh" and "words" not in cue:
+            cue["alignment"]["word_detail"] = "unavailable"
     anchors.append((len(segments), project["duration"]))
     for (left, start), (right, _) in zip(anchors, anchors[1:]):
         end = result["cues"][right]["start"] if right < len(segments) else project["duration"]
@@ -169,11 +254,13 @@ def align_audio(source, project_path, target):
     started = time.perf_counter()
     segments, step = align_with_retry(model, source, project)
     segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
+    segments, refined = refine_character_segments(model, source, segments, project["language"])
     result = apply_alignment(project, segments)
     result["alignment"] = {"method": "stable-ts", "version": stable_whisper.__version__, "model": model_name,
                            "model_sha256": digest, "device": device.type, "fallback_reason": fallback,
                            "token_step": step, "q_levels": 100, "k_size": 3,
                            "tail_repairs": repairs,
+                           "character_refined": refined,
                            "seconds": round(time.perf_counter() - started, 3)}
     save_project(target, result)
 
@@ -256,7 +343,8 @@ def alignment_source(project, folder, role):
     raise ValueError("缺少可用于对齐的原声或人声音轨，请恢复工程媒体")
 
 
-def align_project(project, folder, runner=None, progress=lambda text: None, *, indices=None, role=None):
+def align_project(project, folder, runner=None, progress=lambda text: None, *, indices=None, role=None,
+                  separate_source=True):
     """Align singer regions atomically while preserving every untouched cue."""
     validate(project)
     runner = runner or Runner()
@@ -282,7 +370,8 @@ def align_project(project, folder, runner=None, progress=lambda text: None, *, i
                     word.update(start=round(word["start"] - start, 6), end=round(word["end"] - start, 6))
             label = {"male": "男声", "female": "女声", "vocals": "完整人声", "source": "原声"}[source_kind]
             progress(f"对齐 {number + 1}/{len(regions)} · {label} · {start:.1f}–{end:.1f} 秒")
-            aligned = _align_region(draft, folder, runner, progress, source=source, separated=source_kind != "source")
+            aligned = _align_region(draft, folder, runner, progress, source=source,
+                                    separated=source_kind != "source" or not separate_source)
             runner.check()
             if len(aligned["cues"]) != len(region["indices"]):
                 raise ValueError("局部对齐返回行数不符，工程保留原有内容")
@@ -296,6 +385,12 @@ def align_project(project, folder, runner=None, progress=lambda text: None, *, i
             passes.append({**region, "source": source_kind, **aligned.get("alignment", {})})
         result["cues"].sort(key=lambda cue: cue["start"])
         result["alignment"] = {**(passes[-1] if passes else {}), "regions": passes}
+        if result.get("singer_mode") in ("gender", "voices"):
+            from .production import stem_paths
+            from .singers import identify_singers
+            paths = stem_paths(result, folder)
+            if "male" in paths and "female" in paths:
+                result = identify_singers(result, paths["male"], paths["female"], result["singer_mode"])
         validate(result)
     return result
 

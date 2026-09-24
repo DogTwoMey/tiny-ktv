@@ -34,6 +34,30 @@ def workspace(tmp_path):
         yield client, app.state.studio, asset["id"], path
 
 
+def test_queued_asset_job_exposes_identity_and_operation(workspace):
+    client, studio, identifier, _ = workspace
+    started, release = threading.Event(), threading.Event()
+
+    def blocker():
+        started.set()
+        release.wait(timeout=5)
+
+    studio.executor.submit(blocker)
+    assert started.wait(timeout=2)
+    try:
+        job = studio.submit("歌词对齐", lambda *_: studio.get("asset", identifier), identifier,
+                            {"operation": "align", "asset_id": identifier})
+        assert job["status"] == "queued"
+        assert job["asset_id"] == identifier
+        assert job["operation"] == "align"
+        state_job = next(item for item in client.get("/api/state").json()["jobs"] if item["id"] == job["id"])
+        assert state_job["asset_id"] == identifier
+        assert state_job["operation"] == "align"
+    finally:
+        release.set()
+        studio.executor.submit(lambda: None).result(timeout=5)
+
+
 def test_project_revision_and_edit_invalidation_are_atomic(workspace):
     client, studio, identifier, path = workspace
     endpoint = f"/api/assets/{identifier}/project"
@@ -56,6 +80,147 @@ def test_project_revision_and_edit_invalidation_are_atomic(workspace):
     assert not studio.busy_assets
 
 
+def test_cached_stems_identify_singers_and_save_display_name(workspace, monkeypatch):
+    import numpy as np
+    import soundfile as sf
+    client, studio, identifier, path = workspace
+    rate = 16000
+    time = np.arange(rate * 4) / rate
+    sf.write(path.parent / "male.wav", 0.08 * np.sin(2 * np.pi * 220 * time), rate)
+    sf.write(path.parent / "female.wav", np.zeros_like(time), rate)
+    project = load_project(path)
+    project["stems"] = {"male": "male.wav", "female": "female.wav"}
+    save_project(path, project)
+    monkeypatch.setattr(studio, "require_ai", lambda *_: pytest.fail("cached stems should not load AI"))
+    response = client.post(f"/api/assets/{identifier}/singers", json={"mode": "gender"})
+    assert response.status_code == 202
+    studio.executor.submit(lambda: None).result(timeout=5)
+    assert studio.get("job", response.json()["id"])["status"] == "completed"
+    identified = client.get(f"/api/assets/{identifier}/project").json()
+    assert identified["cues"][0]["singer_id"] == "male-1"
+    identified["singers"]["male-1"]["display_name"] = "主唱阿明"
+    assert client.put(f"/api/assets/{identifier}/project", json=identified).status_code == 200
+    assert load_project(path)["singers"]["male-1"]["display_name"] == "主唱阿明"
+
+
+@pytest.mark.parametrize("found,expected", [
+    ({"status": "lyrics_found", "text": "春风\n花开", "sources": [{"title": "来源", "url": "https://example.org"}]}, "春风"),
+    ({"status": "not_found", "text": "未找到", "sources": []}, None),
+])
+def test_online_lyrics_create_keeps_editable_project_without_local_asr(workspace, monkeypatch, found, expected):
+    from biliktv.preferences import JobRequest
+    client, studio, _, path = workspace
+    studio.put("upload", {"id": "online-test", "path": str(path.parent / "source.mp4"), "title": "【歌手】春风"})
+    def make_project(*_args, **_kwargs):
+        target = path.parent / "online.json"
+        save_project(target, sample_project())
+        return target
+    monkeypatch.setattr("biliktv.studio.make_ktv", make_project)
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    monkeypatch.setattr(studio, "require_ai", lambda *_: pytest.fail("在线歌词请求触发本地 AI 环境"))
+    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: False)
+    monkeypatch.setattr("biliktv.lyrics_api.load_config", lambda: {})
+    def search(_config, song, artist, check):
+        assert song == "春风" and artist == ""
+        check()
+        return found
+    monkeypatch.setattr("biliktv.lyrics_api.search_reference", search)
+    job = studio.generate(JobRequest(upload_id="online-test", mode="none", lyrics_source="online"))
+    studio.executor.submit(lambda: None).result(timeout=5)
+    result = studio.get("job", job["id"])
+    assert result["status"] == "completed"
+    created = studio.project(result["asset_id"])
+    if expected:
+        assert created["reference"]["text"] == "春风\n花开"
+        assert created["cues"][0]["tokens"][0]["text"] == expected
+        assert created["cues"][0]["alignment"] == {"uncertain": True, "estimated": True, "probability": 0}
+    else:
+        assert created["lyrics_search"]["status"] == "not_found"
+        assert created["cues"] == sample_project()["cues"]
+
+
+def test_online_lyrics_auto_aligns_with_cached_model_without_local_transcription(workspace, monkeypatch):
+    from biliktv.preferences import JobRequest
+    client, studio, _, path = workspace
+    studio.put("upload", {"id": "online-aligned", "path": str(path.parent / "source.mp4"), "title": "春风"})
+    target = path.parent / "online-aligned.json"
+    monkeypatch.setattr("biliktv.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
+    monkeypatch.setattr("biliktv.lyrics_api.load_config", lambda: {})
+    monkeypatch.setattr("biliktv.lyrics_api.search_reference", lambda *_args, **_kwargs: {"status": "lyrics_found", "text": "春风\n花开", "sources": [{"title": "来源", "url": "https://example.org"}]})
+    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: True)
+    monkeypatch.setattr(studio, "ai_dependencies", lambda: {"alignment": True})
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    def align(project, _folder, _runner, _progress, *, separate_source):
+        assert separate_source is False
+        assert all(cue["alignment"]["estimated"] for cue in project["cues"])
+        result = copy.deepcopy(project)
+        for cue, start, end in zip(result["cues"], (1, 2), (2, 3)):
+            cue.update(start=start, end=end, alignment={"uncertain": False, "probability": .9})
+        return result
+    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    job = studio.generate(JobRequest(upload_id="online-aligned", mode="none", lyrics_source="online"))
+    studio.executor.submit(lambda: None).result(timeout=5)
+    assert studio.get("job", job["id"])["status"] == "completed"
+    created = studio.project(studio.get("job", job["id"])["asset_id"])
+    assert [(cue["start"], cue["end"]) for cue in created["cues"]] == [(1, 2), (2, 3)]
+
+
+def test_cached_only_alignment_rejects_missing_model_before_queue(workspace, monkeypatch):
+    client, studio, identifier, _ = workspace
+    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: False)
+    before = len(studio.records("job"))
+    response = client.post(f"/api/assets/{identifier}/align", json={"cached_only": True})
+    assert response.status_code == 400
+    assert "缓存" in response.json()["detail"]
+    assert len(studio.records("job")) == before
+
+
+def test_cached_only_alignment_uses_original_audio_after_plain_text_import(workspace, monkeypatch):
+    client, studio, identifier, path = workspace
+    project = load_project(path)
+    project.update(separation_mode="none", stems={})
+    save_project(path, project)
+    (path.parent / "review.wav").write_bytes(b"audio fixture")
+    imported = client.post(f"/api/assets/{identifier}/lyrics", json={"text": "春雨"})
+    assert imported.status_code == 200
+    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: True)
+    monkeypatch.setattr(studio, "require_ai", lambda *_: None)
+    seen = []
+    def align(project, _folder, _runner, _progress, **options):
+        assert project["separation_mode"] == "none"
+        assert project["cues"][0]["tokens"][0]["text"] == "春雨"
+        seen.append(options)
+        return project
+    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    response = client.post(f"/api/assets/{identifier}/align", json={"cached_only": True})
+    assert response.status_code == 202
+    studio.executor.submit(lambda: None).result(timeout=5)
+    assert studio.get("job", response.json()["id"])["status"] == "completed"
+    assert seen == [{"separate_source": False}]
+
+
+def test_import_preserves_pending_alignment_marker(workspace):
+    client, _, identifier, path = workspace
+    project = load_project(path)
+    project["cues"][0]["alignment"] = {"uncertain": True, "estimated": True, "probability": 0}
+    save_project(path, project)
+    response = client.post(f"/api/assets/{identifier}/lyrics", json={"text": "春雨"})
+    assert response.status_code == 200
+    assert response.json()["cues"][0]["alignment"] == {"uncertain": True, "estimated": True, "probability": 0}
+
+
+def test_manual_timing_change_clears_provisional_alignment_marker(workspace):
+    client, _, identifier, path = workspace
+    project = load_project(path)
+    project["cues"][0]["alignment"] = {"uncertain": True, "estimated": True, "probability": 0}
+    save_project(path, project)
+    draft = client.get(f"/api/assets/{identifier}/project").json()
+    draft["cues"][0].update(start=.6, end=3.6)
+    response = client.put(f"/api/assets/{identifier}/project", json=draft)
+    assert response.status_code == 200
+    assert "alignment" not in response.json()["cues"][0]
+
+
 @pytest.mark.parametrize("cues", [None, {}, [None], [{}], ["bad"], [{"start": 1, "end": 2, "tokens": None}]])
 def test_malformed_cues_reject_before_backup_or_file_mutation(workspace, cues):
     client, _, identifier, path = workspace
@@ -69,7 +234,7 @@ def test_malformed_cues_reject_before_backup_or_file_mutation(workspace, cues):
 
 
 def test_invalid_words_media_and_export_leave_original_intact(workspace):
-    client, _, identifier, path = workspace
+    client, studio, identifier, path = workspace
     endpoint = f"/api/assets/{identifier}/project"
     original = path.read_bytes()
     draft = client.get(endpoint).json()
@@ -83,8 +248,10 @@ def test_invalid_words_media_and_export_leave_original_intact(workspace):
     assert not path.with_suffix(".backup.json").exists()
     draft["cues"][0]["reviewed"] = False
     assert client.put(endpoint, json=draft).status_code == 200
-    assert client.post(f"/api/assets/{identifier}/export").status_code == 400
-    assert client.get("/api/state").json()["jobs"] == []
+    saved = path.read_bytes()
+    assert client.post(f"/api/assets/{identifier}/export").status_code == 202
+    studio.executor.submit(lambda: None).result(timeout=5)
+    assert path.read_bytes() == saved
 
 
 def test_inserted_and_deleted_lines_preserve_unchanged_acoustic_timing(workspace):
@@ -223,6 +390,10 @@ def test_imported_lyric_candidate_keeps_bounded_source_metadata(workspace):
     before = studio.project(identifier)["revision"]
     assert client.post(f"/api/assets/{identifier}/lyrics", json={"text": "春风", "reference": {"sources": None}}).status_code == 400
     assert studio.project(identifier)["revision"] == before
+    trusted = client.post(f"/api/assets/{identifier}/lyrics", json={"text": "春风", "reference": reference, "trust_master": True})
+    assert trusted.status_code == 200
+    assert trusted.json()["reference"]["reviewed"] is True
+    assert all(cue["reviewed"] for cue in trusted.json()["cues"])
 
 
 def test_alignment_scope_is_forwarded_and_persisted_for_retry(workspace, monkeypatch):
@@ -428,7 +599,7 @@ def test_alignment_job_locks_project_and_saves_recovery_revision(workspace, monk
     finally:
         release.set()
         studio.executor.submit(lambda: None).result(timeout=5)
-    assert studio.get("job", job.json()["id"])["status"] == "review"
+    assert studio.get("job", job.json()["id"])["status"] == "completed"
     assert path.with_suffix(".backup.json").read_bytes() == before
     assert "revision" not in load_project(path)
     assert load_project(path)["cues"][0]["words"] == sample_project()["cues"][0]["words"]

@@ -14,12 +14,18 @@ export interface Cue {
   tokens: Token[];
   words?: Word[];
   role?: LyricRole;
+  singer_id?: string;
+  role_source?: "auto" | "manual";
+  role_score?: number;
+  singer_score?: number;
   word_timing_source?: "manual" | "aligned";
   reviewed: boolean;
   [key: string]: unknown;
 }
 export interface LyricStyle {
   mode: "static" | "sweep" | "karaoke";
+  layout?: "center" | "ktv";
+  show_chords?: boolean;
   font_size: number;
   color: string;
   bottom: number;
@@ -35,9 +41,13 @@ export interface Project {
   language: string;
   video: string;
   audio: string;
+  separation_mode?: "all" | "none" | "male" | "female";
   duration: number;
   key: number;
   cues: Cue[];
+  singers?: Record<string, { display_name: string; color?: string }>;
+  role_colors?: Partial<Record<LyricRole, string>>;
+  singer_mode?: "off" | "gender" | "voices";
   subtitle_style?: LyricStyle;
   [key: string]: unknown;
 }
@@ -45,9 +55,10 @@ export interface Settings {
   theme: "dark" | "light" | "system";
   default_mode: "all" | "none" | "male" | "female";
   default_key: number;
-  lyrics_source: "transcribe" | "import" | "none";
+  lyrics_source: "online" | "transcribe" | "import" | "none";
   language: "auto" | "zh" | "ja" | "en" | "ko" | "fr" | "es" | "de" | "ru" | "it" | "pt" | "th";
   model: "turbo" | "small" | "large-v3";
+  singer_mode: "off" | "gender" | "voices";
   lyric_font_size: number;
   lyric_color: string;
   lyric_offset: number;
@@ -57,6 +68,7 @@ export interface Settings {
 }
 export interface Job {
   retryable?: boolean;
+  operation?: string;
   id: string;
   title: string;
   status:
@@ -89,14 +101,16 @@ export interface Resolved {
 export interface CastDevice {
   id: string;
   name: string;
+  address?: string;
 }
 export const defaults: Settings = {
   theme: "light",
   default_mode: "all",
   default_key: 0,
-  lyrics_source: "transcribe",
+  lyrics_source: "online",
   language: "auto",
   model: "turbo",
+  singer_mode: "gender",
   lyric_font_size: 48,
   lyric_color: "#8FB6C6",
   lyric_offset: 0,

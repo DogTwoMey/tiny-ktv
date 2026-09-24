@@ -71,8 +71,7 @@ def test_partial_alignment_preserves_lyrics_and_valid_anchors():
     assert [(c["start"], c["end"]) for c in result["cues"]] == [(0, 3), (3, 5), (5, 8), (8, 10), (10, 15)]
     assert [bool(c["alignment"].get("estimated")) for c in result["cues"]] == [True, False, True, False, True]
     assert "时间待打点" in cue_warning(result["cues"][2])
-    with pytest.raises(ValueError, match="审核"):
-        validate(result, reviewed=True)
+    validate(result, reviewed=True)
 
 
 @pytest.mark.parametrize("timings", [[(0, 0), (0, 0)], [(2, 4), (3, 5)], [(14, 20), (20, 20)]])
@@ -175,6 +174,37 @@ def test_local_alignment_uses_singer_stem_and_leaves_other_lyrics_unchanged(tmp_
     assert result["cues"][1]["words"][0]["end"] == 6.7
     assert result["cues"][0] == before["cues"][0] and result["cues"][2] == before["cues"][2]
     assert data == before
+
+
+def test_alignment_reclassifies_auto_singers_at_new_lyric_times(tmp_path, monkeypatch):
+    import numpy as np
+    import soundfile as sf
+    from biliktv import alignment
+    data = reference_project(project(), "晨光\n春风")
+    data["duration"] = 10
+    for cue, start in zip(data["cues"], (0, 2)):
+        cue.update(start=start, end=start + 2, role="lead", role_source="auto")
+    data.update(singer_mode="gender", stems={"vocals": "vocals.wav", "male": "male.wav", "female": "female.wav"})
+    (tmp_path / "vocals.wav").touch()
+    rate = 16000
+    male = np.zeros(rate * 10)
+    female = np.zeros(rate * 10)
+    for signal, start in ((male, 4), (female, 6)):
+        time = np.arange(rate * 2) / rate
+        signal[start * rate:(start + 2) * rate] = .1 * np.sin(2 * np.pi * 220 * time)
+    sf.write(tmp_path / "male.wav", male, rate)
+    sf.write(tmp_path / "female.wav", female, rate)
+    class Runner:
+        def check(self): pass
+    def align_region(draft, folder, runner, progress, *, source, separated):
+        assert source.name == "vocals.wav" and separated
+        for cue, start in zip(draft["cues"], (4, 6)):
+            cue.update(start=start, end=start + 2)
+        return draft
+    monkeypatch.setattr(alignment, "_align_region", align_region)
+    result = alignment.align_project(data, tmp_path, Runner())
+    assert [cue["role"] for cue in result["cues"]] == ["male", "female"]
+    assert [cue["singer_id"] for cue in result["cues"]] == ["male-1", "female-1"]
 
 
 def test_alignment_regions_split_around_untouched_lyrics_and_support_overlap():

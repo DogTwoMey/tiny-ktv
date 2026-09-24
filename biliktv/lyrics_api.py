@@ -19,6 +19,7 @@ PROVIDERS = {
     "Gemini": ("gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta"),
     "DeepSeek": ("deepseek-chat", "https://api.deepseek.com/chat/completions"),
 }
+MAX_QWEN_WIRE_BYTES = 64_000_000
 USER_CONFIG_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "BiliKTV" / "lyrics-api.dat"
 CONFIG_PATH = USER_CONFIG_PATH if PACKAGED else ROOT / ".local" / "lyrics-api.dat"
 _WINDOWS = os.name == 'nt'
@@ -94,29 +95,75 @@ def save_config(config, path=None):
 
 
 def qwen_stream_result(data):
-    """Merge incremental DashScope text and sources, rejecting incomplete streams."""
-    text, sources, finished = [], {}, False
-    for event in data.decode("utf-8").replace("\r\n", "\n").split("\n\n"):
-        body = "\n".join(line[5:].lstrip() for line in event.splitlines() if line.startswith("data:"))
+    """Merge bounded incremental DashScope events without retaining the whole stream."""
+    max_event, max_text, max_sources = 1_000_000, 200_000, 64
+    chunks = (data,) if isinstance(data, (bytes, bytearray)) else data
+    text, sources, finished, text_length = [], {}, False, 0
+    pending, parts, event_size, wire_size = bytearray(), [], 0, 0
+
+    def consume():
+        nonlocal finished, text_length
+        if not parts:
+            return
+        body = b"\n".join(parts).decode("utf-8")
+        parts.clear()
         if not body or body == "[DONE]":
-            continue
+            return
         item = json.loads(body)
         if item.get("code"):
             raise RuntimeError("Qwen 流式请求失败，请检查模型、地址和额度")
         output = item.get("output", {})
-        for source in source_list(output.get("search_info", {}).get("search_results", [])):
-            sources[source["url"]] = source
+        reported = output.get("search_info", {}).get("search_results", [])
+        for source in source_list(reported[:max_sources] if isinstance(reported, list) else []):
+            if len(source["url"]) > 4096 or len(source["title"]) > 1000:
+                continue
+            if source["url"] in sources or len(sources) < max_sources:
+                sources[source["url"]] = source
         for choice in output.get("choices", []):
             content = choice.get("message", {}).get("content", [])
             if isinstance(content, str):
                 content = [{"text": content}]
             for part in content if isinstance(content, list) else []:
                 if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    text.append(part["text"])
+                    piece = part["text"]
+                    text_length += len(piece)
+                    if text_length > max_text:
+                        raise RuntimeError("歌词服务返回的正文过长")
+                    text.append(piece)
             if choice.get("finish_reason") == "stop":
                 finished = True
             elif choice.get("finish_reason") not in (None, "null", ""):
                 raise RuntimeError("Qwen 返回内容被截断或终止，请重试")
+
+    for chunk in chunks:
+        wire_size += len(chunk)
+        if wire_size > MAX_QWEN_WIRE_BYTES:
+            raise RuntimeError("歌词服务返回的数据过大")
+        pending.extend(chunk)
+        while (end := pending.find(b"\n")) >= 0:
+            line = bytes(pending[:end]).rstrip(b"\r")
+            del pending[:end + 1]
+            event_size += len(line) + 1
+            if event_size > max_event:
+                raise RuntimeError("歌词服务返回的单个事件过大")
+            if not line:
+                consume()
+                event_size = 0
+            elif line.startswith(b"data:"):
+                parts.append(line[5:].lstrip())
+            if finished:
+                break
+        if finished:
+            break
+        if event_size + len(pending) > max_event:
+            raise RuntimeError("歌词服务返回的单个事件过大")
+    if not finished:
+        if pending:
+            if event_size + len(pending) > max_event:
+                raise RuntimeError("歌词服务返回的单个事件过大")
+            if pending.rstrip(b"\r").startswith(b"data:"):
+                parts.append(bytes(pending.rstrip(b"\r")[5:]).lstrip())
+        consume()
     if not finished:
         raise RuntimeError("Qwen 流式响应未完整结束，请重试")
     return {"output": {"choices": [{"message": {"content": "".join(text)}}],
@@ -137,12 +184,14 @@ def post(endpoint, token, payload, gemini=False, qwen_stream=False):
         with requests.post(endpoint, headers=header, json=payload, timeout=(10, 90), allow_redirects=False, stream=True) as response:
             if response.status_code != 200:
                 raise RuntimeError(f"歌词服务请求失败（HTTP {response.status_code}），请检查 key、模型、地址和额度")
+            if qwen_stream:
+                return qwen_stream_result(response.iter_content(65536))
             data = bytearray()
             for block in response.iter_content(65536):
                 data.extend(block)
                 if len(data) > 2_000_000:
                     raise RuntimeError("歌词服务返回的数据过大")
-            return qwen_stream_result(data) if qwen_stream else json.loads(data)
+            return json.loads(data)
     except (requests.RequestException, ValueError):
         raise RuntimeError("歌词服务连接失败或返回格式无效，请检查网络及 API 配置") from None
 

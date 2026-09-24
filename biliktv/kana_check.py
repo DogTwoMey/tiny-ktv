@@ -8,31 +8,18 @@ import sys
 import tempfile
 import unicodedata
 
-from .runtime import DATA_ROOT, MODEL_ROOT, PACKAGED, ROOT, Runner, media_environment, separator_command
+from .runtime import PACKAGED, ROOT, Runner, media_environment, separator_command
+from .model_catalog import KANA_MODEL_ID as MODEL_ID, KANA_REVISION as MODEL_REVISION
+from .model_catalog import KANA_FILES as MODEL_FILES, model_path, prepare
 
-MODEL_ID = "sakasegawa/japanese-wav2vec2-large-hiragana-ctc"
-MODEL_REVISION = "d30d246cd24a225821d03d183de7bb2e769e18df"
 # NOTE: Checkpoint label order from nyosegawa/hiragana-asr; index 0 is CTC blank.
 KANA = " あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽぁぃぅぇぉっゃゅょゎー"
-MODEL_FILES = {
-    "best-medium-ep5-inference.pt": (MODEL_ID, MODEL_REVISION, 631542555,
-        "1c8d97f2c01560da21df4095cea800f0b6f12dd1269c8e2233e6db659b502e14"),
-    "config.json": ("reazon-research/japanese-wav2vec2-large", "55969d3700533972fcc4ff0e3747f0bc3c21e4c1", 2044,
-        "d629fa61c03867a32667073d781b6ef1cd3fb08afe667affdfa8fc92ed330792"),
-    "preprocessor_config.json": ("reazon-research/japanese-wav2vec2-large", "55969d3700533972fcc4ff0e3747f0bc3c21e4c1", 214,
-        "60ca5a31e13f69ee2fbf147504c8676db5f6398fd7a6b12294341dff838edfcf"),
-}
 
 
 def prepare_model():
     """Download pinned, verified model files or reuse the bundled offline copy."""
-    from .models import ensure_file
-    bundled = MODEL_ROOT / "kana-asr"
-    folder = bundled if bundled.is_dir() or not PACKAGED else DATA_ROOT / ".models/kana-asr"
-    folder.mkdir(parents=True, exist_ok=True)
-    for name, (repo, revision, size, digest) in MODEL_FILES.items():
-        ensure_file(folder / name, f"https://huggingface.co/{repo}/resolve/{revision}/{name}", size, digest)
-    return folder
+    prepare('kana')
+    return model_path('kana-asr/best-medium-ep5-inference.pt').parent
 
 
 def normalize_kana(text):
@@ -160,7 +147,10 @@ def check_project(project, folder, runner=None, progress=lambda text: None):
             progress("正在分离原声中的人声，用于假名校对…")
             runner.run(separator_command(source, work, "all"), env=media_environment())
             source = work / "vocals.wav"
-        progress("正在音频假名校对；首次使用会下载约 632 MB 模型，可随时取消…")
+        from .model_catalog import CATALOG, model_path
+        cached = all(model_path(name).is_file() and model_path(name).stat().st_size == size
+                     for name, _, size, _ in CATALOG["kana"]["files"])
+        progress("正在音频假名校对…" if cached else "正在准备假名校对模型…")
         audio, request, result = work / "audio.wav", work / "request.json", work / "result.json"
         runner.ffmpeg("-i", source, "-ar", "16000", "-ac", "1", audio)
         save_project(request, project)

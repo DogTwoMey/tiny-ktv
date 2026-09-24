@@ -183,7 +183,7 @@ class Studio:
             result["revision"] = hashlib.sha256(path.read_bytes()).hexdigest()
             return result
 
-    def save(self, identifier, project):
+    def save(self, identifier, project, *, keep_estimated=False):
         """Save only the current revision, preserving immutable media references."""
         with self.lock:
             if self.asset_busy(identifier):
@@ -219,7 +219,10 @@ class Studio:
                         cue.pop("alignment", None)
                         cue["reviewed"] = False
                 else:
+                    provisional = cue.get("alignment") if keep_estimated and (cue.get("alignment") or {}).get("estimated") else None
                     invalidate_word_timing(cue, original)
+                    if provisional and "alignment" not in cue:
+                        cue["alignment"] = provisional
                 if original and (cue.get("words") != original.get("words") or cue.get("role", "lead") != original.get("role", "lead")):
                     cue["reviewed"] = False
             validate(updated)
@@ -261,6 +264,18 @@ class Studio:
             raise ValueError("播放资源尚未生成或已被移动")
         return path
 
+    def track_audio(self, identifier, track_id):
+        """Resolve an available project stem for authenticated playback."""
+        from .production import STEM_LABELS, stem_paths
+        if track_id not in STEM_LABELS:
+            raise ValueError("未知音轨")
+        project = self.project(identifier)
+        folder = Path(self.get("asset", identifier)["path"]).parent
+        path = stem_paths(project, folder).get(track_id)
+        if path is None:
+            raise ValueError("所选音轨尚未生成")
+        return path
+
     def preview(self, path, runner):
         """Create a browser-compatible preview with the processed accompaniment."""
         project = load_project(path)
@@ -284,6 +299,10 @@ class Studio:
             identifier = uuid.uuid4().hex
             job = {"id": identifier, "title": title[:200], "status": "queued", "stage": "等待处理",
                    "created_at": time.time(), "retryable": recipe is not None}
+            if asset_id:
+                job["asset_id"] = asset_id
+            if recipe:
+                job["operation"] = recipe["operation"]
             if recipe is not None:
                 self.put("recipe", {"id": identifier, **recipe})
             self.put("job", job)
@@ -305,9 +324,8 @@ class Studio:
                         self.put("job", job)
                     asset = action(runner, progress, identifier)
                     runner.check()
-                    needs_review = asset["kind"] == "project" and any(not cue.get("reviewed") for cue in self.project(asset["id"])["cues"])
-                    job.update(status="review" if needs_review else "completed",
-                               stage="等待歌词审核" if needs_review else "工程已就绪" if asset["kind"] == "project" else "已完成", asset_id=asset["id"])
+                    job.update(status="completed", stage="工程已就绪" if asset["kind"] == "project" else "已完成",
+                               asset_id=asset["id"])
                 except Cancelled:
                     job.update(status="cancelled", stage="已取消")
                 except (ValueError, Conflict) as error:
@@ -349,7 +367,8 @@ class Studio:
             runner.check()
             options = None if request.lyrics_source == "none" else {
                 "source": request.lyrics_source, "model": request.model,
-                "language": None if request.language == "auto" else request.language}
+                "language": None if request.language == "auto" else request.language,
+                "singer_mode": request.singer_mode}
             path = make_ktv(bridge, link, request.page, request.mode, request.key, self.output, progress,
                             runner, local_video=upload["path"] if upload else None,
                             subtitle_options=options, compatible=True, keep_project=True,
@@ -363,6 +382,49 @@ class Studio:
                     "color": preferences["lyric_color"], "bottom": 110,
                     "next_line": preferences["show_next_line"], "countdown": True}
                 save_project(path, project)
+                if request.lyrics_source == "online":
+                    from .lyrics_api import load_config, search_reference
+                    import re
+                    progress("正在搜索歌词…")
+                    try:
+                        title = re.sub(r"^(?:[【\[].+?[】\]]\s*)+", "", project["title"]).strip() or project["title"]
+                        title = re.sub(r"(?<=[^\x00-\x7f])\s+(?=[^\x00-\x7f])", "", title)
+                        found = search_reference(load_config(), title, "", check=runner.check)
+                        candidates = found.get("candidates", [])
+                        lyric = next((item.get("text", "") for item in candidates if item.get("status") == "lyrics_found"), "")
+                        if not lyric and found.get("status") == "lyrics_found" and found.get("sources"):
+                            lyric = found.get("text", "")
+                        if lyric.strip():
+                            from .subtitles import annotate
+                            lines = [line.strip() for line in lyric.splitlines() if line.strip()]
+                            duration = project["duration"] / len(lines)
+                            project["cues"] = [{"start": round(i * duration, 3), "end": round((i + 1) * duration, 3),
+                                                "tokens": annotate(line, project["language"]), "reviewed": False,
+                                                "alignment": {"uncertain": True, "estimated": True, "probability": 0}}
+                                               for i, line in enumerate(lines)]
+                            project["reference"] = {"text": lyric, "sources": found.get("sources", []),
+                                                    "status": "lyrics_found", "song": found.get("song", project["title"]),
+                                                    "provider": found.get("provider", "")}
+                            from .alignment import alignment_model_cached, align_project
+                            try:
+                                if alignment_model_cached(project) and self.ai_dependencies()["alignment"]:
+                                    progress("歌词已找到，正在与音轨对齐…")
+                                    project = align_project(project, path.parent, runner, progress, separate_source=False)
+                                    runner.check()
+                            except (RuntimeError, ValueError, OSError):
+                                runner.check()
+                                progress("声学对齐未完成，请在歌词时间轴中重新对齐")
+                            save_project(path, project)
+                            progress("歌词已找到，可在工程中试听校准时间轴")
+                        else:
+                            project["lyrics_search"] = {"status": "not_found", "message": "没有找到可用歌词，请查看相关来源或调整歌名后再搜索。"}
+                            project["reference"] = {"text": "", "sources": found.get("sources", []), "status": found.get("status", "not_found")}
+                            save_project(path, project)
+                    except (RuntimeError, ValueError) as error:
+                        runner.check()
+                        project = load_project(path)
+                        project["lyrics_search"] = {"status": "error", "message": str(error)[:300]}
+                        save_project(path, project)
                 progress("准备练唱预览…")
                 self.preview(path, runner)
             return self.register(path, upload["title"] if upload else None)
@@ -371,11 +433,11 @@ class Studio:
                            recipe={"operation": "generate", "request": request.model_dump()})
 
     def export(self, identifier):
-        """Export a reviewed snapshot while locking edits to that project."""
+        """Export the current saved lyric timeline while locking project edits."""
         from .subtitles import export_project
         with self.lock:
             project = self.project(identifier)
-            validate(project, reviewed=True)
+            validate(project)
             path = self.get("asset", identifier)["path"]
 
             def action(runner, progress, _):
@@ -388,17 +450,24 @@ class Studio:
 
     def align(self, identifier, options=None):
         """Align the saved lyric text and retain a recovery copy before replacement."""
-        from .alignment import align_project
+        from .alignment import align_project, alignment_model_cached
         options = options or {}
-        if not isinstance(options, dict) or set(options) - {"indices", "role"}:
+        if not isinstance(options, dict) or set(options) - {"indices", "role", "cached_only"} or type(options.get("cached_only", False)) is not bool:
             raise ValueError("歌词对齐选项无效")
         with self.lock:
             project = self.project(identifier)
+            if options.get("cached_only") and not alignment_model_cached(project):
+                raise ValueError("所选对齐模型尚未完整缓存，请先在本地模型中准备，或使用手动对齐")
             self.require_ai("alignment")
             path = Path(self.get("asset", identifier)["path"])
+            align_options = {key: value for key, value in options.items() if key != "cached_only"}
+            if options.get("cached_only"):
+                align_options["separate_source"] = False
 
             def action(runner, progress, _):
-                result = align_project(project, path.parent, runner, progress, **options)
+                if options.get("cached_only") and not alignment_model_cached(project):
+                    raise ValueError("所选对齐模型缓存已改变，请刷新本地模型状态后重试")
+                result = align_project(project, path.parent, runner, progress, **align_options)
                 runner.check()
                 with self.lock:
                     self.check_revision(identifier, project["revision"])
@@ -409,6 +478,65 @@ class Studio:
 
             return self.submit(project["title"] + " · 歌词对齐", action, identifier,
                                {"operation": "align", "asset_id": identifier, "options": options})
+
+    def identify_singers(self, identifier, mode="gender"):
+        """Identify lyric singers from saved stems, preparing gender stems when needed."""
+        from .production import stem_paths
+        from .runtime import media_environment, separator_command
+        from .singers import identify_singers
+        import tempfile
+        if mode not in ("gender", "voices"):
+            raise ValueError("演唱者识别方式无效")
+        with self.lock:
+            project = self.project(identifier)
+            if not project["cues"]:
+                raise ValueError("工程尚无可识别的歌词")
+            path = Path(self.get("asset", identifier)["path"])
+
+            def action(runner, progress, _):
+                folder = path.parent.resolve()
+                paths = stem_paths(project, folder)
+                destination = None
+                try:
+                    result = copy.deepcopy(project)
+                    if "male" not in paths or "female" not in paths:
+                        source = paths.get("source") or (paths.get("processed") if project.get("separation_mode") == "none" else None)
+                        if source is None:
+                            raise ValueError("工程缺少原声音轨，无法识别演唱者")
+                        self.require_ai("separation")
+                        with tempfile.TemporaryDirectory(prefix=".singer-stems-", dir=folder) as temporary:
+                            work = Path(temporary)
+                            progress("分离男声与女声音轨…")
+                            runner.run(separator_command(source, work, "roles",
+                                                         project.get("separation_quality", "standard")), env=media_environment())
+                            runner.check()
+                            destination = folder / ("stems-singers-" + uuid.uuid4().hex[:12])
+                            destination.mkdir()
+                            for name in ("male", "female"):
+                                source = work / (name + ".wav")
+                                if not source.is_file():
+                                    raise RuntimeError("分离器未生成男声与女声音轨")
+                                shutil.copy2(source, destination / source.name)
+                                result.setdefault("stems", {})[name] = (destination.relative_to(folder) / source.name).as_posix()
+                            paths = {**paths, "male": destination / "male.wav", "female": destination / "female.wav"}
+                    progress("判断每行演唱角色…" if mode == "gender" else "判断演唱角色并聚类音色…")
+                    result = identify_singers(result, paths["male"], paths["female"], mode)
+                    result["singer_mode"] = mode
+                    runner.check()
+                    result.pop("revision", None)
+                    validate(result)
+                    with self.lock:
+                        self.check_revision(identifier, project["revision"])
+                        shutil.copy2(path, path.with_suffix(".backup.json"))
+                        save_project(path, result)
+                    return self.get("asset", identifier)
+                except BaseException:
+                    if destination and destination.resolve().parent == folder and destination.name.startswith("stems-singers-"):
+                        shutil.rmtree(destination)
+                    raise
+
+            return self.submit(project["title"] + " · 演唱者识别", action, identifier,
+                               {"operation": "singers", "asset_id": identifier, "mode": mode})
 
     def retry(self, identifier):
         """Revalidate and enqueue the saved request of a failed or cancelled job."""
@@ -425,6 +553,8 @@ class Studio:
                 return self.export(recipe["asset_id"])
             if operation == "align":
                 return self.align(recipe["asset_id"], recipe.get("options"))
+            if operation == "singers":
+                return self.identify_singers(recipe["asset_id"], recipe.get("mode", "gender"))
             if operation == "produce":
                 return self.produce(recipe["asset_id"], recipe["request"])
             if operation == "separate":
@@ -783,7 +913,7 @@ class Studio:
             project = self.project(identifier)
             path = Path(self.get("asset", identifier)["path"])
             if request.get("burn_subtitles") and format == "video":
-                validate(project, reviewed=True)
+                validate(project)
             request = {"format": format, "mix": settings.model_dump(), "burn_subtitles": request.get("burn_subtitles", False)}
 
             def action(runner, progress, _):
@@ -938,15 +1068,49 @@ class Studio:
         self.put("waveform", {"id": cache_id, "value": value})
         return value
 
-    def import_lyrics(self, identifier, text, reference=None):
-        """Seed a manual lyric draft; estimated line times remain unreviewed."""
+    def track_waveform(self, identifier, track_id, bins=800):
+        """Return exact, bounded-memory peaks for an available project stem."""
+        import numpy as np
+        import soundfile as sf
+        if type(bins) is not int or not 256 <= bins <= 2048:
+            raise ValueError("波形采样数需要介于 256 与 2048")
+        path = self.track_audio(identifier, track_id)
+        stat = path.stat()
+        cache_id = f"{identifier}:track:{track_id}:{path}:{bins}:{stat.st_size}:{stat.st_mtime_ns}"
+        try:
+            return self.get("waveform", cache_id)["value"]
+        except KeyError:
+            pass
+        try:
+            with sf.SoundFile(path) as audio:
+                total, rate = len(audio), audio.samplerate
+                peaks = []
+                consumed = 0
+                for index in range(bins):
+                    end = (index + 1) * total // bins
+                    peak = 0.0
+                    while consumed < end:
+                        samples = audio.read(min(65536, end - consumed), dtype="float32", always_2d=True)
+                        peak = max(peak, float(np.max(np.abs(samples), initial=0)))
+                        consumed += len(samples)
+                    peaks.append(round(min(peak, 1.0), 4))
+        except (RuntimeError, OSError) as error:
+            raise ValueError("无法读取音轨波形") from error
+        value = {"duration": total / rate, "peaks": peaks}
+        self.put("waveform", {"id": cache_id, "value": value})
+        return value
+
+    def import_lyrics(self, identifier, text, reference=None, trust_master=False):
+        """Apply a lyric source to the editable timeline."""
         from .subtitles import annotate, replace_lyrics
         from .lyrics_api import source_list
         if not isinstance(text, str) or not 0 < len(text.strip()) <= 10000:
             raise ValueError("歌词需要包含文字，整首最多 10000 字")
         with self.lock:
             project = self.project(identifier)
-            metadata = {"text": text, "sources": [], "status": "lyrics_found", "reviewed": False}
+            provisional = bool(project["cues"]) and all(
+                (cue.get("alignment") or {}).get("estimated") for cue in project["cues"])
+            metadata = {"text": text, "sources": [], "status": "lyrics_found", "reviewed": trust_master}
             if reference is not None:
                 if not isinstance(reference, dict):
                     raise ValueError("歌词来源信息无效")
@@ -963,13 +1127,21 @@ class Studio:
             project["reference"] = metadata
             if project["cues"]:
                 project, _ = replace_lyrics(project, text)
+                if provisional:
+                    for cue in project["cues"]:
+                        cue["alignment"] = {"uncertain": True, "estimated": True, "probability": 0}
             else:
                 lines = [line.strip() for line in text.splitlines() if line.strip()]
                 duration = project["duration"] / len(lines)
                 project["cues"] = [{"start": round(i * duration, 3), "end": round((i + 1) * duration, 3),
-                                     "tokens": annotate(line, project["language"]), "reviewed": False}
+                                     "tokens": annotate(line, project["language"]), "reviewed": trust_master,
+                                     "alignment": {"uncertain": True, "estimated": True, "probability": 0}}
                                     for i, line in enumerate(lines)]
-            return self.save(identifier, project)
+            if trust_master:
+                for cue in project["cues"]:
+                    cue["reviewed"] = True
+            project.pop("lyrics_search", None)
+            return self.save(identifier, project, keep_estimated=True)
 
     def cancel(self, identifier):
         """Stop one queued/running job and its owned download subprocess."""

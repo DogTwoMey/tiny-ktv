@@ -27,7 +27,7 @@ def test_timing_edits_are_atomic():
     assert project == before
 
 
-def test_style_validation_and_reviewed_subtitle_formats(tmp_path):
+def test_style_validation_and_subtitle_formats(tmp_path):
     project = sample()
     for name, value in (("color", "bad\\override"), ("font_size", 500), ("next_line", "yes")):
         bad = copy.deepcopy(project)
@@ -46,19 +46,73 @@ def test_style_validation_and_reviewed_subtitle_formats(tmp_path):
         else:
             assert "[00:02.00]" in content
     project["cues"][0]["reviewed"] = False
-    with pytest.raises(ValueError, match="审核"):
-        export_text(project, tmp_path / "draft.srt")
+    export_text(project, tmp_path / "draft.srt")
+    assert "听见风声与回响" in (tmp_path / "draft.srt").read_text(encoding="utf-8-sig")
 
 
-def test_sweep_preview_progress_and_countdown():
+def test_ktv_layout_and_chord_caption_use_saved_harmony(tmp_path):
+    from biliktv.subtitles import layout, subtitle_style, write_ass
+    data = sample()
+    data["subtitle_style"].update(layout="ktv", show_chords=True)
+    data["harmony"] = {"analysis": {"segments": [{"start": 2, "end": 4, "root": 0, "quality": "maj"}]}}
+    cue = data["cues"][0]
+    style = subtitle_style(data)
+    left = layout(cue, language=data["language"], style={**style, "_side": "left"})[2][0][1]
+    right = layout(cue, language=data["language"], style={**style, "_side": "right"})[2][0][1]
+    assert left < right
+    path = tmp_path / "ktv.ass"
+    write_ass(data, path)
+    assert "\\1c&H9BE2FF&}C" in path.read_text(encoding="utf-8-sig")
+
+
+def test_ktv_upcoming_and_current_lines_alternate_sides(tmp_path):
+    import re
+    data = sample()
+    data["subtitle_style"].update(mode="static", layout="ktv", countdown=False)
+    data["cues"][0]["role"] = "male"
+    data["cues"][1]["role"] = "male"
+    target = tmp_path / "alternate.ass"
+    write_ass(data, target)
+    lines = target.read_text(encoding="utf-8-sig").splitlines()
+    first = next(line for line in lines if line.endswith("听见风声与回响") and ",0:00:02.00,0:00:04.00," in line)
+    upcoming = next(line for line in lines if line.endswith("下一句在这里") and ",0:00:02.00,0:00:05.00," in line)
+    second = next(line for line in lines if line.endswith("下一句在这里") and ",0:00:05.00,0:00:07.00," in line)
+    x = lambda line: float(re.search(r"\\pos\(([^,]+),", line).group(1))
+    assert x(first) < 640 < x(upcoming)
+    assert x(second) > 640
+    import numpy as np
+    frame = np.asarray(preview_scene(data, 3, full_frame=True))
+    background = np.asarray([23, 32, 45])
+    assert np.any(np.any(frame[:, :640] != background, axis=2))
+    assert np.any(np.any(frame[:, 640:] != background, axis=2))
+
+
+def test_ktv_preview_spans_current_line_but_not_long_gap(tmp_path):
+    import numpy as np
+    data = sample()
+    data["duration"] = 12
+    data["subtitle_style"].update(mode="static", layout="ktv", countdown=False)
+    data["cues"][1].update(start=9, end=11)
+    target = tmp_path / "preview.ass"
+    write_ass(data, target)
+    lines = target.read_text(encoding="utf-8-sig").splitlines()
+    early = [line for line in lines if line.endswith("下一句在这里") and ",0:00:02.00,0:00:04.00," in line]
+    late = [line for line in lines if line.endswith("下一句在这里") and ",0:00:06.00,0:00:09.00," in line]
+    assert early and late
+    background = np.asarray([23, 32, 45])
+    current = np.asarray(preview_scene(data, 2.5, full_frame=True))
+    assert np.any(np.any(current[:, 640:] != background, axis=2))
+    gap = np.asarray(preview_scene(data, 5, full_frame=True))
+    assert np.all(gap == background)
+
+
+def test_sweep_preview_progress_without_intro_countdown():
     import numpy as np
     project = sample()
     def gold(seconds):
         pixels = np.asarray(preview_scene(project, seconds))
         return int(((pixels[:, :, 0] > 200) & (pixels[:, :, 1] > 150) & (pixels[:, :, 2] < 140)).sum())
     assert gold(2.1) < gold(3) < gold(3.9)
-    assert gold(1) > 0
-    project["subtitle_style"]["countdown"] = False
     assert gold(1) == 0
 
 

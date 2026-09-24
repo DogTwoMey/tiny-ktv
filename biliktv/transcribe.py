@@ -3,26 +3,17 @@ import json
 import sys
 import time
 from pathlib import Path
-from .runtime import DATA_ROOT, MODEL_ROOT
+from .model_catalog import CATALOG, model_path, prepare
 from .subtitles import MODELS, aligned_words, annotate
 
 
 def prepare_model(model_name="turbo"):
     """Locate or download verified Whisper weights for inference and packaging."""
-    import whisper
-    from .models import ensure_file
     if model_name not in MODELS:
         raise ValueError("未知字幕模型")
-    # NOTE: Reuse the bounded, resumable downloader; upstream urllib has no timeout.
-    url = whisper._MODELS[model_name]
-    filename = url.rsplit("/", 1)[1]
-    size = {"turbo": 1617941637, "large-v3": 3087371615, "small": 483617219}[model_name]
-    bundled = MODEL_ROOT / "whisper" / filename
-    cache = DATA_ROOT / ".models/whisper"
-    cache.mkdir(parents=True, exist_ok=True)
-    target_model = bundled if bundled.is_file() and bundled.stat().st_size == size else cache / filename
-    ensure_file(target_model, url, size, url.split("/")[-2])
-    return target_model, url.split("/")[-2]
+    prepare(model_name)
+    name, _, _, digest = CATALOG[model_name]['files'][0]
+    return model_path(name), digest
 
 
 def transcribe(source, target, model_name="turbo", language=None):
@@ -30,7 +21,7 @@ def transcribe(source, target, model_name="turbo", language=None):
     import whisper
     import stable_whisper
     import soundfile as sf
-    from .alignment import timing_quality
+    from .alignment import character_timing_ready, refine_character_segments, timing_quality
     from .separate import select_device
     device, fallback = select_device()
     target_model, digest = prepare_model(model_name)
@@ -41,9 +32,10 @@ def transcribe(source, target, model_name="turbo", language=None):
                               word_timestamps=True, vad=False, q_levels=100, k_size=3,
                               regroup=False).to_dict()
     duration = sf.info(source).duration
+    segments, refined = refine_character_segments(model, source, result["segments"], result["language"])
     cues = []
     previous = 0
-    for segment in result["segments"]:
+    for segment in segments:
         text = segment["text"].strip()
         start, end = max(previous, float(segment["start"])), min(duration, float(segment["end"]))
         if text and end > start:
@@ -52,13 +44,16 @@ def transcribe(source, target, model_name="turbo", language=None):
                    "alignment": timing_quality(segment.get("words", []))}
             if not cue["alignment"]["uncertain"]:
                 words = aligned_words(cue, segment.get("words", []))
-                if words:
+                if words and (result["language"] != "zh" or character_timing_ready(text, segment.get("words", []))):
                     cue["words"] = words
+            if result["language"] == "zh" and "words" not in cue:
+                cue["alignment"]["word_detail"] = "unavailable"
             cues.append(cue)
             previous = end
     Path(target).write_text(json.dumps({"language": result["language"], "cues": cues,
         "generator": {"name": "openai-whisper", "version": whisper.__version__, "model": model_name,
                       "timing": "stable-ts", "timing_version": stable_whisper.__version__,
+                      "character_refined": refined,
                       "model_sha256": digest, "device": device.type, "fallback_reason": fallback,
                       "seconds": round(time.perf_counter() - started, 3)}}, ensure_ascii=False), encoding="utf-8")
 

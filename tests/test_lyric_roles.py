@@ -2,7 +2,7 @@
 import copy
 import re
 import pytest
-from biliktv.subtitles import export_project, font_path, layout, preview_scene, replace_lyrics, save_project, shift_cues, subtitle_style, validate, write_ass
+from biliktv.subtitles import cue_color, export_project, font_path, layout, preview_scene, replace_lyrics, save_project, shift_cues, subtitle_style, validate, write_ass
 
 
 def duet_project():
@@ -47,6 +47,29 @@ def test_export_places_duet_lines_apart_with_role_colors_and_ruby(tmp_path):
     background = Image.new("RGB", frame.size, "#17202d")
     assert ImageChops.difference(frame.crop((0, male - 40, 1280, male + 70)), background.crop((0, male - 40, 1280, male + 70))).getbbox()
     assert ImageChops.difference(frame.crop((0, female - 40, 1280, female + 70)), background.crop((0, female - 40, 1280, female + 70))).getbbox()
+
+
+def test_singer_and_duet_colors_validate_and_export(tmp_path):
+    project = duet_project()
+    project["cues"][0]["singer_id"] = "male-2"
+    project["singers"] = {"male-2": {"display_name": "阿明", "color": "#12AB34"}}
+    project["role_colors"] = {"female": "#F06298", "duet": "#A77BD1"}
+    project["cues"].append({"start": 6, "end": 7, "role": "duet", "tokens": [{"text": "合唱", "ruby": ""}], "reviewed": True})
+    validate(project)
+    style = subtitle_style(project)
+    assert [cue_color(project, cue, style) for cue in project["cues"]] == ["#12AB34", "#F06298", "#A77BD1"]
+    target = tmp_path / "colors.ass"
+    write_ass(project, target)
+    content = target.read_text(encoding="utf-8-sig")
+    assert all(color in content for color in ("&H34AB12&", "&H9862F0&", "&HD17BA7&"))
+    invalid = copy.deepcopy(project)
+    invalid["singers"]["male-2"]["color"] = "red"
+    with pytest.raises(ValueError, match="颜色"):
+        validate(invalid)
+    invalid = copy.deepcopy(project)
+    invalid["role_colors"]["duet"] = "{\\p1}"
+    with pytest.raises(ValueError, match="颜色"):
+        validate(invalid)
 
 
 def test_font_family_is_selected_from_installed_catalog(monkeypatch):

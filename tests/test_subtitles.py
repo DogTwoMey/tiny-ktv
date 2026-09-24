@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 import pytest
-from biliktv.subtitles import (annotate, cue_text, export_project, load_project, notation,
+from biliktv.subtitles import (annotate, cue_text, export_project, export_text, load_project, notation,
     parse_notation, save_project, validate, write_ass, replace_lyrics)
 from biliktv.runtime import Runner
 from biliktv.lyrics_api import default_config, load_config, save_config, search_reference, post, qwen_stream_result
@@ -16,7 +16,7 @@ def project():
                       {"text": "へ", "ruby": ""}], "reviewed": False}]}
 
 
-def test_editable_ruby_and_review_gate(tmp_path):
+def test_editable_ruby_exports_current_timeline(tmp_path):
     data = project()
     assert cue_text(data["cues"][0]) == "未来へ"
     assert parse_notation(notation(data["cues"][0]["tokens"])) == data["cues"][0]["tokens"]
@@ -26,9 +26,6 @@ def test_editable_ruby_and_review_gate(tmp_path):
     path = tmp_path / "subtitles.json"
     save_project(path, data)
     assert load_project(path) == data
-    with pytest.raises(ValueError, match="审核"):
-        write_ass(data, tmp_path / "test.ass")
-    data["cues"][0]["reviewed"] = True
     write_ass(data, tmp_path / "test.ass")
     text = (tmp_path / "test.ass").read_text(encoding="utf-8-sig")
     assert "あした" in text and "未来" in text
@@ -284,7 +281,7 @@ def test_editor_edits_invalidate_review(tmp_path, monkeypatch, editor_app):
         editor.destroy()
 
 
-def test_batch_review_selection_cancel_and_edits(tmp_path, monkeypatch, editor_app):
+def test_lyric_timeline_saves_and_exports_without_approval(tmp_path, editor_app):
     from biliktv.subtitle_editor import SubtitleEditor
     app = editor_app
     data = project()
@@ -296,25 +293,17 @@ def test_batch_review_selection_cancel_and_edits(tmp_path, monkeypatch, editor_a
     editor.withdraw()
     try:
         app.update()
-        editor.tree.selection_set(("0", "1"))
-        app.update()
-        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: False)
-        editor.approve_selected()
-        assert not any(c["reviewed"] for c in editor.project["cues"])
-        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: True)
-        editor.approve_selected()
-        assert [c["reviewed"] for c in load_project(path)["cues"]] == [True, True, False]
+        assert "review" not in editor.tree["columns"]
+        assert editor.save()
+        export_text(load_project(path), tmp_path / "lyrics.srt")
+        assert "测试歌词" in (tmp_path / "lyrics.srt").read_text(encoding="utf-8-sig")
         editor.text.set("修改当前歌词")
-        editor.save()
-        assert [c["reviewed"] for c in load_project(path)["cues"]] == [False, True, False]
-        editor.select_all()
-        app.update()
-        editor.approve_selected()
-        assert all(c["reviewed"] for c in load_project(path)["cues"])
+        assert editor.save()
+        assert cue_text(load_project(path)["cues"][0]) == "修改当前歌词"
         editor.start.set("invalid")
-        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **kw: pytest.fail("Invalid edits must prevent approval"))
-        editor.approve_selected()
+        assert not editor.save()
         assert "invalid" in editor.status.get()
+        assert cue_text(load_project(path)["cues"][0]) == "修改当前歌词"
     finally:
         editor.destroy()
 
@@ -515,16 +504,12 @@ def test_reference_import_updates_selection_disk_and_mp4_with_different_line_cou
         assert load_project(path) == editor.project
         assert load_project(next(tmp_path.glob("*.before-reference-*.json"))) == original
         assert "未能定位" in editor.status.get()
-        editor.export()
-        assert not editor_app.busy and "审核" in editor.status.get()
         for name in ("audio", "video"):
             (tmp_path / original[name]).touch()
         def render(video, audio, target, key, runner, *, subtitles):
             rendered.append(subtitles.read_text(encoding="utf-8-sig"))
             return target
         monkeypatch.setattr("biliktv.pipeline.render", render)
-        editor.select_all()
-        editor.approve_selected()
         editor.export()
         editor_app.worker.join(3)
         editor_app.drain()
@@ -789,7 +774,7 @@ def test_reference_task_lifecycle_is_scoped(tmp_path, monkeypatch, editor_app, o
             editor.destroy()
 
 
-def test_caret_split_preserves_ruby_and_continuous_review(tmp_path, editor_app):
+def test_caret_split_preserves_ruby_and_can_export(tmp_path, editor_app):
     from biliktv.subtitle_editor import SubtitleEditor
     path = tmp_path / "subtitles.json"
     save_project(path, project())
@@ -807,15 +792,12 @@ def test_caret_split_preserves_ruby_and_continuous_review(tmp_path, editor_app):
         first, second = editor.project["cues"]
         assert first["tokens"] == [{"text": "未来", "ruby": "あした"}]
         assert cue_text(second) == "へ" and first["end"] == second["start"] == 1.2
-        editor.approve_next()
-        editor_app.update()
-        assert editor.current == 1 and editor.project["cues"][0]["reviewed"]
-        editor.approve_next()
-        assert all(c["reviewed"] for c in editor.project["cues"])
-        assert "全部字幕已审核" in editor.status.get()
+        assert editor.save()
+        export_text(load_project(path), tmp_path / "split.srt")
+        assert "未来" in (tmp_path / "split.srt").read_text(encoding="utf-8-sig")
         editor.undo()
         editor_app.update()
-        assert not editor.project["cues"][1]["reviewed"]
+        assert len(editor.project["cues"]) == 1
     finally:
         editor.destroy()
 

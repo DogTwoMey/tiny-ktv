@@ -3,6 +3,24 @@ import type { Cue, LyricRole, Project, Token } from "./types";
 export const roleLabels: Record<LyricRole, string> = { lead: "主唱", male: "男声", female: "女声", duet: "合唱" };
 export const roleColors: Record<LyricRole, string> = { lead: "", male: "#78C8FF", female: "#FF91C3", duet: "#C9A1FF" };
 
+// Keep one singer's timeline color stable across edits and reloads.
+export function singerTimelineColor(cue: Cue, project?: Pick<Project, "singers" | "role_colors">) {
+  const role = cue.role || "lead";
+  const configured = (cue.singer_id ? project?.singers?.[cue.singer_id]?.color : undefined) || project?.role_colors?.[role];
+  if (configured) return configured;
+  const palette = cue.role === "male" ? ["#78C8FF", "#69D5C5", "#9CAEFF", "#6CB7E6"]
+    : cue.role === "female" ? ["#FF91C3", "#F4AD83", "#DCA5F0", "#F1BE77"] : null;
+  if (!palette) return cue.role === "duet" ? "#C9A1FF" : "#B8CCD4";
+  const number = Number(cue.singer_id?.split("-")[1] || 1);
+  return palette[(number - 1) % palette.length];
+}
+
+export function singerLabel(cue: Cue, project: Pick<Project, "singers">) {
+  return cue.singer_id
+    ? project.singers?.[cue.singer_id]?.display_name || `${roleLabels[cue.role || "lead"]} ${cue.singer_id.split("-")[1]}`
+    : roleLabels[cue.role || "lead"];
+}
+
 export function cueText(cue: Cue) {
   return cue.tokens.map((token) => token.text).join("");
 }
@@ -86,8 +104,9 @@ export function shiftCues(project: Project, indices: number[], seconds: number):
 }
 
 export function timingWarning(cue: Cue) {
-  const alignment = cue.alignment as { uncertain?: boolean; estimated?: boolean } | undefined;
-  return alignment?.estimated ? "时间待打点" : alignment?.uncertain ? "对齐待试听" : !cue.words?.length ? "行级时间" : "";
+  const alignment = cue.alignment as { uncertain?: boolean; estimated?: boolean; word_detail?: string } | undefined;
+  return alignment?.estimated ? "时间待打点" : alignment?.uncertain ? "对齐待试听"
+    : alignment?.word_detail === "unavailable" ? "逐字待校" : !cue.words?.length ? "行级时间" : "";
 }
 
 // Reorder a changed singer cue without changing other rows or losing selection.

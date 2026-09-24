@@ -1,0 +1,171 @@
+import { expect, it, vi } from "vitest";
+import { applyTrackPreset, effectiveTrackVolumes, exportSingerMix, exportTrackGains, singerTracksForProject, syncTrackAudio, type TrackMixState } from "./trackAudio";
+
+const tracks: TrackMixState[] = [
+  { id: "source", gain: 0.8, muted: false, solo: false },
+  { id: "instrumental", gain: 0.6, muted: false, solo: false },
+  { id: "male", gain: 1, muted: false, solo: false },
+];
+
+function audio(time = 0) {
+  const node = { currentTime: time, volume: 1, playbackRate: 1, paused: true } as HTMLAudioElement;
+  node.pause = vi.fn(() => Object.assign(node, { paused: true }));
+  node.play = vi.fn(() => {
+    Object.assign(node, { paused: false });
+    return Promise.resolve();
+  });
+  return node;
+}
+
+it("applies mute, solo and linear gain without changing track state", () => {
+  expect(effectiveTrackVolumes(tracks, 0.5)).toEqual({ source: 0.4, instrumental: 0.3, male: 0.5 });
+  expect(effectiveTrackVolumes([{ ...tracks[0], solo: true }, tracks[1], tracks[2]], 1))
+    .toEqual({ source: 0.8, instrumental: 0, male: 0 });
+  expect(effectiveTrackVolumes([{ ...tracks[0], solo: true, muted: true }, tracks[1], tracks[2]], 1))
+    .toEqual({ source: 0, instrumental: 0, male: 0 });
+  expect(tracks[0].solo).toBe(false);
+});
+
+it("switches original and accompaniment while retaining per-track gain", () => {
+  const original = applyTrackPreset(tracks, "original");
+  expect(original.map((track) => track.muted)).toEqual([false, true, true]);
+  expect(original.map((track) => track.gain)).toEqual([0.8, 0.6, 1]);
+  expect(applyTrackPreset(original, "instrumental").map((track) => track.muted))
+    .toEqual([true, false, true]);
+});
+
+it("exports only audible available tracks with linear gain converted to decibels", () => {
+  expect(exportTrackGains([{ ...tracks[0], muted: true }, { ...tracks[1], solo: true }, tracks[2]], ["source", "instrumental", "male", "female"]))
+    .toEqual({ instrumental: -4.4 });
+  expect(exportTrackGains([{ ...tracks[0], gain: 0 }, { ...tracks[1], gain: 0.5 }], ["source", "instrumental"]))
+    .toEqual({ instrumental: -6 });
+});
+
+it("synchronizes active stems to video and pauses muted tracks", () => {
+  const video = { currentTime: 12, paused: false, ended: false, playbackRate: 1.25 } as HTMLMediaElement;
+  const source = audio(10);
+  const instrumental = audio(10);
+  const elements = { source, instrumental };
+  syncTrackAudio(video, elements, tracks.slice(0, 2), 0.5);
+  expect(source.currentTime).toBe(12);
+  expect(source.volume).toBeCloseTo(0.4);
+  expect(source.playbackRate).toBe(1.25);
+  expect(source.play).toHaveBeenCalledOnce();
+  expect(instrumental.play).toHaveBeenCalledOnce();
+
+  video.currentTime = 12.1;
+  syncTrackAudio(video, elements, tracks.slice(0, 2), 0.5);
+  expect(source.currentTime).toBe(12);
+  video.currentTime = 15;
+  syncTrackAudio(video, elements, applyTrackPreset(tracks, "instrumental"), 0.5, { forceSeek: true });
+  expect(source.paused).toBe(true);
+  expect(source.currentTime).toBe(12);
+  expect(instrumental.currentTime).toBe(15);
+  expect(instrumental.volume).toBeCloseTo(0.3);
+});
+
+it("can re-enable a stem after muting cancels its pending start", async () => {
+  const video = { currentTime: 4, paused: false, ended: false, playbackRate: 1 } as HTMLMediaElement;
+  const source = audio(4);
+  let rejectStart: (cause: Error) => void = () => {};
+  source.play = vi.fn(() => new Promise<void>((_, reject) => { rejectStart = reject; }));
+  syncTrackAudio(video, { source }, tracks.slice(0, 1), 1);
+  syncTrackAudio(video, { source }, [{ ...tracks[0], muted: true }], 1);
+  syncTrackAudio(video, { source }, tracks.slice(0, 1), 1);
+  rejectStart(new Error("play interrupted"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  syncTrackAudio(video, { source }, tracks.slice(0, 1), 1);
+  expect(source.play).toHaveBeenCalledTimes(2);
+});
+
+it("retries one failed stem after it is turned off and back on", async () => {
+  const video = { currentTime: 8, paused: false, ended: false, playbackRate: 1 } as HTMLMediaElement;
+  const source = audio(8);
+  const onError = vi.fn();
+  source.play = vi.fn().mockRejectedValueOnce(new Error("temporary load failure"))
+    .mockResolvedValue(undefined);
+  syncTrackAudio(video, { source }, tracks.slice(0, 1), 1, { onError });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  syncTrackAudio(video, { source }, tracks.slice(0, 1), 1, { onError });
+  expect(source.play).toHaveBeenCalledTimes(1);
+  expect(onError).toHaveBeenCalledOnce();
+  syncTrackAudio(video, { source }, [{ ...tracks[0], muted: true }], 1);
+  syncTrackAudio(video, { source }, tracks.slice(0, 1), 1, { onError });
+  expect(source.play).toHaveBeenCalledTimes(2);
+});
+
+it("seeks only audible stems and catches up a newly enabled stem", () => {
+  const video = { currentTime: 22, paused: false, ended: false, playbackRate: 1 } as HTMLMediaElement;
+  const source = audio(0);
+  syncTrackAudio(video, { source }, [{ ...tracks[0], muted: true }], 1, { forceSeek: true });
+  expect(source.currentTime).toBe(0);
+  syncTrackAudio(video, { source }, tracks.slice(0, 1), 1);
+  expect(source.currentTime).toBe(22);
+});
+
+const singerTracks: TrackMixState[] = [
+  { id: "instrumental", gain: 1, muted: false, solo: false },
+  { id: "female", gain: .8, muted: false, solo: false, unassignedSegments: [{ start: 7, end: 8 }] },
+  { id: "singer:female-1", parentId: "female", singerId: "female-1", gain: .3, muted: false, solo: false, segments: [{ start: 2, end: 5 }, { start: 7, end: 9 }] },
+  { id: "singer:female-2", parentId: "female", singerId: "female-2", gain: .6, muted: false, solo: false, segments: [{ start: 4, end: 6 }] },
+];
+
+it("groups recognized singers under their gender and keeps separate lyric intervals", () => {
+  const cues = [
+    { start: 1, end: 2, role: "female" as const, singer_id: "female-1", tokens: [], reviewed: false },
+    { start: 4, end: 5, role: "female" as const, singer_id: "female-1", tokens: [], reviewed: false },
+    { start: 5, end: 6, role: "female" as const, singer_id: "female-2", tokens: [], reviewed: false },
+    { start: 6, end: 7, role: "duet" as const, tokens: [], reviewed: false },
+  ];
+  const grouped = singerTracksForProject({ cues, singer_mode: "voices" });
+  expect(grouped).toHaveLength(2);
+  expect(grouped[0]).toMatchObject({ parentId: "female", singerId: "female-1", gain: 1, muted: false, segments: [{ start: 1, end: 2 }, { start: 4, end: 5 }] });
+});
+
+it("applies child gain once to the shared stem and preserves gaps, overlaps and unassigned voices", () => {
+  expect(effectiveTrackVolumes(singerTracks, 1, 1)).toEqual({ instrumental: 1, female: .8 });
+  expect(effectiveTrackVolumes(singerTracks, 1, 2).female).toBeCloseTo(.24);
+  expect(effectiveTrackVolumes(singerTracks, 1, 4).female).toBeCloseTo(.48);
+  expect(effectiveTrackVolumes(singerTracks, 1, 6).female).toBe(.8);
+  expect(effectiveTrackVolumes(singerTracks, 1, 7).female).toBe(.8);
+  expect(effectiveTrackVolumes(singerTracks, 1, 8).female).toBeCloseTo(.24);
+  const muted = singerTracks.map(track => track.singerId === "female-1" ? { ...track, muted: true } : track);
+  expect(effectiveTrackVolumes(muted, 1, 2).female).toBe(0);
+  expect(effectiveTrackVolumes(muted, 1, 4).female).toBeCloseTo(.48);
+  const parentMuted = singerTracks.map(track => track.id === "female" ? { ...track, muted: true } : track);
+  expect(effectiveTrackVolumes(parentMuted, 1, 4).female).toBe(0);
+});
+
+it("isolates a singer's intervals while parent solo selects the whole group", () => {
+  const solo = singerTracks.map(track => track.singerId === "female-1" ? { ...track, solo: true } : track);
+  expect(effectiveTrackVolumes(solo, 1, 1)).toEqual({ instrumental: 0, female: 0 });
+  expect(effectiveTrackVolumes(solo, 1, 2).female).toBeCloseTo(.24);
+  expect(effectiveTrackVolumes(solo, 1, 5).female).toBe(0);
+  expect(effectiveTrackVolumes(solo, 1, 7).female).toBeCloseTo(.24);
+  const groupSolo = solo.map(track => track.id === "female" ? { ...track, solo: true } : track);
+  expect(effectiveTrackVolumes(groupSolo, 1, 1).female).toBe(.8);
+  expect(effectiveTrackVolumes(groupSolo, 1, 5).female).toBeCloseTo(.48);
+});
+
+it("exports independent parent and child gains with solo gap behavior", () => {
+  const solo = singerTracks.map(track => track.singerId === "female-1" ? { ...track, solo: true } : track);
+  expect(exportTrackGains(solo, ["instrumental", "female"])).toEqual({ female: -1.9 });
+  expect(exportSingerMix(solo)).toEqual({ singerGains: { "female-1": .3, "female-2": 0 }, singerSolo: ["female-1"] });
+  expect(exportSingerMix(singerTracks.map(track => ({ ...track, gain: 1 })))).toEqual({ singerGains: {}, singerSolo: [] });
+  const preset = applyTrackPreset(solo, "instrumental");
+  expect(preset[2]).toMatchObject({ gain: .3, muted: false, solo: false });
+});
+
+it("updates one physical audio element as playback enters different singer intervals", () => {
+  const video = { currentTime: 2, paused: false, ended: false, playbackRate: 1 } as HTMLMediaElement;
+  const female = audio(2);
+  const childAudio = audio(2);
+  syncTrackAudio(video, { female, "singer:female-1": childAudio }, singerTracks, 1);
+  expect(female.volume).toBeCloseTo(.24);
+  expect(childAudio.play).not.toHaveBeenCalled();
+  video.currentTime = 4;
+  syncTrackAudio(video, { female }, singerTracks, 1, { forceSeek: true });
+  expect(female.volume).toBeCloseTo(.48);
+  expect(female.currentTime).toBe(4);
+  expect(female.play).toHaveBeenCalledOnce();
+});

@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCKS = {"win-x64": "requirements.lock", "linux-x64": "requirements-linux.lock", "osx-arm64": "requirements-macos.lock"}
-DOCS = ("README.md", "STUDIO.md", "STUDIO_VALIDATION.md", "SUBTITLES.md", "SUBTITLE_REQUIREMENTS.md", "BENCHMARK.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml", "docs/PLATFORM_REVIEW.md")
+DOCS = ("README.md", "STUDIO.md", "STUDIO_VALIDATION.md", "SUBTITLES.md", "SUBTITLE_REQUIREMENTS.md", "BENCHMARK.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml", "docs/PLATFORM_REVIEW.md", "docs/MODEL_DISTRIBUTION.md", "docs/MODEL_OPTIONS.md", "docs/MODEL_VALIDATION.md")
 WEB_TYPES = {".html", ".js", ".css", ".svg", ".png", ".webp", ".ico", ".woff", ".woff2", ".webmanifest", ".txt"}
 
 
@@ -99,7 +99,7 @@ def assemble(root, bridge, destination, rid):
 
     if rid == "win-x64":
         install = '@echo off\ncd /d "%~dp0"\nwhere uv >nul 2>nul || exit /b 1\nif not exist ".venv\\Scripts\\python.exe" uv venv --python 3.12 .venv\nif errorlevel 1 exit /b 1\nuv pip sync --python .venv\\Scripts\\python.exe ' + lock + ' requirements-web.lock\n'
-        start = '@echo off\ncd /d "%~dp0"\nif not exist ".venv\\Scripts\\pythonw.exe" (echo Run install.cmd first. & exit /b 1)\nstart "" ".venv\\Scripts\\pythonw.exe" -m biliktv.server %*\n'
+        start = (root / "start.cmd").read_text(encoding="utf-8")
         extension = "cmd"
     else:
         install = '#!/usr/bin/env sh\nset -eu\ncd "$(dirname "$0")"\ncommand -v uv >/dev/null\nif [ ! -x .venv/bin/python ]; then uv venv --python 3.12 .venv; fi\nuv pip sync --python .venv/bin/python ' + lock + ' requirements-web.lock\nchmod +x .build/BiliKtv.Bridge\n'

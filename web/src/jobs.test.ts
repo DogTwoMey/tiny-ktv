@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { visibleJobs } from "./jobs";
+import { activeEditorJob, visibleJobs } from "./jobs";
 import type { Job } from "./types";
 
 it("keeps the running job and all queued jobs beyond the history limit", () => {
@@ -28,4 +28,23 @@ it("keeps the running job and all queued jobs beyond the history limit", () => {
   expect(result.slice(0, 15)).toEqual([...queued, running]);
   expect(result.slice(15)).toEqual(history.slice(0, 12));
   expect(new Set(result.map((job) => job.id)).size).toBe(result.length);
+});
+
+it("shows one finished row per project and normalizes older lyric-review jobs", () => {
+  const jobs: Job[] = [
+    { id: "harmony", title: "歌曲和声", status: "review", stage: "等待歌词审核", created_at: 3, asset_id: "song" },
+    { id: "align", title: "歌曲对齐", status: "review", stage: "等待歌词审核", created_at: 2, asset_id: "song" },
+    { id: "create", title: "歌曲", status: "review", stage: "等待歌词审核", created_at: 1, asset_id: "song" },
+  ];
+  expect(visibleJobs(jobs)).toEqual([{ ...jobs[0], status: "completed", stage: "工程已就绪" }]);
+});
+
+it("locks only the project with a queued or running job and releases it on completion", () => {
+  const queued: Job = { id: "align", title: "歌曲 · 歌词对齐", operation: "align", status: "queued", stage: "等待处理", created_at: 3, asset_id: "song" };
+  const unrelated: Job = { id: "other", title: "其他任务", operation: "singers", status: "running", stage: "处理中", created_at: 2, asset_id: "other-song" };
+  expect(activeEditorJob([queued, unrelated], "song")).toBe(queued);
+  expect(activeEditorJob([{ ...queued, status: "running" }, unrelated], "song")?.operation).toBe("align");
+  expect(activeEditorJob([{ ...queued, status: "completed" }, unrelated], "song")).toBeUndefined();
+  expect(activeEditorJob([{ ...queued, status: "failed" }, unrelated], "song")).toBeUndefined();
+  expect(activeEditorJob([unrelated], "song")).toBeUndefined();
 });

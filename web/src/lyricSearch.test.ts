@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { lyricCandidates, referenceLyrics, selectSearchProvider } from "./lyricSearch";
+import { lyricCandidates, normalizeLyricSongTitle, referenceLyrics, selectSearchProvider, visibleLyricLength, wrapLyrics } from "./lyricSearch";
 
 describe("lyric search provider contract", () => {
+  it("searches the song rather than leading video labels", () => {
+    expect(normalizeLyricSongTitle("【原神生日会】提瓦特民谣")).toBe("提瓦特民谣");
+    expect(normalizeLyricSongTitle(" [Live]【演唱会】 春风 ")).toBe("春风");
+    expect(normalizeLyricSongTitle("【唯一的歌名】")).toBe("【唯一的歌名】");
+  });
   it("keeps a usable search partner when switching to the DeepSeek organizer", () => {
     expect(selectSearchProvider("DeepSeek", "OpenAI")).toBe("OpenAI");
     expect(selectSearchProvider("DeepSeek", "Gemini")).toBe("Gemini");
@@ -26,4 +31,11 @@ describe("lyric search provider contract", () => {
     const result = lyricCandidates({ text: "", status: "lyrics_found", sources: [], candidates: [candidate, { ...candidate, status: "page_found" }, { ...candidate, sources: [] }] });
     expect(result).toEqual([candidate]);
   });
+});
+
+it("wraps long plain-text lines and protects LRC time tags", () => {
+  expect(wrapLyrics("春风吹过，花开满城", 6)).toBe("春风吹过，\n花开满城");
+  expect(visibleLyricLength("{你好|nǐ hǎo}世界")).toBe(4);
+  expect(wrapLyrics("{你好|nǐ hǎo}世界，春风吹过", 6)).toBe("{你好|nǐ hǎo}世界，\n春风吹过");
+  expect(() => wrapLyrics("[00:12.00]春风吹过，花开满城", 6)).toThrow("LRC");
 });

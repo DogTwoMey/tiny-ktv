@@ -8,10 +8,8 @@ import shutil
 import sys
 from pathlib import Path
 from .runtime import MODEL_ROOT, PACKAGED
-from .models import ensure_file, sha256
-
-VOCAL_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
-GENDER_MODEL = "bs_roformer_male_female_by_aufr33_sdr_7.2889.ckpt"
+from .models import model_lock, sha256
+from .model_catalog import VOCAL_MODEL, GENDER_MODEL, VOCAL_FILES, prepare
 
 
 def prepare_models(mode="all"):
@@ -26,17 +24,15 @@ def prepare_models(mode="all"):
             if not path.is_file() or path.stat().st_size != info["size"] or sha256(path) != info["sha256"]:
                 raise RuntimeError("内置模型缺失或损坏，请重新解压完整发布包")
         return models
-    models.mkdir(exist_ok=True)
-    installed = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Ultimate Vocal Remover/models/MDX_Net_Models" / VOCAL_MODEL
-    if installed.is_file() and not (models / VOCAL_MODEL).exists():
-        shutil.copy2(installed, models / VOCAL_MODEL)
-    ensure_file(models / VOCAL_MODEL,
-        "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/" + VOCAL_MODEL,
-        66759214, "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc")
-    if mode in ("male", "female"):
-        ensure_file(models / GENDER_MODEL,
-            "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/" + GENDER_MODEL,
-            527119779, "3cf11736d1b42a11ae55d8299316585921477dd2a671b24b663660846ca9861b")
+    installed = Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs/Ultimate Vocal Remover/models/MDX_Net_Models' / VOCAL_MODEL
+    target = models / VOCAL_MODEL
+    if installed.is_file() and not target.exists():
+        with model_lock(target):
+            if not target.exists() and installed.stat().st_size == VOCAL_FILES[0][2] and sha256(installed) == VOCAL_FILES[0][3]:
+                partial = target.with_suffix(target.suffix + '.part')
+                shutil.copyfile(installed, partial)
+                partial.replace(target)
+    prepare('gender' if mode in ('male', 'female', 'roles') else 'vocal')
     return models
 
 
@@ -103,7 +99,7 @@ def create_separator(work, models, device, quality="standard"):
 def separate(source, work, mode, quality="standard"):
     import numpy as np
     import soundfile as sf
-    if mode not in ("all", "male", "female") or quality not in ("standard", "quality"):
+    if mode not in ("all", "male", "female", "roles") or quality not in ("standard", "quality"):
         raise ValueError("未知分离模式或质量设置")
     models = prepare_models(mode)
     device, fallback = select_device()
@@ -135,6 +131,9 @@ def separate(source, work, mode, quality="standard"):
         shutil.copy2(instrumental, work / "processed.wav")
         return
     run_model(GENDER_MODEL, work / "vocals.wav", {"Male": "male", "Female": "female"})
+    if mode == "roles":
+        shutil.copy2(instrumental, work / "processed.wav")
+        return
     keep = work / ("female.wav" if mode == "male" else "male.wav")
     if not keep.exists():
         raise RuntimeError("The gender model did not return the required stem")

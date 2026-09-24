@@ -75,6 +75,13 @@ export function mediaUrl(assetId: string, audio = false, revision?: string) {
   return `/api/assets/${encodeURIComponent(assetId)}/${audio ? "audio" : "media"}?${query}`;
 }
 
+// Address an authenticated, registered project stem for browser playback.
+export function trackAudioUrl(assetId: string, trackId: string) {
+  const token = readToken();
+  const query = token ? `?token=${encodeURIComponent(token)}` : "";
+  return `/api/assets/${encodeURIComponent(assetId)}/tracks/${encodeURIComponent(trackId)}/audio${query}`;
+}
+
 // Browser downloads use the same read-only token path as the media element.
 export function downloadUrl(assetId: string, format?: "srt" | "lrc" | "ass") {
   const query = new URLSearchParams();

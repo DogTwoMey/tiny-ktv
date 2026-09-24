@@ -10,6 +10,8 @@ import {
   shiftCues,
   validateCues,
   replaceCue,
+  singerTimelineColor,
+  timingWarning,
 } from "./lyrics";
 import type { Cue, Project } from "./types";
 
@@ -98,5 +100,17 @@ describe("lyric playback and edits", () => {
     expect(result.value.cues[0]).toBe(female);
     expect(result.value.cues[1]).toBe(updated);
     expect(project.cues).toEqual([male, female]);
+  });
+  it("colors each identified singer consistently across timeline and lyric rows", () => {
+    const male = { ...cue, role: "male" as const, singer_id: "male-1" };
+    expect(singerTimelineColor(male)).toBe(singerTimelineColor({ ...male, start: 5 }));
+    expect(singerTimelineColor(male)).not.toBe(singerTimelineColor({ ...male, singer_id: "male-2" }));
+    expect(singerTimelineColor(male)).not.toBe(singerTimelineColor({ ...male, role: "female", singer_id: "female-1" }));
+    expect(singerTimelineColor(male, { singers: { "male-1": { display_name: "甲", color: "#123456" } } })).toBe("#123456");
+    expect(singerTimelineColor({ ...male, singer_id: "male-2" }, { role_colors: { male: "#654321" } })).toBe("#654321");
+  });
+  it("distinguishes provisional line timing from missing character alignment", () => {
+    expect(timingWarning({ ...cue, alignment: { estimated: true } })).toBe("时间待打点");
+    expect(timingWarning({ ...cue, words: undefined, alignment: { word_detail: "unavailable" } })).toBe("逐字待校");
   });
 });

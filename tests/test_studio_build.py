@@ -20,6 +20,7 @@ def source_tree(root):
     for name in (*DOCS, *LOCKS.values(), "requirements-web.lock", "requirements-core.lock", "scripts/build_studio.py"):
         write(root, name)
     write(root, "pyproject.toml", '[project]\nversion = "0.5.0"\n')
+    write(root, "start.cmd", '@echo off\ntaskkill /T /F\npythonw.exe -m biliktv.server\n')
     write(root, "biliktv/server.py", "CURRENT_WORKING_SOURCE = True\n")
     for name in ("index.html", "assets/app.js", "assets/app.css", "manifest.webmanifest"):
         write(root, "web/dist/" + name)
@@ -71,6 +72,8 @@ def test_bundle_allowlist_keeps_working_source_and_excludes_private_state(tmp_pa
     manifest = json.loads((destination / "bundle.json").read_text())
     assert manifest["component_bytes"][".build"] > 0
     assert "biliktv.server" in (destination / f"start.{extension}").read_text()
+    if rid == "win-x64":
+        assert "taskkill /T /F" in (destination / "start.cmd").read_text()
     assert "Python 3.12" in (destination / "BUNDLE.md").read_text()
 
 

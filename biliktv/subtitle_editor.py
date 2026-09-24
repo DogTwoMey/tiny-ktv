@@ -96,10 +96,9 @@ class SubtitleEditor(tk.Toplevel):
         top = ttk.Frame(panel)
         top.pack(fill="x")
         for label, command in (("保存 Ctrl+S", self.save), ("撤销", self.undo), ("重做", self.redo),
-                               ("下一条待审", self.next_pending), ("通过并下一条", self.approve_next),
                                ("导出 MP4", self.export), ("导出字幕文件", self.export_subtitles)):
             ttk.Button(top, text=label, command=command).pack(side="left", padx=(0, 6))
-        self.status = tk.StringVar(value="修改文字、假名或时间会撤销该行审核；逐行确认后才能导出。")
+        self.status = tk.StringVar(value="歌词与时间可随时修改、保存或导出。")
         feedback = ttk.Frame(panel)
         feedback.pack(fill="x", pady=8)
         self.search_cancel = ttk.Button(feedback, text="取消任务", command=self.app.cancel, state="disabled")
@@ -112,7 +111,7 @@ class SubtitleEditor(tk.Toplevel):
         self.notebook = ttk.Notebook(panel)
         self.notebook.pack(fill="both", expand=True)
         editing, reference_tab, display_tab = (ttk.Frame(self.notebook, padding=6) for _ in range(3))
-        self.notebook.add(editing, text="校时与审核")
+        self.notebook.add(editing, text="歌词与时间轴")
         self.notebook.add(reference_tab, text="歌词母本")
         self.notebook.add(display_tab, text="画面样式")
         self.notebook.bind("<<NotebookTabChanged>>", self.tab_changed)
@@ -130,23 +129,22 @@ class SubtitleEditor(tk.Toplevel):
         operations = ttk.Frame(panel)
         operations.grid(row=1, column=0, sticky="ew", pady=3)
         for label, command in (("拆分当前行", self.split), ("合并所选行", self.merge), ("添加行", self.add),
-                               ("删除当前行", self.delete), ("全选", self.select_all), ("批量审核通过", self.approve_selected),
+                               ("删除当前行", self.delete), ("全选", self.select_all),
                                ("提前 0.1 秒", lambda: self.shift(-.1)), ("延后 0.1 秒", lambda: self.shift(.1))):
             ttk.Button(operations, text=label, command=command).pack(side="left", padx=2)
         table = ttk.Frame(panel)
         table.grid(row=2, column=0, sticky="nsew")
-        self.tree = ttk.Treeview(table, columns=("start", "end", "text", "review", "warning"), show="headings", height=6, selectmode="extended")
+        self.tree = ttk.Treeview(table, columns=("start", "end", "text", "warning"), show="headings", height=6, selectmode="extended")
         style = f"Lyrics{id(self)}.Treeview"
         ttk.Style(self).configure(style, font=(self.lyric_font, 11), rowheight=28)
         self.tree.configure(style=style)
-        for key, label, width in (("start", "起始秒", 75), ("end", "结束秒", 75), ("text", "歌词", 610), ("review", "审核", 75), ("warning", "校对提示", 105)):
+        for key, label, width in (("start", "起始秒", 75), ("end", "结束秒", 75), ("text", "歌词", 610), ("warning", "校对提示", 105)):
             self.tree.heading(key, text=label)
             self.tree.column(key, width=width, stretch=key == "text")
         scrollbar = ttk.Scrollbar(table, command=self.tree.yview)
         scrollbar.pack(side="right", fill="y")
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.pack(side="left", fill="both", expand=True)
-        self.tree.tag_configure("approved", foreground="#277356")
         self.tree.tag_configure("warning", foreground="#9b5d11")
         self.tree.tag_configure("playing", background="#d6eefa")
         self.tree.bind("<<TreeviewSelect>>", self.selected)
@@ -158,7 +156,6 @@ class SubtitleEditor(tk.Toplevel):
         for label, variable in (("起始秒", self.start), ("结束秒", self.end)):
             ttk.Label(row, text=label).pack(side="left")
             ttk.Entry(row, textvariable=variable, width=10).pack(side="left", padx=6)
-        ttk.Checkbutton(row, text="已核对歌词、读音与时间", variable=self.reviewed).pack(side="left", padx=8)
         ttk.Button(row, text="试听当前行", command=self.listen).pack(side="left")
         ttk.Button(row, text="更新排版预览", command=self.show_preview).pack(side="left", padx=6)
         ttk.Button(row, text="选中行起点", command=lambda: self.mark_time("start", self.timeline.playhead())).pack(side="left", padx=3)
@@ -168,7 +165,7 @@ class SubtitleEditor(tk.Toplevel):
         self.lyric_entry.grid(row=5, column=0, sticky="ew", pady=5)
         self.preview_label = ttk.Label(panel)
         self.preview_label.grid(row=6, column=0, sticky="ew")
-        ttk.Label(panel, text="Ctrl+空格 播放/暂停 · Ctrl+[ / ] 起止打点 · Ctrl+Enter 通过并下一条 · 拖动波形黄色边界校时",
+        ttk.Label(panel, text="Ctrl+空格 播放/暂停 · Ctrl+[ / ] 起止打点 · Ctrl+Enter 保存修改 · 拖动波形黄色边界校时",
                   foreground="#536477").grid(row=7, column=0, sticky="w", pady=4)
         display_tab.columnconfigure(0, weight=1)
         display_tab.rowconfigure(1, weight=1)
@@ -220,7 +217,7 @@ class SubtitleEditor(tk.Toplevel):
         self.refresh()
         for shortcut, action in (("<Control-s>", self.save), ("<Control-z>", self.undo),
                                  ("<Control-Shift-Z>", self.redo), ("<Control-space>", self.timeline.toggle),
-                                 ("<Control-Return>", self.approve_next),
+                                 ("<Control-Return>", self.save),
                                  ("<Control-bracketleft>", lambda: self.mark_time("start", self.timeline.playhead())),
                                  ("<Control-bracketright>", lambda: self.mark_time("end", self.timeline.playhead()))):
             self.bind(shortcut, lambda event, action=action: (action(), "break")[1])
@@ -421,41 +418,20 @@ class SubtitleEditor(tk.Toplevel):
 
     def update_progress(self):
         cues = self.project["cues"]
-        approved = sum(c.get("reviewed", False) for c in cues)
-        self.progress.set(f"已审核 {approved} / {len(cues)} 行 · 待审核 {len(cues)-approved} 行 · 可读性提示 {sum(bool(cue_warning(c)) for c in cues)} 行")
+        self.progress.set(f"共 {len(cues)} 行歌词 · 可读性提示 {sum(bool(cue_warning(c)) for c in cues)} 行")
         for i, cue in enumerate(cues):
             if self.tree.exists(str(i)):
                 self.tree.set(str(i), "warning", cue_warning(cue))
-                self.tree.item(str(i), tags=("approved" if cue.get("reviewed") else "warning" if cue_warning(cue) else "",
+                self.tree.item(str(i), tags=("warning" if cue_warning(cue) else "",
                                              "playing" if i == self.playing_row else ""))
         self.timeline.current = self.current
         self.timeline.draw()
-
-    def next_pending(self):
-        if not self.guard_commit():
-            return
-        cues = self.project["cues"]
-        start = self.current + 1 if self.current is not None else 0
-        for index in list(range(start, len(cues))) + list(range(start)):
-            if not cues[index].get("reviewed"):
-                self.tree.selection_set(str(index))
-                self.tree.focus(str(index))
-                self.tree.see(str(index))
-                return
-        self.status.set("全部字幕已审核，可以导出。")
-
-    def approve_next(self):
-        if self.current is not None and self.guard_commit():
-            self.checkpoint()
-            self.reviewed.set(True)
-            self.commit()
-            self.next_pending()
 
     def export_subtitles(self):
         if not self.save():
             return
         try:
-            validate(self.project, reviewed=True)
+            validate(self.project)
             path = filedialog.asksaveasfilename(parent=self, defaultextension=".ass",
                 filetypes=[("ASS 排版与扫色", "*.ass"), ("SRT 文本字幕", "*.srt"), ("LRC 歌词时间", "*.lrc")])
             if path:
@@ -466,34 +442,14 @@ class SubtitleEditor(tk.Toplevel):
     # endregion
 
     def edited(self, *_):
-        """Invalidate approval when editable subtitle content changes."""
+        """Mark changed lyric content as user-edited."""
         if not self.loading:
             self.reviewed.set(False)
 
     def select_all(self, _=None):
-        """Select all subtitle rows for a batch review action."""
+        """Select all subtitle rows for editing or merging."""
         self.tree.selection_set(self.tree.get_children())
         return "break"
-
-    def approve_selected(self):
-        """Approve the selected rows after validating and confirming the batch."""
-        if not self.guard_commit():
-            return
-        selected = self.tree.selection()
-        if not selected:
-            self.status.set("请先选择字幕行；支持 Ctrl / Shift 多选或点击“全选”。")
-            return
-        if not messagebox.askyesno("批量审核", f"确认已核对所选 {len(selected)} 行的歌词、注音和时间？\n通过后仍可修改；修改会撤销对应行的审核。", parent=self):
-            return
-        self.checkpoint()
-        for item in selected:
-            cue = self.project["cues"][int(item)]
-            cue["reviewed"] = True
-            self.tree.set(item, "review", "已审核")
-        if self.current is not None and str(self.current) in selected:
-            self.reviewed.set(True)
-        if self.save():
-            self.status.set(f"已审核并保存 {len(selected)} 行；修改后需重新审核对应行。")
 
     def commit(self):
         """Apply the current row only when the complete timeline stays valid."""
@@ -510,7 +466,7 @@ class SubtitleEditor(tk.Toplevel):
         if candidate != self.project:
             self.checkpoint()
             self.project = candidate
-        self.tree.item(str(self.current), values=(cue["start"], cue["end"], cue_text(cue), "已审核" if cue["reviewed"] else "待审核"))
+        self.tree.item(str(self.current), values=(cue["start"], cue["end"], cue_text(cue), cue_warning(cue)))
         self.update_progress()
 
     def guard_commit(self):
@@ -560,7 +516,7 @@ class SubtitleEditor(tk.Toplevel):
         self.playing_row = None
         self.tree.delete(*self.tree.get_children())
         for i, cue in enumerate(self.project["cues"]):
-            self.tree.insert("", "end", iid=str(i), values=(cue["start"], cue["end"], cue_text(cue), "已审核" if cue.get("reviewed") else "待审核"))
+            self.tree.insert("", "end", iid=str(i), values=(cue["start"], cue["end"], cue_text(cue), cue_warning(cue)))
         if self.project["cues"]:
             key = str(min(index, len(self.project["cues"]) - 1))
             self.tree.selection_set(key)
@@ -649,7 +605,7 @@ class SubtitleEditor(tk.Toplevel):
             self.refresh(index)
 
     def save(self):
-        """Save review progress and the editable lyric reference."""
+        """Save the editable lyric timeline and its reference."""
         if not self.guard_commit():
             return False
         self.sync_reference()
@@ -664,17 +620,17 @@ class SubtitleEditor(tk.Toplevel):
             return False
 
     def export(self):
-        """Run reviewed subtitle export through the application's cancelable worker."""
+        """Export the saved lyric timeline through the application's worker."""
         if self.app.busy or not self.save():
             return
         try:
-            validate(self.project, reviewed=True)
+            validate(self.project)
         except ValueError as error:
             self.status.set(str(error))
             return
         self.app.runner = Runner()
         runner = self.app.runner
-        self.app.status.set("正在烧录已审核字幕，视频保持分辨率并重新编码…")
+        self.app.status.set("正在烧录歌词字幕，视频保持分辨率并重新编码…")
         self.app.background(lambda: export_project(self.path, runner), lambda path: self.app.status.set(f"字幕视频已完成：{path}"))
 
     def listen(self):
@@ -803,7 +759,7 @@ class SubtitleEditor(tk.Toplevel):
             if not messagebox.askyesno("对齐并导入歌词",
                 f"确认母本是当前歌曲的正确演唱版本，且正文只包含歌词？\n\n"
                 f"将按母本换行生成 {len(candidate['cues'])} 句，并使用本地模型对齐原声。\n"
-                "完成后保存备份和待审核字幕，请试听核对时间及注音。", parent=self):
+                "完成后保存备份与歌词时间轴，可继续试听和调整。", parent=self):
                 return
             self.start_alignment(candidate, "reference")
         except (ValueError, OSError, RuntimeError) as error:
@@ -878,7 +834,7 @@ class SubtitleEditor(tk.Toplevel):
         self.notebook.select(0)
         uncertain = sum(bool((cue.get("alignment") or {}).get("uncertain")) for cue in candidate["cues"])
         estimated = sum(bool((cue.get("alignment") or {}).get("estimated")) for cue in candidate["cues"])
-        timing = f"其中 {estimated} 句未能定位，已暂排时间，请听一遍打点。" if estimated else "请试听审核。"
+        timing = f"其中 {estimated} 句未能定位，已暂排时间，请听一遍打点。" if estimated else "可继续试听调整。"
         self.status.set(f"已导入并保存 {len(candidate['cues'])} 句；对齐待核 {uncertain} 句。{timing}备份：{backup.name}")
 
     def one_play(self, use_reference=False):
@@ -915,8 +871,8 @@ class SubtitleEditor(tk.Toplevel):
             self.status.set(str(error))
 
     def close(self):
-        """Offer to save pending review work before closing."""
-        decision = messagebox.askyesnocancel("关闭字幕编辑器", "保存当前字幕审核进度？", parent=self)
+        """Offer to save pending lyric edits before closing."""
+        decision = messagebox.askyesnocancel("关闭字幕编辑器", "保存当前歌词和时间修改？", parent=self)
         if decision is None or decision and not self.save():
             return
         if decision is False:

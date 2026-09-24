@@ -42,6 +42,7 @@ class TextInput(BaseModel):
 
 class LyricsInput(TextInput):
     reference: dict | None = None
+    trust_master: bool = False
 
 
 class PathInput(BaseModel):
@@ -110,6 +111,12 @@ class AlignInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     indices: list[Annotated[int, Field(ge=0)]] | None = Field(default=None, min_length=1, max_length=10000)
     role: Literal["lead", "male", "female", "duet"] | None = None
+    cached_only: bool = False
+
+
+class SingerInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["gender", "voices"] = "gender"
 
 
 class HarmonyAnalyzeInput(BaseModel):
@@ -178,12 +185,15 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     caster = CastController()
     from .output import OutputSessions
     outputs = OutputSessions(studio)
+    from .model_downloads import DownloadBusy, ModelDownloads
+    model_downloads = ModelDownloads()
     tickets = {}
     ticket_lock = threading.Lock()
 
     @asynccontextmanager
     async def lifespan(_):
         yield
+        model_downloads.close()
         account.close()
         studio.close()
 
@@ -191,6 +201,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     app.state.studio, app.state.token, app.state.caster = studio, token, caster
     app.state.tickets = tickets
     app.state.outputs = outputs
+    app.state.model_downloads = model_downloads
     allowed_hosts = {"127.0.0.1", "localhost", "::1"}
     if public_url:
         allowed_hosts.add(urlsplit(public_url).hostname)
@@ -256,24 +267,23 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     @app.get("/api/capabilities")
     def capabilities():
         """Describe installed model files without starting GPU inference."""
-        from .runtime import MODEL_ROOT
         dependencies = studio.ai_dependencies()
-        models = []
-        for identifier, label, name, expected in (
-            ("vocal", "伴奏 / 人声", "UVR-MDX-NET-Inst_HQ_3.onnx", 66759214),
-            ("gender", "男女声分轨", "bs_roformer_male_female_by_aufr33_sdr_7.2889.ckpt", 527119779),
-            ("turbo", "多语歌词识别 Turbo", "whisper/large-v3-turbo.pt", 1617941637),
-            ("small", "轻量歌词识别 Small", "whisper/small.pt", 483617219),
-            ("large-v3", "多语歌词识别 Large v3", "whisper/large-v3.pt", 3087371615),
-        ):
-            path = MODEL_ROOT / name
-            size = path.stat().st_size if path.is_file() else 0
-            models.append({"id": identifier, "label": label, "installed": size > 0 and (expected is None or size == expected),
-                           "bytes": size, "expected_bytes": expected})
-        return {"models": models, "model_bytes": sum(item["bytes"] for item in models),
+        return {**model_downloads.snapshot(),
                 "compute_policy": "gpu_first", "packaged": PACKAGED, "dependencies": dependencies,
                 "output": {"stage": True, "obs_browser": True, "dlna": bool(cast_url)},
                 "export": ["video", "audio", "stems", "project"]}
+
+    @app.post('/api/models/{identifier}/download', status_code=202)
+    def download_model(identifier: str):
+        """Prepare an allowlisted model on the worker independently of media jobs."""
+        try:
+            return model_downloads.start(identifier)
+        except DownloadBusy as error:
+            raise HTTPException(409, str(error)) from None
+
+    @app.delete('/api/models/{identifier}/download')
+    def cancel_model(identifier: str):
+        return model_downloads.cancel(identifier)
 
     @app.get("/api/fonts")
     def fonts():
@@ -432,11 +442,15 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
 
     @app.post("/api/assets/{identifier}/lyrics")
     def lyrics(identifier: str, value: LyricsInput):
-        return studio.import_lyrics(identifier, value.text, value.reference)
+        return studio.import_lyrics(identifier, value.text, value.reference, value.trust_master)
 
     @app.post("/api/assets/{identifier}/align", status_code=202)
     def align(identifier: str, value: AlignInput | None = None):
-        return studio.align(identifier, value.model_dump(exclude_none=True) if value else None)
+        return studio.align(identifier, value.model_dump(exclude_none=True, exclude_unset=True) if value else None)
+
+    @app.post("/api/assets/{identifier}/singers", status_code=202)
+    def singers(identifier: str, value: SingerInput):
+        return studio.identify_singers(identifier, value.mode)
 
     @app.post("/api/assets/{identifier}/export", status_code=202)
     def export(identifier: str):
@@ -447,6 +461,15 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
         from .production import describe
         studio.project(identifier)
         return describe(Path(studio.get("asset", identifier)["path"]))
+
+    @app.api_route("/api/assets/{identifier}/tracks/{track_id}/audio", methods=["GET", "HEAD"])
+    def track_audio(identifier: str, track_id: str):
+        path = studio.track_audio(identifier, track_id)
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+
+    @app.get("/api/assets/{identifier}/tracks/{track_id}/waveform")
+    def track_waveform(identifier: str, track_id: str, bins: int = 800):
+        return studio.track_waveform(identifier, track_id, bins)
 
     @app.post("/api/assets/{identifier}/produce", status_code=202)
     def produce(identifier: str, value: ProductionInput):
@@ -585,7 +608,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
         identifier = value.asset_id
         asset = studio.get("asset", identifier)
         if asset["kind"] != "video":
-            raise ValueError("请先审核歌词并导出 KTV 视频，再进行投屏")
+            raise ValueError("请先导出 KTV 视频，再进行投屏")
         studio.media(identifier)
         address = caster.device_address(value.device_id)
         ticket = secrets.token_urlsafe(32)
