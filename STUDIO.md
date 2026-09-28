@@ -207,7 +207,7 @@ DLNA 媒体链接绑定目标设备 IP 与选定资源，最长有效 6 小时�
 
 ## 构建与模块边界
 
-构建机准备 Node.js、.NET 10 SDK、Python 3.12 及递归子模块后，可运行 `python scripts/build_studio.py --rid win-x64 --output-dir dist/studio`。目标也可选 `linux-x64`、`osx-arm64`。脚本从当前源码生成按平台命名的 ZIP、SHA-256 和包内组成大小，拒绝覆盖已有输出。源码运行包附带界面、独立下载组件、依赖锁、源码与许可证；Python 依赖和模型在目标主机安装。GitHub Actions 配置了相应平台构建，具体通过情况以验证记录为准。
+构建机准备 Node.js、.NET 10 SDK、Python 3.12 及递归子模块后，可运行 `python scripts/build_studio.py --rid win-x64 --source-only --output-dir dist/studio` 构建源码运行包。目标也可选 `linux-x64`、`osx-arm64`。脚本从当前源码生成按平台命名的 ZIP、SHA-256 和包内组成大小，拒绝覆盖已有输出。源码运行包附带界面、独立下载组件、依赖锁、源码与许可证；Python 依赖和模型在目标主机安装。Windows 与 Mac 的默认构建包含完整运行依赖，Linux 默认构建源码运行包。GitHub Actions 配置了相应平台构建，具体通过情况以验证记录为准。
 
 构建核心便携包时还需 uv 和 Python 3.12 构建解释器，运行 `python scripts/build_studio.py --rid win-x64 --core-runtime --output-dir dist/studio-core`，或将目标换成 `osx-arm64`。构建脚本下载固定版本的目标平台 Python 运行时，并按 `requirements-core.lock` 安装预编译依赖；ZIP 不含模型。发布前需核对归档内容、目标架构与 SHA-256，并在目标系统验证实际启动与媒体功能。
 
