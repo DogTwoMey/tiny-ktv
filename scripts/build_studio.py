@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -287,6 +288,8 @@ def build(rid, output_dir, root=ROOT, *, core_runtime=False, full_runtime=False)
                 subprocess.run([str(executable), str(bundle / "scripts/verify_studio_runtime.py")],
                                cwd=bundle, env=clean_environment, check=True)
                 if rid == "win-x64":
+                    if importlib.util.find_spec("pefile") is None:
+                        subprocess.run([sys.executable, "-m", "pip", "install", "pefile==2024.8.26"], check=True)
                     subprocess.run([sys.executable, str(root / "packaging/audit_native.py"), str(bundle), str(bundle / "native-audit.json")],
                                    cwd=root, check=True)
                 manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
