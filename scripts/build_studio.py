@@ -165,7 +165,7 @@ def add_core_runtime(bundle, python, site, rid, *, full_runtime=False):
             copy_file(path, runtime / path.name)
     target = runtime / site_path
     for path in site.iterdir():
-        if path.name == "bin":
+        if path.name == "bin" or (windows and path.name == "Library"):
             continue  # Cross-platform uv generates Windows console wrappers on Windows builders.
         if path.is_dir():
             shutil.copytree(path, target / path.name, dirs_exist_ok=True)
@@ -281,6 +281,7 @@ def build(rid, output_dir, root=ROOT, *, core_runtime=False, full_runtime=False)
                     for path in (site / "Library/bin").glob("*.dll"):
                         if not path.name.endswith("_debug.dll"):
                             copy_file(path, runtime / path.name)
+                    shutil.copytree(site / "Library/share/doc", bundle / "licenses/Intel-runtime", dirs_exist_ok=True)
                     (runtime / "Lib/site-packages/onnxruntime/capi/onnxruntime_providers_tensorrt.dll").unlink(missing_ok=True)
                 verifier = root / "scripts/verify_studio_runtime.py"
                 copy_file(verifier, bundle / "scripts/verify_studio_runtime.py")
