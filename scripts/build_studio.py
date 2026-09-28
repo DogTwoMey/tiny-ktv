@@ -259,8 +259,9 @@ def build(rid, output_dir, root=ROOT, *, core_runtime=False, full_runtime=False)
             subprocess.run([*uv_command, "python", "install", CORE_PYTHONS[rid], "--install-dir", str(managed), "--no-bin"],
                            cwd=root, env=environment, check=True)
             if full_runtime:
+                native_locks = [str(root / "packaging/requirements.lock")] if rid == "win-x64" else []
                 subprocess.run([*uv_command, "pip", "sync", "--target", str(site), "--python", sys.executable,
-                                str(root / LOCKS[rid]), str(root / "requirements-web.lock")],
+                                str(root / LOCKS[rid]), str(root / "requirements-web.lock"), *native_locks],
                                cwd=root, env=environment, check=True)
             else:
                 subprocess.run([*uv_command, "pip", "install", "--target", str(site), "--python", sys.executable,
@@ -271,6 +272,7 @@ def build(rid, output_dir, root=ROOT, *, core_runtime=False, full_runtime=False)
             if full_runtime:
                 runtime = bundle / "runtime/python"
                 if rid == "win-x64":
+                    copy_file(root / "packaging/requirements.lock", bundle / "release-requirements.lock")
                     system = Path(os.environ["SystemRoot"]) / "System32"
                     for filename in ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
                                      "msvcp140_codecvt_ids.dll", "vcruntime140.dll", "vcruntime140_1.dll",
@@ -294,6 +296,8 @@ def build(rid, output_dir, root=ROOT, *, core_runtime=False, full_runtime=False)
                                    cwd=root, check=True)
                 manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
                 manifest["runtime_verified"] = True
+                if rid == "win-x64":
+                    manifest["native_lock"] = "release-requirements.lock"
                 manifest["component_bytes"]["runtime"] = sum(path.stat().st_size for path in runtime.rglob("*") if path.is_file())
                 (bundle / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         archive = work / "bundle.zip"
