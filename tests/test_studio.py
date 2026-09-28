@@ -81,8 +81,8 @@ def test_project_revision_and_edit_invalidation_are_atomic(workspace):
 
 
 def test_cached_stems_identify_singers_and_save_display_name(workspace, monkeypatch):
-    import numpy as np
-    import soundfile as sf
+    np = pytest.importorskip("numpy")
+    sf = pytest.importorskip("soundfile")
     client, studio, identifier, path = workspace
     rate = 16000
     time = np.arange(rate * 4) / rate
