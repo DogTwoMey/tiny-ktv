@@ -1,11 +1,13 @@
-"""Build a source-worker ZIP with a browser client and self-contained .NET bridge."""
+"""Build a Studio worker with a browser client and self-contained .NET bridge."""
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -133,7 +135,7 @@ def assemble(root, bridge, destination, rid):
         "models_included": False, "component_bytes": sizes}, indent=2) + "\n", encoding="utf-8")
 
 
-def add_core_runtime(bundle, python, site, rid):
+def add_core_runtime(bundle, python, site, rid, *, full_runtime=False):
     """Include the target interpreter and installed core wheels in a runnable bundle."""
     bundle, python, site = Path(bundle), Path(python), Path(site)
     windows = rid == "win-x64"
@@ -146,8 +148,11 @@ def add_core_runtime(bundle, python, site, rid):
     ffmpeg = list(site.glob(f"imageio_ffmpeg/binaries/{ffmpeg_pattern}"))
     if len(ffmpeg) != 1 or not ffmpeg[0].is_file() or not (site / "fastapi").is_dir():
         raise ValueError("The core dependencies are incomplete")
-    if any(path.is_symlink() for path in python.rglob("*")) or any(path.is_symlink() for path in site.rglob("*")):
-        raise ValueError("A bundled runtime contains a filesystem link")
+    for source in (python, site):
+        if any(path.is_symlink() and not path.resolve().is_relative_to(source.resolve()) for path in source.rglob("*")):
+            raise ValueError("A bundled runtime contains an external filesystem link")
+    if full_runtime and not all((site / name).is_dir() for name in ("torch", "torchaudio", "audio_separator", "whisper", "stable_whisper", "transformers")):
+        raise ValueError("The AI runtime dependencies are incomplete")
     runtime = bundle / "runtime/python"
     runtime.mkdir(parents=True)
     sources = (path for path in python.iterdir() if path.name != "Scripts") if windows else (python / name for name in ("bin", "include", "lib", "share"))
@@ -182,19 +187,26 @@ def add_core_runtime(bundle, python, site, rid):
             '  if [ ! -x "$executable" ]; then chmod +x "$executable"; fi\n'
             'done\nexec runtime/python/bin/python3.12 -m biliktv.server "$@"\n',
             encoding="utf-8", newline="\n")
+    profile = "runtime" if full_runtime else "core"
     (bundle / "BUNDLE.md").write_text(
-        f"# BiliKTV Studio {rid} core worker\n\n"
+        f"# BiliKTV Studio {rid} {profile} worker\n\n"
         f"Extract the complete ZIP and run `start.{extension}` in its folder. "
         + ("Requires Windows 10/11 x64. " if windows else "Requires macOS 14 or later on Apple Silicon. ")
         + "Python 3.12, all core Python dependencies, the browser client, FFmpeg and the .NET bridge are included. "
         "No system Python, uv, Node.js or .NET SDK is needed.\n\n"
         "The core profile supports local media, manual lyrics, mixing, song harmony analysis, "
-        "DAW exports and stage displays. Models and AI processing dependencies are separate. "
+        "DAW exports and stage displays. "
+        + ("AI separation, transcription and alignment libraries are included. Download model weights through the model panel before inference. " if full_runtime else "Models and AI processing dependencies are separate. ")
+        + "Model weights are external and are not downloaded at startup. "
         "See STUDIO.md for account storage, LAN setup and platform acceptance status.\n",
         encoding="utf-8")
     manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
-    manifest.update(kind="core-worker", python="3.12.13", dependency_lock="requirements-core.lock",
-                    core_dependencies_included=True)
+    manifest.update(kind=f"{profile}-worker", python="3.12.13",
+                    dependency_lock=LOCKS[rid] if full_runtime else "requirements-core.lock",
+                    core_dependencies_included=True, ai_dependencies_included=full_runtime)
+    manifest["dependencies"] = sorted(
+        ({"name": distribution.metadata["Name"], "version": distribution.version}
+         for distribution in importlib.metadata.distributions(path=[str(site)])), key=lambda item: item["name"].lower())
     sizes = {}
     for path in bundle.rglob("*"):
         if path.is_file():
@@ -204,15 +216,19 @@ def add_core_runtime(bundle, python, site, rid):
     (bundle / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def build(rid, output_dir, root=ROOT, *, core_runtime=False):
+def build(rid, output_dir, root=ROOT, *, core_runtime=False, full_runtime=False):
     """Build fresh assets and publish one ZIP without replacing existing outputs."""
     root, output = Path(root).resolve(), Path(output_dir).resolve()
     version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     if rid not in LOCKS or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
         raise ValueError("Unsupported worker target or project version")
-    if core_runtime and (rid not in CORE_PYTHONS or sys.version_info[:2] != (3, 12)):
+    bundled = core_runtime or full_runtime
+    if bundled and (rid not in CORE_PYTHONS or sys.version_info[:2] != (3, 12)):
         raise ValueError("Bundled core runtime requires win-x64 or osx-arm64 and a Python 3.12 builder")
-    name = f"BiliKTV-Studio-{version}-{rid}-{'core' if core_runtime else 'source'}-worker"
+    if full_runtime and native_rid() != rid:
+        raise ValueError("Build the complete AI runtime on its native platform")
+    profile = "runtime" if full_runtime else "core" if core_runtime else "source"
+    name = f"BiliKTV-Studio-{version}-{rid}-{profile}-worker"
     target = output / f"{name}.zip"
     checksum = target.with_suffix(".zip.sha256")
     if target.exists() or checksum.exists():
@@ -231,26 +247,58 @@ def build(rid, output_dir, root=ROOT, *, core_runtime=False):
                         "--self-contained", "true", "-p:PublishTrimmed=false", "-p:DebugType=None", "-o", str(work / "bridge")], cwd=root, check=True)
         bundle = work / name
         assemble(root, work / "bridge", bundle, rid)
-        if core_runtime:
+        if bundled:
             uv = shutil.which("uv")
             if not uv:
-                raise RuntimeError("Building a core bundle requires uv")
+                subprocess.run([sys.executable, "-m", "pip", "install", "uv==0.11.21"], check=True)
+            uv_command = [uv] if uv else [sys.executable, "-m", "uv"]
             managed = work / "managed-python"
             site = work / "core-site"
             environment = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "14.0"} if rid == "osx-arm64" else os.environ.copy()
-            subprocess.run([uv, "python", "install", CORE_PYTHONS[rid], "--install-dir", str(managed), "--no-bin"],
+            subprocess.run([*uv_command, "python", "install", CORE_PYTHONS[rid], "--install-dir", str(managed), "--no-bin"],
                            cwd=root, env=environment, check=True)
-            subprocess.run([uv, "pip", "install", "--target", str(site), "--python", sys.executable,
+            if full_runtime:
+                subprocess.run([*uv_command, "pip", "sync", "--target", str(site), "--python", sys.executable,
+                                str(root / LOCKS[rid]), str(root / "requirements-web.lock")],
+                               cwd=root, env=environment, check=True)
+            else:
+                subprocess.run([*uv_command, "pip", "install", "--target", str(site), "--python", sys.executable,
                             "--python-platform", "x86_64-pc-windows-msvc" if rid == "win-x64" else "aarch64-apple-darwin", "--python-version", "3.12",
                             "--only-binary", ":all:", "-r", str(root / "requirements-core.lock")],
                            cwd=root, env=environment, check=True)
-            add_core_runtime(bundle, managed / CORE_PYTHONS[rid], site, rid)
+            add_core_runtime(bundle, managed / CORE_PYTHONS[rid], site, rid, full_runtime=full_runtime)
+            if full_runtime:
+                runtime = bundle / "runtime/python"
+                if rid == "win-x64":
+                    system = Path(os.environ["SystemRoot"]) / "System32"
+                    for filename in ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
+                                     "msvcp140_codecvt_ids.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+                                     "vcruntime140_threads.dll", "concrt140.dll", "vcomp140.dll"):
+                        copy_file(system / filename, runtime / filename)
+                    for path in (site / "Library/bin").glob("*.dll"):
+                        if not path.name.endswith("_debug.dll"):
+                            copy_file(path, runtime / path.name)
+                    (runtime / "Lib/site-packages/onnxruntime/capi/onnxruntime_providers_tensorrt.dll").unlink(missing_ok=True)
+                verifier = root / "scripts/verify_studio_runtime.py"
+                copy_file(verifier, bundle / "scripts/verify_studio_runtime.py")
+                executable = runtime / ("python.exe" if rid == "win-x64" else "bin/python3.12")
+                clean_environment = {**environment, "PYTHONNOUSERSITE": "1", "PYTHONPATH": str(bundle),
+                                     "PATH": str(system) if rid == "win-x64" else "/usr/bin:/bin:/usr/sbin:/sbin"}
+                subprocess.run([str(executable), str(bundle / "scripts/verify_studio_runtime.py")],
+                               cwd=bundle, env=clean_environment, check=True)
+                if rid == "win-x64":
+                    subprocess.run([sys.executable, str(root / "packaging/audit_native.py"), str(bundle), str(bundle / "native-audit.json")],
+                                   cwd=root, check=True)
+                manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
+                manifest["runtime_verified"] = True
+                manifest["component_bytes"]["runtime"] = sum(path.stat().st_size for path in runtime.rglob("*") if path.is_file())
+                (bundle / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         archive = work / "bundle.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as handle:
             for path in sorted(bundle.rglob("*")):
                 if path.is_file():
                     arcname = (Path(name) / path.relative_to(bundle)).as_posix()
-                    if core_runtime and rid == "osx-arm64":
+                    if bundled and rid == "osx-arm64":
                         info = zipfile.ZipInfo.from_file(path, arcname)
                         info.create_system = 3
                         info.compress_type = zipfile.ZIP_DEFLATED
@@ -265,6 +313,16 @@ def build(rid, output_dir, root=ROOT, *, core_runtime=False):
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     with checksum.open("x", encoding="ascii") as handle:
         handle.write(f"{digest}  {target.name}\n")
+    if target.stat().st_size > 1900 * 1024 * 1024:
+        parts = runpy.run_path(str(root / "packaging/build_release.py"))["split_archive"](target)
+        for part in parts:
+            with part.open("rb") as source:
+                part_digest = hashlib.file_digest(source, "sha256").hexdigest()
+            part.with_suffix(part.suffix + ".sha256").write_text(f"{part_digest}  {part.name}\n", encoding="ascii")
+        extractor = (root / "packaging/extract_release.ps1").read_text(encoding="utf-8")
+        extractor = extractor.replace("@ARCHIVE@", target.name).replace("@CHECKSUM@", digest).replace("@PARTS@", str(len(parts)))
+        extractor = extractor.replace("BiliKTV.exe", "start.cmd")
+        (output / "Extract-BiliKTV.ps1").write_text(extractor, encoding="utf-8")
     return target
 
 
@@ -273,11 +331,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rid", choices=LOCKS, default=native_rid())
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
-    parser.add_argument("--core-runtime", action="store_true", help="Bundle the Windows x64 or macOS ARM64 core runtime and dependencies")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--core-runtime", action="store_true", help="Bundle core runtime dependencies")
+    profiles.add_argument("--full-runtime", action="store_true", help="Bundle all runtime dependencies; keep model weights external")
+    profiles.add_argument("--source-only", action="store_true", help="Leave Python dependencies to the worker")
     args = parser.parse_args()
     if args.rid is None:
         parser.error("Select an explicit supported --rid")
-    print(build(args.rid, args.output_dir, core_runtime=args.core_runtime))
+    print(build(args.rid, args.output_dir, core_runtime=args.core_runtime,
+                full_runtime=args.full_runtime or (args.rid in CORE_PYTHONS and not args.core_runtime and not args.source_only)))
 
 
 if __name__ == "__main__":

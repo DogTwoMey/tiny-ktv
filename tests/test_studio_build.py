@@ -88,7 +88,8 @@ def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("rid", ("win-x64", "osx-arm64"))
-def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid):
+@pytest.mark.parametrize("full_runtime", (False, True))
+def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid, full_runtime):
     source, bridge, bundle = (tmp_path / name for name in ("source", "bridge", "bundle"))
     source_tree(source)
     write(bridge, "BiliKtv.Bridge.exe" if rid == "win-x64" else "BiliKtv.Bridge")
@@ -111,11 +112,16 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid):
     write(site, "fastapi/__init__.py")
     write(site, f"imageio_ffmpeg/binaries/{ffmpeg}", "FFMPEG")
     write(site, "bin/uvicorn.exe", "WINDOWS_WRAPPER")
+    if full_runtime:
+        for name in ("torch", "torchaudio", "audio_separator", "whisper", "stable_whisper", "transformers"):
+            write(site, name + "/__init__.py")
 
-    add_core_runtime(bundle, python, site, rid)
+    add_core_runtime(bundle, python, site, rid, full_runtime=full_runtime)
 
     manifest = json.loads((bundle / "bundle.json").read_text())
-    assert manifest["kind"] == "core-worker"
+    assert manifest["kind"] == ("runtime-worker" if full_runtime else "core-worker")
+    assert manifest["ai_dependencies_included"] is full_runtime
+    assert manifest["dependency_lock"] == (LOCKS[rid] if full_runtime else "requirements-core.lock")
     assert manifest["core_dependencies_included"] is True
     assert manifest["models_included"] is False
     assert (bundle / site_path / "fastapi/__init__.py").is_file()
