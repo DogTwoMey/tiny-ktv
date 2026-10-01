@@ -107,15 +107,189 @@ def test_actual_audio_analysis_manual_correction_and_authenticated_listening(wor
     assert client.put(endpoint, json={"revision": current["revision"], "analysis": invalid}).status_code == 400
 
 
-def test_project_analysis_survives_zip_and_retains_original_pitch(workspace):
+def test_model_selection_reaches_job_and_survives_retry(workspace, monkeypatch):
+    import biliktv.harmony as harmony
+
+    client, studio, folder = workspace
+    identifier = studio.register(song(folder / "model-selection.wav"))["id"]
+    models = client.get(f"/api/assets/{identifier}/harmony").json()["models"]
+    assert {"spectral", "chordmini-btc", "chordmini-chordnet", "chordformer"} <= models.keys()
+    selected = []
+
+    def fake(path, runner, progress, model):
+        selected.append(model)
+        if len(selected) == 1:
+            raise RuntimeError("synthetic model startup failure")
+        return {"version": 1, "duration": 8., "hop_seconds": .2, "key": None,
+                "segments": [{"start": 0., "end": 8., "root": None, "quality": "N", "confidence": 0.}],
+                "chroma": [], "method": model, "warnings": [], "backend": model}
+
+    monkeypatch.setattr(harmony, "analyze_harmony", fake)
+    response = client.post(f"/api/assets/{identifier}/harmony/analyze", json={"model": "chordmini-btc"})
+    assert response.status_code == 202, response.text
+    first = wait_job(client, response.json()["id"])
+    assert first["status"] == "failed" and selected == ["chordmini-btc"]
+    retry = client.post(f"/api/jobs/{first['id']}/retry")
+    assert retry.status_code == 202, retry.text
+    assert wait_job(client, retry.json()["id"])["status"] == "completed"
+    assert selected == ["chordmini-btc", "chordmini-btc"]
+    assert client.get(f"/api/assets/{identifier}/harmony").json()["analysis"]["method"] == "chordmini-btc"
+
+
+def test_meter_sections_reach_analysis_survive_retry_and_are_saved(workspace, monkeypatch):
+    import biliktv.harmony as harmony
+
+    client, studio, folder = workspace
+    identifier = studio.register(song(folder / "meter.wav"))["id"]
+    endpoint = f"/api/assets/{identifier}/harmony"
+    sections = [{"start": 0., "numerator": 5, "denominator": 4},
+                {"start": 5., "numerator": 3, "denominator": 4}]
+    received = []
+
+    def fake(path, runner, progress, model, **kwargs):
+        received.append(kwargs["meter_sections"])
+        if len(received) == 1:
+            raise RuntimeError("synthetic startup failure")
+        bars = [{"start": start, "end": end, "beats": count, "bpm": 60., "complete": True,
+                 "quarter_beats_per_bar": count, "key": None, "pattern": [0.] * (count * 2)}
+                for start, end, count in ((0., 5., 5), (5., 8., 3))]
+        return {"version": 1, "duration": 8., "hop_seconds": .2, "key": None,
+                "segments": [{"start": 0., "end": 8., "root": None, "quality": "N", "confidence": 0.}],
+                "chroma": [], "method": model, "warnings": [], "backend": model,
+                "structure": {"version": 1, "beats": list(map(float, range(9))), "bars": bars,
+                              "melody_source": "unavailable", "melody_coverage": 0., "method": "test",
+                              "meter_sections": kwargs["meter_sections"]}}
+
+    monkeypatch.setattr(harmony, "analyze_harmony", fake)
+    response = client.post(endpoint + "/analyze", json={"model": "structured", "meter_sections": sections})
+    assert response.status_code == 202, response.text
+    first = wait_job(client, response.json()["id"])
+    assert first["status"] == "failed"
+    retry = client.post(f"/api/jobs/{first['id']}/retry")
+    assert retry.status_code == 202, retry.text
+    assert wait_job(client, retry.json()["id"])["status"] == "completed"
+    assert received == [sections, sections]
+    stored = client.get(endpoint).json()["analysis"]["structure"]
+    assert stored["meter_sections"] == sections
+    assert [bar["quarter_beats_per_bar"] for bar in stored["bars"]] == [5, 3]
+
+
+def test_reanalysis_reuses_listening_audio_while_it_is_open(workspace, monkeypatch):
+    import biliktv.harmony as harmony
+
+    client, studio, folder = workspace
+    source = song(folder / "open-song.wav")
+    project_path = folder / "open-project.json"
+    save_project(project_path, {"version": 1, "title": "Open song", "duration": 8, "key": 0,
+                                "language": "zh", "cues": [], "video": source.name, "audio": source.name})
+    identifier = studio.register(project_path)["id"]
+    analyze(client, identifier)
+    playback = studio.harmony_audio(identifier)
+    original_audio = playback.read_bytes()
+    original_analysis = load_project(project_path)["harmony"]["analysis"]
+
+    def fake(path, runner, progress, model):
+        return {**original_analysis, "method": model, "backend": model}
+
+    replace = Path.replace
+
+    def locked_replace(path, target):
+        if target == playback:
+            raise PermissionError(5, "listening audio is open")
+        return replace(path, target)
+
+    monkeypatch.setattr(harmony, "analyze_harmony", fake)
+    monkeypatch.setattr(Path, "replace", locked_replace)
+    response = client.post(f"/api/assets/{identifier}/harmony/analyze", json={"model": "chordmini-btc"})
+    assert response.status_code == 202, response.text
+    job = wait_job(client, response.json()["id"])
+    assert job["status"] == "completed", job
+    assert studio.harmony(identifier)["analysis"]["method"] == "chordmini-btc"
+    assert playback.read_bytes() == original_audio
+
+
+def test_model_analyses_remain_independent_through_selection_and_correction(workspace, monkeypatch):
+    import biliktv.harmony as harmony
+
+    client, studio, folder = workspace
+    source = song(folder / "compare.wav")
+    project_path = folder / "compare.json"
+    save_project(project_path, {"version": 1, "title": "Compare", "duration": 8, "key": 0,
+                                "language": "zh", "cues": [], "video": source.name, "audio": source.name})
+    identifier = studio.register(project_path)["id"]
+    spectral = analyze(client, identifier)["analysis"]
+    original = load_project(project_path)["harmony"]["analysis"]
+
+    def fake(path, runner, progress, model):
+        return {**original, "method": model, "backend": model,
+                "segments": [{**segment, "root": 0 if model == "chordmini-btc" else 7,
+                              "quality": "maj"} for segment in original["segments"]]}
+
+    monkeypatch.setattr(harmony, "analyze_harmony", fake)
+    endpoint = f"/api/assets/{identifier}/harmony"
+    for model in ("chordmini-btc", "chordmini-chordnet"):
+        response = client.post(endpoint + "/analyze", json={"model": model})
+        assert wait_job(client, response.json()["id"])["status"] == "completed"
+
+    current = client.get(endpoint).json()
+    assert current["current_model"] == "chordmini-chordnet"
+    assert set(current["analyses"]) == {"spectral", "chordmini-btc", "chordmini-chordnet"}
+    assert current["analyses"]["spectral"]["analysis"]["segments"] == spectral["segments"]
+    assert all(value["same_source"] and not value["source_changed"] for value in current["analyses"].values())
+
+    response = client.put(endpoint + "/select", json={"revision": current["revision"], "model": "chordmini-btc"})
+    assert response.status_code == 200, response.text
+    selected = response.json()
+    assert selected["current_model"] == "chordmini-btc"
+    corrected = copy.deepcopy(selected["analysis"])
+    corrected["segments"][0]["root"] = 2
+    corrected["segments"][0]["reviewed"] = True
+    response = client.put(endpoint, json={"revision": selected["revision"], "analysis": corrected})
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["analyses"]["chordmini-btc"]["analysis"]["segments"][0]["root"] == 2
+    assert saved["analyses"]["chordmini-chordnet"]["analysis"]["segments"][0]["root"] == 7
+    assert client.put(endpoint + "/select", json={"revision": selected["revision"], "model": "chordmini-chordnet"}).status_code == 409
+    assert client.put(endpoint + "/select", json={"revision": saved["revision"], "model": "chordmini-chordnet"}).json()["analysis"]["segments"][0]["root"] == 7
+
+
+@pytest.mark.parametrize("model", ["chordformer", "crema"])
+def test_audio_asset_keeps_each_model_analysis(workspace, monkeypatch, model):
+    import biliktv.harmony as harmony
+
+    client, studio, folder = workspace
+    identifier = studio.register(song(folder / "model-audio.wav"))["id"]
+    endpoint = f"/api/assets/{identifier}/harmony"
+    original = analyze(client, identifier)["analysis"]
+    original.pop("source")
+    monkeypatch.setattr(harmony, "analyze_harmony", lambda path, runner, progress, model:
+                        {**original, "method": model, "backend": model})
+    response = client.post(endpoint + "/analyze", json={"model": model})
+    assert response.status_code == 202, response.text
+    assert wait_job(client, response.json()["id"])["status"] == "completed"
+    saved = client.get(endpoint).json()
+    assert set(saved["analyses"]) == {"spectral", model}
+    assert saved["current_model"] == model
+    selected = client.put(endpoint + "/select", json={"revision": saved["revision"], "model": "spectral"})
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["analysis"]["segments"] == original["segments"]
+    assert set(client.get(endpoint).json()["analyses"]) == {"spectral", model}
+    restored = client.put(endpoint + "/select", json={"revision": selected.json()["revision"], "model": model})
+    assert restored.status_code == 200 and restored.json()["current_model"] == model
+
+
+def test_project_analysis_survives_zip_and_retains_original_pitch(workspace, monkeypatch):
+    import biliktv.harmony as harmony
+
     client, studio, folder = workspace
     project_dir = folder / "project"
     project_dir.mkdir()
     song(project_dir / "original.wav", (2, 11, 7, 9))
     song(project_dir / "instrumental.wav")
+    song(project_dir / "vocals.wav")
     Runner().ffmpeg("-f", "lavfi", "-i", "color=size=64x64:rate=10:duration=8", "-an", "-c:v", "libx264", project_dir / "video.mp4")
     project = {"version": 1, "title": "Actual song", "duration": 8, "key": 5, "language": "zh", "cues": [],
-               "video": "video.mp4", "audio": "instrumental.wav", "stems": {"source": "original.wav", "instrumental": "instrumental.wav"}}
+               "video": "video.mp4", "audio": "instrumental.wav", "stems": {"source": "original.wav", "instrumental": "instrumental.wav", "vocals": "vocals.wav"}}
     path = project_dir / "project.json"
     save_project(path, project)
     identifier = studio.register(path)["id"]
@@ -131,6 +305,27 @@ def test_project_analysis_survives_zip_and_retains_original_pitch(workspace):
     edited_project = client.get(f"/api/assets/{identifier}/project").json()
     edited_project["harmony"]["binding"]["selector"] = "source"
     assert client.put(f"/api/assets/{identifier}/project", json=edited_project).status_code == 400
+    spectral_segments = result["analysis"]["segments"]
+    original = load_project(path)["harmony"]["analysis"]
+    def recognize(source, runner, progress, model, **kwargs):
+        value = {**original, "method": model, "backend": model}
+        if model == 'structured':
+            assert kwargs['rhythm_path'] == project_dir / 'original.wav'
+            assert kwargs['melody_path'] == project_dir / 'vocals.wav'
+            beats = sorted({0., original['duration'], *(s[k] for s in original['segments'] for k in ('start', 'end'))})
+            value['structure'] = {'version': 1, 'beats': beats, 'melody_source': 'vocals', 'melody_coverage': .8,
+                                  'method': 'test', 'bars': [{'start': 0., 'end': original['duration'], 'beats': len(beats) - 1,
+                                  'bpm': 60., 'complete': True, 'key': None, 'pattern': [1., 0.] * (len(beats) - 1)}]}
+        return value
+
+    monkeypatch.setattr(harmony, "analyze_harmony", recognize)
+    from biliktv.harmony_models import MODELS, MODEL_LABELS
+    for model in MODELS:
+        response = client.post(f"/api/assets/{identifier}/harmony/analyze", json={"model": model})
+        assert response.status_code == 202, response.text
+        assert wait_job(client, response.json()["id"])["status"] == "completed"
+    result = client.get(f"/api/assets/{identifier}/harmony").json()
+    assert result["analyses"]["spectral"]["analysis"]["segments"] == spectral_segments
     exported = client.post(f"/api/assets/{identifier}/produce", json={"format": "project", "mix": {}})
     assert exported.status_code == 202, exported.text
     job = wait_job(client, exported.json()["id"])
@@ -140,13 +335,20 @@ def test_project_analysis_survives_zip_and_retains_original_pitch(workspace):
         record = json.loads(bundle.read("project.json"))["harmony"]
         assert studio.harmony_audio_name(record) in bundle.namelist()
         assert record["analysis"]["segments"] == result["analysis"]["segments"]
+        assert set(json.loads(bundle.read("project.json"))["harmony_records"]) == set(MODEL_LABELS)
     imported = client.post("/api/assets/import", json={"path": str(archive)})
     job = wait_job(client, imported.json()["id"])
     assert job["status"] == "completed", job
     restored = client.get(f"/api/assets/{job['asset_id']}/harmony").json()
     assert not restored["source_changed"]
     assert restored["analysis"] == result["analysis"]
+    assert set(restored["analyses"]) == set(MODEL_LABELS)
     assert client.get(f"/api/assets/{job['asset_id']}/harmony/audio", headers={"Range": "bytes=0-99"}).status_code == 206
+    assert restored['analysis']['structure']['melody_source'] == 'vocals'
+    song(project_dir / 'vocals.wav', (2, 11, 7, 9))
+    changed = client.get(f'/api/assets/{identifier}/harmony').json()
+    assert changed['analyses']['structured']['source_changed']
+    assert not changed['analyses']['spectral']['source_changed']
 
 
 def test_source_replacement_flags_analysis_and_rejects_corrections(workspace):

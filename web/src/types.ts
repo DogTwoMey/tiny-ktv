@@ -19,6 +19,7 @@ export interface Cue {
   role_score?: number;
   singer_score?: number;
   word_timing_source?: "manual" | "aligned";
+  alignment?: { estimated?: boolean; [key: string]: unknown };
   reviewed: boolean;
   [key: string]: unknown;
 }
@@ -45,7 +46,16 @@ export interface Project {
   duration: number;
   key: number;
   cues: Cue[];
+  reference?: { text: string; status?: string; reviewed?: boolean };
   singers?: Record<string, { display_name: string; color?: string }>;
+  singer_identity?: {
+    version: number;
+    identities: { singer_id: string; display_name: string; character_id?: string | null; voicebank_id?: string | null }[];
+    events: { cue_index: number; start: number; end: number; status: "known_identity" | "unknown_identity" | "overlap_detected" | "insufficient_evidence";
+      singer_id: string | null; candidates: { singer_id: string; score: number }[] }[];
+    receipt: Record<string, unknown>;
+  };
+
   role_colors?: Partial<Record<LyricRole, string>>;
   singer_mode?: "off" | "gender" | "voices";
   subtitle_style?: LyricStyle;

@@ -26,7 +26,7 @@
 .audio-waveform path { stroke: var(--accent); stroke-width: 1; opacity: .65; }
 .audio-waveform line { stroke: #db6e43; stroke-width: 2; }
 .model-row { display: grid; grid-template-columns: minmax(120px, 1fr) 90px 115px; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
-.model-download-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, .8fr) auto; gap: 20px; align-items: center; padding: 20px 0; border-bottom: 1px solid var(--line); }
+.model-download-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(240px, .9fr) minmax(0, 1fr); gap: 20px; align-items: center; padding: 20px 0; border-bottom: 1px solid var(--line); }
 .model-candidate-option { display: flex; flex-wrap: wrap; gap: 6px; }
 .model-candidate-option > span:first-child { flex-basis: 100%; min-width: 0; white-space: normal; }
 .model-download-progress { grid-column: 1 / -1; min-width: 0; }
@@ -42,7 +42,7 @@ summary { cursor: pointer; font-weight: 600; }
 .song-chroma-row { display: flex; height: 120px; }
 .chroma-labels { width: 26px; flex-shrink: 0; display: grid; grid-template-rows: repeat(12, 1fr); font-size: 9px; line-height: 10px; color: var(--muted); }
 .song-chroma { position: relative; flex: 1; min-width: 0; background: #112b34; cursor: crosshair; overflow: hidden; }
-.song-chroma canvas { display: block; width: 100%; height: 120px; }
+.song-chroma canvas { position: absolute; top: 0; height: 120px; pointer-events: none; }
 .chroma-hidden { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #dbe8ed; font-size: 13px; }
 .harmony-playhead { position: absolute; width: 2px; top: 0; bottom: 0; background: #fcb76d; pointer-events: none; }
 .harmony-lyric-pair { margin: 14px 0; padding: 14px 18px; border: 1px solid var(--line); border-radius: 10px; }
@@ -50,22 +50,51 @@ summary { cursor: pointer; font-weight: 600; }
 .harmony-lyric-chords button { position: absolute; transform: translateX(-20%); border: 0; background: transparent; color: var(--accent); font-weight: 700; cursor: pointer; }
 .harmony-lyric-singer { color: var(--accent); font-size: 14px; font-weight: 700; margin-bottom: 4px; }
 .harmony-lyric-text { font-size: clamp(18px, 2vw, 28px); font-weight: 650; overflow-wrap: anywhere; }
+.harmony-word-active { color: var(--accent); text-decoration: underline; text-decoration-thickness: 2px; }
 .chord-timeline { position: relative; height: 48px; margin: 4px 0 0 26px; background: var(--panel-soft); }
 .chord-timeline button { position: absolute; top: 0; height: 48px; min-width: 1px; overflow: hidden; border: 1px solid var(--line); color: var(--ink); background: var(--panel-soft); cursor: pointer; padding: 3px; font-size: 12px; white-space: nowrap; }
 .chord-timeline button.selected { box-shadow: inset 0 0 0 2px var(--accent); z-index: 1; }
 .chord-timeline button.playing { border-bottom: 5px solid var(--teal); }
 .chord-timeline button.uncertain { background-image: repeating-linear-gradient(135deg, transparent, transparent 5px, #a7896220 5px, #a7896220 10px); }
+.harmony-comparison-lane { margin: 8px 0 0 26px; }
+.harmony-current-model { margin: 8px 0 3px 26px; color: var(--accent); font-size: 12px; font-weight: 650; }
+.harmony-comparison-lane > span { display: block; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+.harmony-comparison-lane .chord-timeline { margin: 0; height: 30px; }
+.harmony-comparison-lane .chord-timeline button { height: 30px; }
+.harmony-comparison-lane .chord-timeline span { position: absolute; height: 30px; min-width: 1px; overflow: hidden; padding: 5px 2px; white-space: nowrap; font-size: 11px; border: 1px solid var(--line); }
+.harmony-comparison-lane .chord-timeline span.playing { border-bottom: 4px solid var(--teal); }
+.harmony-timeline-current-lyric { margin: 4px 0 10px 26px; min-height: 28px; color: var(--ink); font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.harmony-lyrics-timeline { position: relative; height: 42px; margin: 8px 0 0 26px; background: var(--panel-soft); }
+.harmony-lyrics-timeline button { position: absolute; height: 42px; min-width: 1px; overflow: hidden; padding: 4px; border: 1px solid var(--line); border-radius: 2px; background: transparent; color: var(--ink); text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; font-size: 11px; }
+.harmony-lyrics-timeline button.active { background: var(--panel); box-shadow: inset 0 -4px var(--accent); }
 .timeline-scale { margin-left: 26px; display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); padding-top: 5px; }
 .harmony-workbench { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(280px, .9fr); gap: 20px; }
+.harmony-other-chords { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.harmony-other-chords > span, .harmony-row-comparisons > span { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
+.harmony-segment-lyric { padding: 8px 10px; margin: 8px 0; border-left: 3px solid var(--line); color: var(--muted); }
+.harmony-segment-lyric > span:first-child { display: block; font-size: 11px; }
+.harmony-segment-lyric.active { border-color: var(--accent); color: var(--ink); }
 .harmony-correction { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; border: 1px solid var(--line); padding: 18px 12px; margin-top: 18px; border-radius: 8px; }
 .harmony-correction legend { padding: 0 6px; font-size: 13px; color: var(--muted); }
 .chord-note-buttons { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 3px; }
 .chord-note-buttons button { min-width: 0; padding: 12px 0; background: var(--panel-soft); color: var(--ink); border: 1px solid var(--line); border-radius: 5px; cursor: pointer; font-size: 11px; }
 .chord-note-buttons button.active { background: var(--teal); color: white; }
-.song-segment-list { max-height: 440px; overflow-y: auto; margin-top: 12px; }
-.song-segment-list > button { display: grid; grid-template-columns: 42px 55px minmax(0, 1fr) 44px; gap: 8px; width: 100%; padding: 12px 8px; border: 0; border-bottom: 1px solid var(--line); color: var(--ink); background: transparent; text-align: left; cursor: pointer; font-size: 12px; }
-.song-segment-list > button.selected { background: var(--panel-soft); box-shadow: inset 3px 0 var(--accent); }
-.song-segment-list small { color: var(--muted); text-align: right; }
+.harmony-progression-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.song-segment-list { height: clamp(360px, 56vh, 560px); overflow-y: auto; margin-top: 12px; scrollbar-gutter: stable; }
+.song-segment-spacer { position: relative; width: 100%; }
+.song-segment-row { position: absolute; top: 0; left: 0; display: grid; grid-template-columns: 42px 55px minmax(0, 1fr) 44px; gap: 8px; width: 100%; padding: 12px 8px; border: 0; border-bottom: 1px solid var(--line); color: var(--ink); background: transparent; text-align: left; cursor: pointer; font-size: 12px; }
+.song-segment-row.selected { background: var(--panel-soft); box-shadow: inset 3px 0 var(--accent); }
+.song-segment-row.playing { border-bottom-color: var(--teal); background: var(--panel-soft); }
+.harmony-row-chord { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.harmony-row-context { min-width: 0; }
+.harmony-row-context > span { display: block; }
+.harmony-row-comparisons { display: flex !important; flex-wrap: wrap; gap: 6px; margin-top: 5px; color: var(--ink); white-space: normal !important; }
+.harmony-comparison-label { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.harmony-row-lyric { color: var(--ink); font-size: 13px; line-height: 1.5; }
+.harmony-covered-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+.harmony-covered-line.playing { background: var(--panel-soft); }
+.harmony-covered-part { color: var(--lyric-color); background: color-mix(in srgb, var(--lyric-color) 15%, transparent); font-weight: 700; border-radius: 2px; }
+.song-segment-row small { color: var(--muted); text-align: right; }
 .harmony-actions > .MuiTypography-root { display: block; margin-top: 12px; }
 .song-harmony .section-heading { flex-wrap: wrap; gap: 12px; }
 @media(max-width: 1100px) { .harmony-workbench { grid-template-columns: 1fr; } .harmony-toolbar { flex-wrap: wrap; } }

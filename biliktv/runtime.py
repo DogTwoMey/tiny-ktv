@@ -125,10 +125,10 @@ class Runner:
         if self.cancelled.is_set():
             raise Cancelled("任务已取消")
 
-    def run(self, args, env=None):
+    def run(self, args, env=None, cwd=None):
         self.check()
         process = subprocess.Popen([str(a) for a in args], stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW, env=env)
+            stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW, env=env, cwd=cwd)
         try:
             while True:
                 try:

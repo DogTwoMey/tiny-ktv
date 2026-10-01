@@ -11,6 +11,7 @@ from pathlib import Path
 from functools import lru_cache
 from bisect import bisect_left, bisect_right
 
+MAX_PROJECT_BYTES = 10_000_000
 MODELS = ("turbo", "large-v3", "small")
 LANGUAGES = {"自动": None, "日语": "ja", "中文": "zh", "英语": "en", "韩语": "ko", "法语": "fr", "西班牙语": "es", "德语": "de", "俄语": "ru", "意大利语": "it", "葡萄牙语": "pt", "泰语": "th"}
 ROLES = ("lead", "male", "female", "duet")
@@ -28,6 +29,8 @@ def save_project(path, project):
     temp = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
     try:
         temp.write_text(json.dumps(project, ensure_ascii=False, indent=2), encoding="utf-8")
+        if temp.stat().st_size > MAX_PROJECT_BYTES:
+            raise ValueError("字幕工程过大")
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
@@ -36,7 +39,7 @@ def save_project(path, project):
 def load_project(path):
     """Load and validate the versioned subtitle project."""
     path = Path(path)
-    if path.stat().st_size > 10_000_000:
+    if path.stat().st_size > MAX_PROJECT_BYTES:
         raise ValueError("字幕工程过大")
     try:
         project = json.loads(path.read_text(encoding="utf-8"))

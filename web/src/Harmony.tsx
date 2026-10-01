@@ -1,34 +1,113 @@
-import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Checkbox, Chip, CircularProgress, FormControlLabel, MenuItem, Slider, Stack, TextField, Typography } from "@mui/material";
-import { api, post, readToken } from "./api";
-import { formatTime } from "./lyrics";
-import { activeSegmentIndex, chordLabel, chordNotes, chordRoman, noteNames, songHarmonyMidi, type SongHarmony } from "./musicTheory";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { Alert, Button, Checkbox, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, FormControlLabel, MenuItem, Slider, Stack, Switch, TextField, Typography } from "@mui/material";
+import { api, downloadSongAnalysis, post, readToken } from "./api";
+import { activeCues, alignedReferenceCues, formatTime, lyricCoverage, lyricHighlightColor } from "./lyrics";
+import { activeSegmentIndex, barMeterLabel, chordLabel, chordNotes, chordRoman, localHarmonyKey, noteNames, sharedChordCharacters, songHarmonyMidi, type MeterSection, type SongHarmony } from "./musicTheory";
 import { leadSheetBars, leadSheetSvg } from "./leadSheet";
 import { cueText, singerLabel } from "./lyrics";
-import type { Asset, Job, Project } from "./types";
+import type { Asset, Cue, Job, Project } from "./types";
 import Waveform from "./Waveform";
 
 type Segment = SongHarmony["segments"][number];
-interface Result { analysis: SongHarmony | null; revision: string; source_changed: boolean; job_id?: string }
+interface Result {
+  analysis: SongHarmony | null;
+  analyses: Record<string, { analysis: SongHarmony; source_changed: boolean; same_source: boolean }>;
+  current_model: string | null;
+  revision: string;
+  source_changed: boolean;
+  job_id?: string;
+  models?: Record<string, { label: string; ready: boolean }>;
+}
 interface Props { assets: Asset[]; initialAssetId?: string; jobs: Job[]; onJob: (job: Job) => void; onDirty: (dirty: boolean) => void; onCreate: () => void }
-const qualities = [["maj", "大三和弦"], ["min", "小三和弦"], ["7", "属七和弦"], ["maj7", "大七和弦"], ["min7", "小七和弦"], ["dim", "减三和弦"], ["sus2", "挂二和弦"], ["sus4", "挂四和弦"], ["N", "未确定 / 无和弦"]];
+const qualities = [["maj", "大三和弦"], ["min", "小三和弦"], ["7", "属七和弦"], ["maj7", "大七和弦"], ["min7", "小七和弦"], ["dim", "减三和弦"], ["sus2", "挂二和弦"], ["sus4", "挂四和弦"], ["other", "模型扩展和弦"], ["N", "未确定 / 无和弦"]];
+const modelIds = ["structured", "spectral", "chordmini-btc", "chordmini-chordnet", "chordformer", "crema"];
+const modelLabels: Record<string, string> = { structured: "结构化和声 · 旋律与节拍", spectral: "本地频谱分析", "chordmini-btc": "ChordMini · BTC", "chordmini-chordnet": "ChordMini · ChordNet", chordformer: "ChordFormer", crema: "CREMA" };
 
-// Draw pitch-class energy without adding thousands of elements to the timeline.
+function LyricLine({ cue, time }: { cue: Cue; time: number }) {
+  if (!cue.words?.length) return <>{cueText(cue)}</>;
+  return <>{cue.words.map((word, index) => <span key={index} className={word.start <= time && time < word.end ? "harmony-word-active" : ""}>{word.text}</span>)}</>;
+}
+
+function CoveredLyrics({ cues, start, end, project, activeCue }: { cues: Cue[]; start: number; end: number; project: Project; activeCue?: Cue }) {
+  return <>{cues.map((cue, index) => <span key={`${cue.start}-${index}`} className={`harmony-covered-line ${cue === activeCue ? "playing" : ""}`}
+    style={{ "--lyric-color": lyricHighlightColor(cue, project) } as CSSProperties}
+    title={cue.words?.length ? undefined : "此行只有行级对齐，着色范围按时间比例估计"}>
+    {lyricCoverage(cue, start, end).map((part, partIndex) => <span key={partIndex} className={part.covered ? "harmony-covered-part" : undefined}>{part.text}</span>)}
+  </span>)}</>;
+}
+
 function Chroma({ analysis, time, onSeek, concealed }: { analysis: SongHarmony; time: number; onSeek: (time: number) => void; concealed: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
-    const context = canvas.current?.getContext("2d");
-    if (!context || !canvas.current) return;
-    const width = canvas.current.width;
-    context.clearRect(0, 0, width, 120);
-    if (concealed) return;
-    analysis.chroma.forEach((frame, index) => {
-      const next = analysis.chroma[index + 1]?.time ?? analysis.duration;
-      frame.values.forEach((value, pitch) => {
-        context.fillStyle = `hsl(${195 - value * 45} 45% ${12 + value * 65}%)`;
-        context.fillRect(frame.time / analysis.duration * width, (11 - pitch) * 10, Math.max(1, (next - frame.time) / analysis.duration * width), 10);
-      });
-    });
+    const surface = canvas.current;
+    const chroma = surface?.parentElement;
+    const scroll = chroma?.closest<HTMLElement>(".harmony-timeline-scroll");
+    const context = surface?.getContext("2d");
+    if (!surface || !chroma || !scroll || !context) return;
+    let pending = 0;
+    const draw = () => {
+      pending = 0;
+      const scrollBounds = scroll.getBoundingClientRect();
+      const chromaBounds = chroma.getBoundingClientRect();
+      const start = Math.max(0, scrollBounds.left - chromaBounds.left);
+      const end = Math.min(chromaBounds.width, scrollBounds.right - chromaBounds.left);
+      const width = Math.max(0, end - start);
+      if (!width) return;
+      const ratio = window.devicePixelRatio || 1;
+      const pixelWidth = Math.ceil(width * ratio);
+      const pixelHeight = Math.ceil(120 * ratio);
+      surface.style.left = `${start}px`;
+      surface.style.width = `${width}px`;
+      if (surface.width !== pixelWidth) surface.width = pixelWidth;
+      if (surface.height !== pixelHeight) surface.height = pixelHeight;
+      context.clearRect(0, 0, pixelWidth, pixelHeight);
+      if (concealed) return;
+      const scale = chromaBounds.width / analysis.duration * ratio;
+      const offset = start * ratio;
+      const rowHeight = Math.ceil(pixelHeight / 12);
+      const paint = (left: number, width: number, values: ArrayLike<number>, count = 1) => {
+        for (let pitch = 0; pitch < 12; pitch++) {
+          const value = values[pitch] / count;
+          context.fillStyle = `hsl(${195 - value * 45} 45% ${12 + value * 65}%)`;
+          context.fillRect(left, Math.floor((11 - pitch) * pixelHeight / 12), width, rowHeight);
+        }
+      };
+      const spacing = analysis.chroma.length > 1 ? analysis.chroma[1].time - analysis.chroma[0].time : analysis.duration;
+      if (spacing * scale < 1) {
+        const totals = new Float32Array(pixelWidth * 12);
+        const counts = new Uint16Array(pixelWidth);
+        analysis.chroma.forEach((frame) => {
+          const pixel = Math.floor(frame.time * scale - offset);
+          if (pixel < 0 || pixel >= pixelWidth) return;
+          counts[pixel]++;
+          frame.values.forEach((value, pitch) => { totals[pixel * 12 + pitch] += value; });
+        });
+        counts.forEach((count, pixel) => {
+          if (count) paint(pixel, 1, totals.subarray(pixel * 12, pixel * 12 + 12), count);
+        });
+      } else {
+        analysis.chroma.forEach((frame, index) => {
+          const next = analysis.chroma[index + 1]?.time ?? analysis.duration;
+          const left = Math.floor(frame.time * scale - offset);
+          const right = Math.ceil(next * scale - offset);
+          if (right > 0 && left < pixelWidth) paint(left, Math.max(1, right - left), frame.values);
+        });
+      }
+    };
+    const schedule = () => { if (!pending) pending = requestAnimationFrame(draw); };
+    const observer = new ResizeObserver(schedule);
+    observer.observe(scroll);
+    observer.observe(chroma);
+    scroll.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    schedule();
+    return () => {
+      cancelAnimationFrame(pending);
+      observer.disconnect();
+      scroll.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+    };
   }, [analysis, concealed]);
   return <div className="song-chroma-row"><div className="chroma-labels" aria-hidden="true">{[...noteNames].reverse().map((note) => <span key={note}>{concealed ? "·" : note}</span>)}</div>
     <div className="song-chroma" role="slider" aria-label="音级能量时间定位" tabIndex={0} aria-valuemin={0} aria-valuemax={analysis.duration} aria-valuenow={Math.min(time, analysis.duration)} onPointerDown={(event) => {
@@ -37,7 +116,7 @@ function Chroma({ analysis, time, onSeek, concealed }: { analysis: SongHarmony; 
     }} onKeyDown={(event) => {
       const target = event.key === "ArrowRight" ? time + 1 : event.key === "ArrowLeft" ? time - 1 : event.key === "Home" ? 0 : event.key === "End" ? analysis.duration : null;
       if (target !== null) { event.preventDefault(); onSeek(Math.max(0, Math.min(analysis.duration, target))); }
-    }}><canvas ref={canvas} width={1200} height={120} role="img" aria-label={concealed ? "听辨中，音级提示已隐藏" : "十二音级随时间的能量，亮色表示较强"} />
+    }}><canvas ref={canvas} role="img" aria-label={concealed ? "听辨中，音级提示已隐藏" : "十二音级随时间的能量，亮色表示较强"} />
       {concealed && <span className="chroma-hidden">先听原曲，再查看音级与和弦</span>}<i className="harmony-playhead" style={{ left: `${time / analysis.duration * 100}%` }} /></div>
   </div>;
 }
@@ -52,7 +131,10 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
   const [scoreBeats, setScoreBeats] = useState(4);
   const [scoreOffset, setScoreOffset] = useState(0);
   const [source, setSource] = useState("auto");
+  const [model, setModel] = useState("spectral");
+  const [meterSections, setMeterSections] = useState<MeterSection[]>([]);
   const [busy, setBusy] = useState(false);
+  const [confirmAnalysis, setConfirmAnalysis] = useState(false);
   const [jobId, setJobId] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -67,11 +149,12 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
   const [answerRoot, setAnswerRoot] = useState(0);
   const [answerQuality, setAnswerQuality] = useState("maj");
   const [answerMessage, setAnswerMessage] = useState("");
-  const [page, setPage] = useState(0);
+  const [showModelNames, setShowModelNames] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [startDraft, setStartDraft] = useState("");
   const [endDraft, setEndDraft] = useState("");
   const audio = useRef<HTMLAudioElement>(null);
+  const progressionScroll = useRef<HTMLDivElement>(null);
   const position = useRef(0);
   const restorePosition = useRef<number | null>(null);
   position.current = time;
@@ -83,6 +166,11 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
   const pending = busy || (!!jobId && !job) || !!job && ["queued", "running"].includes(job.status);
   const concealed = quiz && !revealed;
   const segment = analysis?.segments[selected];
+  const contextTime = segment && time >= segment.start && time < segment.end ? time : segment?.start ?? 0;
+  const selectedKey = analysis && segment ? localHarmonyKey(analysis, contextTime) : null;
+  const selectedBar = analysis?.structure?.bars.find((bar) => segment && bar.start <= contextTime && contextTime < bar.end);
+  const invalidMeter = meterSections.some((section, index) => !Number.isFinite(section.start) || section.start < 0
+    || section.start >= (analysis?.duration ?? 7200) || index > 0 && section.start <= meterSections[index - 1].start);
   const startValue = startDraft.trim() ? Number(startDraft) : NaN;
   const endValue = endDraft.trim() ? Number(endDraft) : NaN;
   const timingDraft = !!segment && (startValue !== segment.start || endValue !== segment.end);
@@ -90,6 +178,21 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
     && (analysis.segments[selected - 1]?.end || 0) <= startValue && startValue < endValue
     && endValue <= (analysis.segments[selected + 1]?.start ?? analysis.duration);
   const currentIndex = analysis ? activeSegmentIndex(analysis.segments, time) : -1;
+  const progression = useVirtualizer<HTMLDivElement, HTMLButtonElement>({
+    count: analysis?.segments.length ?? 0,
+    getScrollElement: () => progressionScroll.current,
+    estimateSize: () => 120,
+    overscan: 4,
+  });
+  const alignedCues = useMemo(() => alignedReferenceCues(lyricProject), [lyricProject]);
+  const currentCue = activeCues(alignedCues, time)[0];
+  const selectedCues = segment ? alignedCues.filter((cue) => cue.start < segment.end && cue.end > segment.start) : [];
+  const comparisons = useMemo(() => Object.entries(result?.analyses || {}).filter(([id, value]) =>
+    id !== result?.current_model && value.same_source && !value.source_changed), [result]);
+  const otherChordsAt = (at: number, currentLabel: string) => comparisons.flatMap(([id, value]) => {
+    const index = activeSegmentIndex(value.analysis.segments, at);
+    return index < 0 ? [] : [{ id, label: chordLabel(value.analysis.segments[index]) }];
+  }).sort((a, b) => sharedChordCharacters(currentLabel, b.label) - sharedChordCharacters(currentLabel, a.label));
   const markDirty = (value: boolean) => { dirty.current = value; onDirty(value); };
   const updatePlayback = (media: HTMLAudioElement) => {
     if (restorePosition.current !== null) return;
@@ -106,7 +209,9 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
       const lyrics = asset?.kind === "project" ? await api<Project>(`/assets/${assetId}/project`) : undefined;
       if (request !== generation.current) return;
       if (value.revision !== result?.revision) restorePosition.current = position.current;
-      setResult(value); setAnalysis(value.analysis || undefined); setSelected(0); setPage(0);
+      setResult(value); setAnalysis(value.analysis || undefined); setSelected(0); progressionScroll.current?.scrollTo({ top: 0 });
+      setMeterSections(value.analyses?.structured?.analysis.structure?.meter_sections || []);
+      if (value.current_model) setModel(value.current_model);
       setLyricProject(lyrics);
       setStartDraft(String(value.analysis?.segments[0]?.start ?? "")); setEndDraft(String(value.analysis?.segments[0]?.end ?? ""));
       setJobId(value.job_id || ""); setLoop(false); setRevealed(false); setAnswerMessage(""); markDirty(false);
@@ -142,7 +247,8 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
     if (playing) frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
   }, [playing, loop, segment?.start, segment?.end]);
-  useEffect(() => { if (follow && currentIndex >= 0 && !loop) { setSelected(currentIndex); setPage(Math.floor(currentIndex / 40)); } }, [follow, currentIndex, loop]);
+  useEffect(() => { if (follow && currentIndex >= 0 && !loop) { setSelected(currentIndex); progression.scrollToIndex(currentIndex, { align: "auto" }); } }, [follow, currentIndex, loop]);
+  useEffect(() => { progression.measure(); }, [analysis?.segments, lyricProject, showModelNames, quiz]);
   useEffect(() => { setRevealed(false); setAnswerMessage(""); }, [selected, quiz]);
   useEffect(() => { setStartDraft(String(segment?.start ?? "")); setEndDraft(String(segment?.end ?? "")); }, [selected, segment?.start, segment?.end]);
 
@@ -154,7 +260,7 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
   const selectSegment = (index: number) => {
     if (!analysis) return;
     if (timingDraft) { setError("请先应用或还原当前片段的起止时间。"); return; }
-    setSelected(index); setFollow(false); setPage(Math.floor(index / 40)); setLoop(false); seek(analysis.segments[index].start);
+    setSelected(index); setFollow(false); progression.scrollToIndex(index, { align: "auto" }); setLoop(false); seek(analysis.segments[index].start);
   };
   const playSegment = async (repeat = false) => {
     if (!segment || !audio.current || timingDraft) return;
@@ -182,7 +288,9 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
   const edit = (value: Partial<Segment>) => {
     if (!analysis || !segment || pending) return;
     setFollow(false); setLoop(false);
-    setAnalysis({ ...analysis, segments: analysis.segments.map((item, index) => index === selected ? { ...item, ...value, reviewed: true } : item) }); markDirty(true);
+    const changedChord = value.root !== undefined || value.quality !== undefined;
+    setAnalysis({ ...analysis, segments: analysis.segments.map((item, index) => index === selected ?
+      { ...item, ...(changedChord ? { symbol: null, pitches: [], bass: null } : {}), ...value, reviewed: true } : item) }); markDirty(true);
   };
   const download = (blob: Blob, suffix: string, kind = "harmony") => {
     const url = URL.createObjectURL(blob), link = document.createElement("a");
@@ -190,9 +298,14 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
     document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   const audioUrl = `/api/assets/${encodeURIComponent(assetId)}/harmony/audio?${new URLSearchParams({ token: readToken(), revision: result?.revision || "" })}`;
-  const visibleSegments = analysis?.segments.slice(page * 40, (page + 1) * 40) || [];
-  const visibleCue = lyricProject?.cues.find(cue => cue.start <= time && time < cue.end)
-    || lyricProject?.cues.find(cue => cue.start > time && cue.start - time < 3);
+  const visibleCue = currentCue || alignedCues.find(cue => cue.start > time && cue.start - time < 3);
+  const analyzeSong = async () => {
+    if (model === "structured" && invalidMeter) { setError("拍号变化点须按时间递增且位于歌曲内。"); return; }
+    setConfirmAnalysis(false); setBusy(true); setError(""); setMessage("");
+    const request = generation.current;
+    try { const value = await post<Job>(`/assets/${assetId}/harmony/analyze`, { source, model, ...(model === "structured" ? { meter_sections: meterSections } : {}) }); onJob(value); if (request === generation.current) { setJobId(value.id); markDirty(false); } }
+    catch (cause) { if (request === generation.current) setError((cause as Error).message); } finally { if (request === generation.current) setBusy(false); }
+  };
 
   return <section className="page-enter harmony-page song-harmony">
     <div className="section-heading"><div><Typography variant="h4">和声练习</Typography><Typography color="text.secondary">解析歌曲的和弦进行，沿时间轴查看、循环听辨和校正。</Typography></div><Button onClick={onCreate}>导入歌曲</Button></div>
@@ -202,14 +315,39 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
         markDirty(false); void synth.current?.suspend(); setAssetId(event.target.value);
       }}>{songs.map((song) => <MenuItem key={song.id} value={song.id}>{song.title}</MenuItem>)}</TextField>
       <TextField select label="分析音轨" value={source} disabled={pending} onChange={(event) => setSource(event.target.value)} sx={{ minWidth: 190 }}><MenuItem value="auto">自动 · 优先伴奏</MenuItem><MenuItem value="source">原始歌曲</MenuItem><MenuItem value="instrumental" disabled={asset?.kind !== "project"}>工程伴奏</MenuItem></TextField>
-      <Button variant="contained" disabled={!asset || pending || !result} onClick={async () => {
-        if (analysis && !window.confirm("重新分析会替换当前和声结果及手工修正，继续吗？")) return;
-        setBusy(true); setError(""); setMessage("");
+      <TextField select label="和弦模型" value={model} disabled={pending} onChange={(event) => setModel(event.target.value)} sx={{ minWidth: 190 }}>{modelIds.map((id) => <MenuItem value={id} key={id}>{modelLabels[id]}{result?.models?.[id]?.ready === false ? " · 未准备" : ""}</MenuItem>)}</TextField>
+      {!!result?.current_model && <TextField select label="已保存的模型分析" value={result.current_model} disabled={pending} onChange={async (event) => {
+        if (dirty.current && !window.confirm("切换模型会放弃未保存的和弦校正，继续吗？")) return;
+        setBusy(true); setError("");
         const request = generation.current;
-        try { const value = await post<Job>(`/assets/${assetId}/harmony/analyze`, { source }); onJob(value); if (request === generation.current) { setJobId(value.id); markDirty(false); } }
-        catch (cause) { if (request === generation.current) setError((cause as Error).message); } finally { if (request === generation.current) setBusy(false); }
-      }}>{analysis ? "重新分析歌曲" : "分析歌曲"}</Button>
+        try {
+          const value = await api<Result>(`/assets/${assetId}/harmony/select`, { method: "PUT", body: JSON.stringify({ revision: result.revision, model: event.target.value }) });
+          if (request !== generation.current) return;
+          restorePosition.current = position.current;
+          setResult(value); setAnalysis(value.analysis || undefined); setSelected(0); progressionScroll.current?.scrollTo({ top: 0 });
+          setModel(value.current_model || "spectral"); markDirty(false);
+        } catch (cause) { if (request === generation.current) setError((cause as Error).message); }
+        finally { if (request === generation.current) setBusy(false); }
+      }} sx={{ minWidth: 190 }}>{modelIds.filter((id) => result.analyses?.[id]).map((id) => <MenuItem key={id} value={id}>{modelLabels[id]}{result.analyses[id].source_changed ? " · 音源已变" : ""}</MenuItem>)}</TextField>}
+      <Button variant="contained" disabled={!asset || pending || !result || result.models?.[model]?.ready === false} onClick={() => { if (analysis) setConfirmAnalysis(true); else void analyzeSong(); }}>{analysis ? "重新分析歌曲" : "分析歌曲"}</Button>
     </div>
+    {model === "structured" && <Stack className="panel" sx={{ p: 2, mb: 2, gap: 1.5 }}>
+      <Typography variant="subtitle1">分段拍号（可选）</Typography>
+      <Typography variant="body2" color="text.secondary">填写每段首拍的时间与拍号，起点对齐最近拍点，持续到下一段。当前支持四分音符为一拍；重新分析后生效。未设置的部分显示重拍候选区间。</Typography>
+      {meterSections.map((section, index) => <Stack key={index} direction="row" sx={{ gap: 1, flexWrap: "wrap", alignItems: "center" }}>
+        <TextField label={`第 ${index + 1} 段首拍（秒）`} type="number" size="small" value={section.start} disabled={pending} onChange={(event) => setMeterSections(meterSections.map((item, i) => i === index ? { ...item, start: Number(event.target.value) } : item))} />
+        <TextField select label={`第 ${index + 1} 段拍号`} size="small" value={section.numerator} disabled={pending} sx={{ minWidth: 120 }} onChange={(event) => setMeterSections(meterSections.map((item, i) => i === index ? { ...item, numerator: Number(event.target.value) } : item))}>{Array.from({ length: 11 }, (_, i) => i + 2).map((beats) => <MenuItem key={beats} value={beats}>{beats}/4</MenuItem>)}</TextField>
+        <Button disabled={pending} onClick={() => setMeterSections(meterSections.filter((_, i) => i !== index))}>移除第 {index + 1} 段</Button>
+      </Stack>)}
+      <Button sx={{ alignSelf: "flex-start" }} disabled={pending || meterSections.length >= 64} onClick={() => setMeterSections([...meterSections, { start: Number(Math.max(time, (meterSections.at(-1)?.start ?? -1) + 1).toFixed(3)), numerator: 4, denominator: 4 }])}>添加拍号段</Button>
+      {invalidMeter && <Alert severity="warning">拍号变化点须按时间递增且位于歌曲内。</Alert>}
+    </Stack>}
+    <Dialog open={confirmAnalysis} onClose={() => setConfirmAnalysis(false)} aria-labelledby="harmony-analysis-confirm-title">
+      <DialogTitle id="harmony-analysis-confirm-title">重新分析歌曲</DialogTitle>
+      <DialogContent><DialogContentText>将更新 {modelLabels[model]} 的分析结果及手工校正。确认开始分析吗？</DialogContentText></DialogContent>
+      <DialogActions><Button onClick={() => setConfirmAnalysis(false)}>取消</Button><Button variant="contained" disabled={pending} onClick={() => void analyzeSong()}>开始分析</Button></DialogActions>
+    </Dialog>
+    {result?.models?.[model]?.ready === false && <Alert severity="info" sx={{ my: 1 }}>所选模型需要先准备官方源码、权重和运行依赖。路径与步骤见 <a href="https://github.com/DogTwoMey/bili-ktv/blob/main/docs/SONG_HARMONY.md" target="_blank" rel="noreferrer">歌曲和声文档</a>。</Alert>}
     {!songs.length && <Alert severity="info">先在创作页上传音频、视频或制作链接歌曲，再回到这里分析。</Alert>}
     {error && <Alert severity="error" sx={{ my: 2 }} onClose={() => setError("")}>{error}<Button disabled={pending} onClick={() => { if (!dirty.current || window.confirm("重新载入会放弃未保存的修改，继续吗？")) void load(); }}>重新载入</Button></Alert>}
     {message && <Alert severity="success" sx={{ my: 2 }}>{message}</Alert>}
@@ -225,16 +363,17 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
           <Typography variant="caption" color="text.secondary">调性与和弦是待听审的估计；匹配度不是正确率。</Typography>
         </Stack>
         {analysis.warnings.map((warning, index) => <Typography key={index} variant="body2" color="text.secondary">{warning}</Typography>)}
+        {analysis.structure && <Typography variant="body2">{analysis.structure.bars.length} 个小节区间 · 旋律有效覆盖 {Math.round(analysis.structure.melody_coverage * 100)}% · 调性与节奏随小节估计</Typography>}
         <audio ref={audio} aria-label="歌曲和声试听" controls src={audioUrl} preload="metadata" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onLoadedMetadata={(event) => { event.currentTarget.playbackRate = rate; event.currentTarget.preservesPitch = true; const restored = Math.min(restorePosition.current ?? position.current, event.currentTarget.duration); restorePosition.current = null; event.currentTarget.currentTime = restored; setTime(restored); }} onTimeUpdate={(event) => updatePlayback(event.currentTarget)} onSeeked={(event) => updatePlayback(event.currentTarget)} onEnded={() => {
           if (loop && segment && audio.current) { audio.current.currentTime = segment.start; void audio.current.play().catch(() => setError("请点击播放继续循环。")); } else setPlaying(false);
         }} onError={() => setError("歌曲试听音轨无法读取，请检查素材并重新载入。")} />
         {asset && <Waveform assetId={assetId} time={time} onSeek={seek} source="harmony" revision={result?.revision} />}
         {visibleCue && <div className="harmony-lyric-pair" aria-label="和弦与歌词同步视图">
-          <div className="harmony-lyric-chords">{analysis.segments.map((item, index) => item.start < visibleCue.end && item.end > visibleCue.start && chordLabel(item) !== "N" ?
+          <div className="harmony-lyric-chords">{analysis.segments.map((item, index) => item.start < visibleCue.end && item.end > visibleCue.start && chordLabel(item) !== "/" ?
             <button key={index} style={{ left: `${Math.max(0, Math.min(95, (item.start - visibleCue.start) / (visibleCue.end - visibleCue.start) * 100))}%` }}
               onClick={() => selectSegment(index)} aria-label={`跳转到 ${chordLabel(item)} 和弦`}>{concealed ? "?" : chordLabel(item)}</button> : null)}</div>
           {visibleCue.singer_id && lyricProject && <div className="harmony-lyric-singer">{singerLabel(visibleCue, lyricProject)}</div>}
-          <div className="harmony-lyric-text">{cueText(visibleCue)}</div>
+          <div className="harmony-lyric-text"><LyricLine cue={visibleCue} time={time} /></div>
         </div>}
         {lyricProject && !lyricProject.cues.length && <Typography variant="body2" color="text.secondary">为工程添加歌词后，这里会显示和弦与歌词的同步视图。</Typography>}
         <Stack direction="row" sx={{ gap: 2, flexWrap: "wrap", alignItems: "center", mt: 1 }}><Typography>{formatTime(time)} / {formatTime(analysis.duration)}</Typography>
@@ -243,15 +382,23 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
         </Stack>
       </div>
       <div className="panel harmony-timeline-panel"><div className="harmony-timeline-heading"><Typography variant="h6">和弦时间轴</Typography><Stack direction="row" sx={{ gap: 2, alignItems: "center" }}><Typography variant="caption">缩放</Typography><Slider aria-label="和弦时间轴缩放" min={1} max={8} step={1} value={zoom} onChange={(_, value) => setZoom(Number(value))} sx={{ width: 100 }} /></Stack></div>
+        {currentCue && <div className="harmony-timeline-current-lyric" aria-label="当前对齐歌词"><LyricLine cue={currentCue} time={time} /></div>}
         <div className="harmony-timeline-scroll"><div style={{ width: `${zoom * 100}%` }}><Chroma analysis={analysis} time={time} onSeek={seek} concealed={quiz} />
-          <div className="chord-timeline">{analysis.segments.map((item, index) => <button key={index} className={`${index === selected ? "selected" : ""} ${index === currentIndex ? "playing" : ""} ${item.confidence < .77 && !item.reviewed ? "uncertain" : ""}`} style={{ left: `${item.start / analysis.duration * 100}%`, width: `${(item.end - item.start) / analysis.duration * 100}%` }} aria-label={`${formatTime(item.start)} ${quiz ? "和弦片段" : chordLabel(item)}`} aria-pressed={index === selected} onClick={() => selectSegment(index)} title={`${item.start.toFixed(2)}–${item.end.toFixed(2)} 秒${quiz ? "" : ` · ${chordLabel(item)}`}`}>{quiz ? "?" : chordLabel(item)}</button>)}</div>
+          <div className="harmony-current-model">{modelLabels[result?.current_model || ""] || "当前和声分析"} · 当前轨道</div>
+          <div className="chord-timeline">{analysis.segments.map((item, index) => <button key={index} className={`${index === selected ? "selected" : ""} ${index === currentIndex ? "playing" : ""} ${(analysis.method.startsWith("spectral-") ? item.confidence < .77 : analysis.method !== "crema") && !item.reviewed ? "uncertain" : ""}`} style={{ left: `${item.start / analysis.duration * 100}%`, width: `${(item.end - item.start) / analysis.duration * 100}%` }} aria-label={`${formatTime(item.start)} ${quiz ? "和弦片段" : chordLabel(item)}`} aria-pressed={index === selected} onClick={() => selectSegment(index)} title={`${item.start.toFixed(2)}–${item.end.toFixed(2)} 秒${quiz ? "" : ` · ${chordLabel(item)}`}`}>{quiz ? "?" : chordLabel(item)}</button>)}</div>
+          {!concealed && comparisons.map(([id, value]) => <div className="harmony-comparison-lane" key={id}><span>{modelLabels[id]}</span><div className="chord-timeline">{value.analysis.segments.map((item, index) => <span key={index} className={item.start <= time && time < item.end ? "playing" : ""} style={{ left: `${item.start / analysis.duration * 100}%`, width: `${(item.end - item.start) / analysis.duration * 100}%` }} title={`${modelLabels[id]} · ${formatTime(item.start)} · ${chordLabel(item)}`}>{chordLabel(item)}</span>)}</div></div>)}
+          {!concealed && analysis.structure && <div className="harmony-comparison-lane"><span>小节 / 重拍候选区间 · 局部调性 · 节奏</span><div className="chord-timeline">{analysis.structure.bars.map((bar, index) => <button key={index} onClick={() => seek(bar.start)} style={{ left: `${bar.start / analysis.duration * 100}%`, width: `${(bar.end - bar.start) / analysis.duration * 100}%` }} title={`第 ${index + 1} 区间 · ${barMeterLabel(bar)} · ${Math.round(bar.bpm)} BPM${bar.key ? ` · ${noteNames[bar.key.root]}${bar.key.mode === "major" ? "大调" : "小调"}（估计）` : ""}`}>{index + 1} · {barMeterLabel(bar)}</button>)}</div></div>}
+          {!!alignedCues.length && <div className="harmony-lyrics-timeline" aria-label="对齐歌词时间轴">{alignedCues.map((cue, index) => <button key={index} className={cue === currentCue ? "active" : ""} style={{ left: `${cue.start / analysis.duration * 100}%`, width: `${(cue.end - cue.start) / analysis.duration * 100}%` }} onClick={() => seek(cue.start)} title={cueText(cue)}>{cueText(cue)}</button>)}</div>}
           <div className="timeline-scale"><span>0:00</span><span>{formatTime(analysis.duration / 2)}</span><span>{formatTime(analysis.duration)}</span></div>
         </div></div><Typography variant="caption" color="text.secondary">上图显示十二音级的能量。点击和弦定位；斜纹表示匹配偏弱、需要听审的片段。罗马数字按参考调性标注音级。</Typography>
       </div>
       <div className="harmony-workbench"><div className="panel harmony-inspector">
         {segment ? <><Typography variant="overline">片段 {selected + 1} · {segment.start.toFixed(2)}–{segment.end.toFixed(2)} 秒</Typography>
-          <Typography variant="h4">{concealed ? "听一听，这是什么和弦？" : `${chordLabel(segment)}${analysis.key ? ` · ${chordRoman(segment, analysis.key)}` : ""}`}</Typography>
-          {!concealed && <Typography color="text.secondary">{segment.reviewed ? "手工校正" : `匹配度 ${Math.round(segment.confidence * 100)}%`} · {chordNotes(segment).map((note) => noteNames[note % 12]).join(" · ") || "请结合原曲判断此段和声"}</Typography>}
+          <Typography variant="h4">{concealed ? "听一听，这是什么和弦？" : `${chordLabel(segment)}${selectedKey ? ` · ${chordRoman(segment, selectedKey)}` : ""}`}</Typography>
+          {!concealed && selectedBar && <Typography variant="body2" sx={{ my: 1 }}>{barMeterLabel(selectedBar)} · {Math.round(selectedBar.bpm)} BPM · 局部调性（估计）：{selectedKey ? `${noteNames[selectedKey.root]}${selectedKey.mode === "major" ? "大调" : "小调"}${selectedKey.confidence < .3 ? "（待核对）" : ""}` : "未确定"} · 半拍起音强弱：{selectedBar.pattern.map((value) => value > .65 ? "●" : value > .25 ? "◐" : "·").join(" ")}</Typography>}
+          {!concealed && !!comparisons.length && <div className="harmony-other-chords">{otherChordsAt(segment.start <= time && time < segment.end ? time : (segment.start + segment.end) / 2, chordLabel(segment)).map(({ id, label }) => <span key={id}>{modelLabels[id]}：<strong>{label}</strong></span>)}</div>}
+          {lyricProject && !!segment && !!selectedCues.length && <div className={`harmony-segment-lyric ${currentCue && selectedCues.includes(currentCue) ? "active" : ""}`}><span>对齐歌词</span><CoveredLyrics cues={selectedCues} start={segment.start} end={segment.end} project={lyricProject} activeCue={currentCue} /></div>}
+          {!concealed && <Typography color="text.secondary">{segment.reviewed ? "手工校正" : analysis.method === "crema" ? `模型置信值 ${Math.round(segment.confidence * 100)}%` : analysis.method.startsWith("spectral-") ? `模板匹配度 ${Math.round(segment.confidence * 100)}%` : "模型估计 · 待核对"} · {chordNotes(segment).map((note) => noteNames[note % 12]).join(" · ") || "请结合原曲判断此段和声"}</Typography>}
           <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", my: 2 }}><Button variant="contained" disabled={result?.source_changed || timingDraft} onClick={() => void playSegment()}>听原曲此段</Button><Button variant={loop ? "contained" : "outlined"} disabled={result?.source_changed || timingDraft} onClick={() => { if (loop) setLoop(false); else void playSegment(true); }}>{loop ? "结束循环" : "循环此段"}</Button><Button onClick={() => { audio.current?.pause(); void synth.current?.suspend(); }}>停止试听</Button></Stack>
           {concealed ? <Stack spacing={2}><Typography variant="body2">先听原曲，再选择根音和性质。揭示的是当前分析结果，可以在听审后修正。</Typography>
             <Stack direction="row" spacing={1}><TextField select fullWidth label="听辨根音" value={answerRoot} onChange={(event) => setAnswerRoot(Number(event.target.value))}>{noteNames.map((name, index) => <MenuItem value={index} key={name}>{name}</MenuItem>)}</TextField><TextField select fullWidth label="听辨性质" value={answerQuality} onChange={(event) => setAnswerQuality(event.target.value)}>{qualities.map(([value, label]) => <MenuItem value={value} key={value}>{label}</MenuItem>)}</TextField></Stack>
@@ -261,23 +408,39 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
             <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", mb: 2 }}><Button disabled={!chordNotes(segment).length} onClick={() => void audition(chordNotes(segment))}>和弦示范</Button><Button disabled={!chordNotes(segment).length} onClick={() => void audition(chordNotes(segment), true)}>分解示范</Button>{quiz && <Button disabled={timingDraft} onClick={() => { setRevealed(false); setAnswerMessage(""); }}>再次听辨</Button>}</Stack>
             <div className="chord-note-buttons">{noteNames.map((name, index) => <button key={name} className={chordNotes(segment).some((note) => note % 12 === index) ? "active" : ""} onClick={() => void audition([48 + index])} aria-label={`试听音级 ${name}`}>{name}</button>)}</div>
             <fieldset disabled={pending} className="harmony-correction"><legend>校正当前片段</legend>
-              <TextField select label="和弦根音" value={segment.root ?? 0} disabled={pending || segment.quality === "N"} onChange={(event) => edit({ root: Number(event.target.value) })}>{noteNames.map((name, index) => <MenuItem value={index} key={name}>{name}</MenuItem>)}</TextField>
-              <TextField select label="和弦性质" value={segment.quality} disabled={pending} onChange={(event) => edit({ quality: event.target.value as Segment["quality"], root: event.target.value === "N" ? null : segment.root ?? 0 })}>{qualities.map(([value, label]) => <MenuItem value={value} key={value}>{label}</MenuItem>)}</TextField>
+              <TextField select label="和弦根音" value={segment.root ?? 0} disabled={pending || ["N", "other"].includes(segment.quality)} onChange={(event) => edit({ root: Number(event.target.value) })}>{noteNames.map((name, index) => <MenuItem value={index} key={name}>{name}</MenuItem>)}</TextField>
+              <TextField select label="和弦性质" value={segment.quality} disabled={pending} onChange={(event) => edit({ quality: event.target.value as Segment["quality"], root: event.target.value === "N" ? null : segment.root ?? 0 })}>{qualities.map(([value, label]) => <MenuItem value={value} key={value} disabled={value === "other"}>{label}</MenuItem>)}</TextField>
               <TextField type="number" label="开始（秒）" value={startDraft} error={timingDraft && !timingValid} onChange={(event) => { setStartDraft(event.target.value); markDirty(true); setFollow(false); }} slotProps={{ htmlInput: { min: analysis.segments[selected - 1]?.end || 0, max: endValue, step: .01 } }} />
               <TextField type="number" label="结束（秒）" value={endDraft} error={timingDraft && !timingValid} onChange={(event) => { setEndDraft(event.target.value); markDirty(true); setFollow(false); }} slotProps={{ htmlInput: { min: startValue, max: analysis.segments[selected + 1]?.start ?? analysis.duration, step: .01 } }} />
             </fieldset>
             {timingDraft && <Stack spacing={1} sx={{ mt: 1 }}>{!timingValid && <Typography color="error" variant="caption">起止时间需递增、位于歌曲内且不与相邻片段重叠。</Typography>}<Stack direction="row" spacing={1}><Button disabled={pending || !timingValid} onClick={() => edit({ start: startValue, end: endValue })}>应用起止时间</Button><Button disabled={pending} onClick={() => { setStartDraft(String(segment.start)); setEndDraft(String(segment.end)); }}>还原起止时间</Button></Stack></Stack>}
-            <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", my: 1 }}><Button disabled={pending || timingDraft || time <= segment.start + .1 || time >= segment.end - .1} onClick={() => { setAnalysis({ ...analysis, segments: [...analysis.segments.slice(0, selected), { ...segment, end: time, reviewed: true }, { ...segment, start: time, reviewed: true }, ...analysis.segments.slice(selected + 1)] }); markDirty(true); setLoop(false); }}>在播放位置拆分</Button><Button disabled={pending || timingDraft || selected === 0} onClick={() => { const previous = analysis.segments[selected - 1]; setAnalysis({ ...analysis, segments: [...analysis.segments.slice(0, selected - 1), { ...previous, end: segment.end, reviewed: true }, ...analysis.segments.slice(selected + 1)] }); setSelected(selected - 1); setPage(Math.floor((selected - 1) / 40)); markDirty(true); setLoop(false); }}>并入前一和弦</Button></Stack>
+            <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", my: 1 }}><Button disabled={pending || timingDraft || time <= segment.start + .1 || time >= segment.end - .1} onClick={() => { setAnalysis({ ...analysis, segments: [...analysis.segments.slice(0, selected), { ...segment, end: time, reviewed: true }, { ...segment, start: time, reviewed: true }, ...analysis.segments.slice(selected + 1)] }); markDirty(true); setLoop(false); }}>在播放位置拆分</Button><Button disabled={pending || timingDraft || selected === 0} onClick={() => { const previous = analysis.segments[selected - 1]; setAnalysis({ ...analysis, segments: [...analysis.segments.slice(0, selected - 1), { ...previous, end: segment.end, reviewed: true }, ...analysis.segments.slice(selected + 1)] }); setSelected(selected - 1); progression.scrollToIndex(selected - 1, { align: "auto" }); markDirty(true); setLoop(false); }}>并入前一和弦</Button></Stack>
             {!!segment.alternatives?.length && <Typography variant="body2" color="text.secondary">其他候选：{segment.alternatives.map((item) => `${chordLabel(item)} ${Math.round(item.confidence * 100)}%`).join(" / ")}</Typography>}
           </>}
         </> : <Typography>在时间轴选择一个和声片段。</Typography>}
-      </div><div className="panel harmony-segments"><Typography variant="h6">歌曲进行</Typography>
-        <div className="song-segment-list">{visibleSegments.map((item, index) => <button key={page * 40 + index} className={page * 40 + index === selected ? "selected" : ""} onClick={() => selectSegment(page * 40 + index)}><span>{formatTime(item.start)}</span><strong>{quiz ? "?" : chordLabel(item)}</strong><span>{quiz ? "待听辨" : chordRoman(item, analysis.key)}</span><small>{item.reviewed ? "已校正" : item.quality === "N" || item.confidence < .77 ? "待听审" : `${Math.round(item.confidence * 100)}%`}</small></button>)}</div>
-        <Stack direction="row" sx={{ justifyContent: "space-between", mt: 1 }}><Button disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</Button><Typography variant="caption">{page + 1} / {Math.max(1, Math.ceil(analysis.segments.length / 40))}</Typography><Button disabled={(page + 1) * 40 >= analysis.segments.length} onClick={() => setPage(page + 1)}>下一页</Button></Stack>
+      </div><div className="panel harmony-segments"><div className="harmony-progression-heading"><Typography variant="h6">歌曲进行</Typography><FormControlLabel label="显示模型名称" control={<Switch size="small" checked={showModelNames} onChange={(_, checked) => setShowModelNames(checked)} />} /></div>
+        <div className="song-segment-list" ref={progressionScroll} tabIndex={0} aria-label={`歌曲进行，共 ${analysis.segments.length} 个和弦`} onWheel={() => setFollow(false)} onTouchStart={() => setFollow(false)} onKeyDown={(event) => { if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End"].includes(event.key)) setFollow(false); }}>
+          <div className="song-segment-spacer" style={{ height: progression.getTotalSize() }}>{progression.getVirtualItems().map(({ key, index, start }) => {
+            const item = analysis.segments[index];
+            const lyrics = alignedCues.filter((cue) => cue.start < item.end && cue.end > item.start);
+            const otherChords = concealed ? [] : otherChordsAt((item.start + item.end) / 2, chordLabel(item));
+            return <button key={key} data-index={index} ref={progression.measureElement} style={{ transform: `translateY(${start}px)` }} className={`song-segment-row ${index === selected ? "selected" : ""} ${index === currentIndex ? "playing" : ""}`} onClick={() => selectSegment(index)}>
+              <span>{formatTime(item.start)}</span><span className="harmony-row-chord"><strong>{quiz ? "?" : chordLabel(item)}</strong>{!!otherChords.length && <span className="harmony-comparison-label">备选和弦</span>}</span>
+              <span className="harmony-row-context">{lyricProject && lyrics.length ? <span className="harmony-row-lyric"><CoveredLyrics cues={lyrics} start={item.start} end={item.end} project={lyricProject} activeCue={currentCue} /></span> : <span>{alignedCues.length ? "此处无对齐歌词" : quiz ? "待听辨" : chordRoman(item, localHarmonyKey(analysis, item.start))}</span>}{!!otherChords.length && <span className="harmony-row-comparisons">{otherChords.map(({ id, label }) => <span key={id} title={modelLabels[id]}>{showModelNames && `${modelLabels[id]}：`}<strong>{label}</strong></span>)}</span>}</span>
+              <small>{item.reviewed ? "已校正" : analysis.method === "crema" ? `置信值 ${Math.round(item.confidence * 100)}%` : !analysis.method.startsWith("spectral-") || item.quality === "N" || item.confidence < .77 ? "待听审" : `${Math.round(item.confidence * 100)}%`}</small>
+            </button>;
+          })}</div>
+        </div>
       </div></div>
       <div className="panel harmony-actions"><Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
-        <Button variant="contained" disabled={pending || timingDraft || result?.source_changed} onClick={async () => { setBusy(true); setError(""); const request = generation.current; try { const saved = await api<Result>(`/assets/${assetId}/harmony`, { method: "PUT", body: JSON.stringify({ revision: result?.revision, analysis }) }); if (request === generation.current) { if (saved.revision !== result?.revision) restorePosition.current = position.current; setResult(saved); setAnalysis(saved.analysis || undefined); markDirty(false); setMessage("和声校正已保存。"); } } catch (cause) { if (request === generation.current) setError((cause as Error).message); } finally { if (request === generation.current) setBusy(false); } }}>保存校正</Button>
+        <Button variant="contained" disabled={pending || timingDraft || result?.source_changed} onClick={async () => { setBusy(true); setError(""); const request = generation.current; try { const saved = await api<Result>(`/assets/${assetId}/harmony`, { method: "PUT", body: JSON.stringify({ revision: result?.revision, analysis: { key: analysis.key, segments: analysis.segments } }) }); if (request === generation.current) { if (saved.revision !== result?.revision) restorePosition.current = position.current; setResult(saved); setAnalysis(saved.analysis || undefined); markDirty(false); setMessage("和声校正已保存。"); } } catch (cause) { if (request === generation.current) setError((cause as Error).message); } finally { if (request === generation.current) setBusy(false); } }}>保存校正</Button>
         <Button disabled={pending || timingDraft} onClick={() => { try { download(new Blob([songHarmonyMidi(analysis.segments, analysis.duration)], { type: "audio/midi" }), "mid"); } catch (cause) { setError((cause as Error).message); } }}>导出歌曲和弦 MIDI</Button>
+        <Button disabled={pending || timingDraft || dirty.current || result?.source_changed} onClick={async () => {
+          setBusy(true); setError("");
+          try { await downloadSongAnalysis(assetId, result!.revision); }
+          catch (cause) { setError((cause as Error).message); }
+          finally { setBusy(false); }
+        }}>导出歌曲分析包</Button>
         <Button disabled={pending || timingDraft} onClick={() => download(new Blob([JSON.stringify(analysis, null, 2)], { type: "application/json" }), "json")}>导出分析 JSON</Button>
         <TextField size="small" type="number" label="功能谱 BPM" value={scoreBpm} sx={{ width: 130 }} slotProps={{ htmlInput: { min: 40, max: 240 } }} onChange={event => setScoreBpm(event.target.value)} />
         <TextField size="small" type="number" label="每小节拍数" value={scoreBeats} sx={{ width: 130 }} slotProps={{ htmlInput: { min: 2, max: 12 } }} onChange={event => setScoreBeats(Number(event.target.value))} />

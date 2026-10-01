@@ -13,7 +13,7 @@ export function leadSheetBars(analysis: SongHarmony, cues: Cue[], bpm: number, b
   return Array.from({ length: count }, (_, index) => {
     const start = offset + index * length, end = Math.min(analysis.duration, start + length);
     const chords = analysis.segments.filter(item => item.start < end && item.end > start)
-      .map(chordLabel).filter(label => label !== "N");
+      .map(chordLabel).filter(label => label !== "/");
     return { number: index + 1, start, end, chords: chords.filter((label, i) => i === 0 || label !== chords[i - 1]),
       lyrics: cues.filter(cue => start <= cue.start && cue.start < end).map(cue =>
         cue.singer_id && singers ? `${singerLabel(cue, { singers })}：${cueText(cue)}` : cueText(cue)) };

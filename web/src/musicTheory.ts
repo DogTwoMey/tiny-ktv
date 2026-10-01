@@ -2,9 +2,10 @@ export const noteNames = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭
 export type ScaleMode = "major" | "minor";
 const scales = { major: [0, 2, 4, 5, 7, 9, 11], minor: [0, 2, 3, 5, 7, 8, 10] };
 
-export type ChordQuality = "maj" | "min" | "7" | "maj7" | "min7" | "dim" | "sus2" | "sus4" | "N";
+export type ChordQuality = "maj" | "min" | "7" | "maj7" | "min7" | "dim" | "sus2" | "sus4" | "other" | "N";
 export interface HarmonyKey { root: number; mode: ScaleMode; confidence: number; reviewed?: boolean }
-export interface ChordCandidate { root: number | null; quality: ChordQuality; confidence: number }
+export interface MeterSection { start: number; numerator: number; denominator: 4 }
+export interface ChordCandidate { root: number | null; quality: ChordQuality; confidence: number; symbol?: string | null; pitches?: number[]; bass?: number | null }
 export interface HarmonySegment extends ChordCandidate {
   start: number;
   end: number;
@@ -22,6 +23,37 @@ export interface SongHarmony {
   warnings: string[];
   source?: { kind: string; label: string };
   backend?: string | null;
+  structure?: {
+    version: number;
+    beats: number[];
+    bars: { start: number; end: number; beats: number; bpm: number; complete: boolean; quarter_beats_per_bar?: number | null; key: HarmonyKey | null; pattern: number[] }[];
+    meter_sections?: MeterSection[];
+    melody_source: "vocals" | "unavailable";
+    melody_coverage: number;
+    raw_beats?: number[];
+    raw_chords?: HarmonySegment[];
+    decoded_chords?: HarmonySegment[];
+    pitch_trace?: { time: number; hz: number | null; periodicity: number; reliable: boolean }[];
+    evidence?: {
+      device: "cuda" | "cpu";
+      models: { name: string; version?: string | null; device: "cuda" | "cpu"; method: string; weights: { name: string; sha256: string }[] }[];
+      scores: { target: "raw_chords" | "decoded_chords" | "local_keys" | "pitch_trace" | "bar_patterns"; score_type: string; direction: "higher_is_stronger"; calibrated: false; is_probability: false }[];
+      raw_chord_hop_seconds: number;
+      raw_chord_sample_stride: number;
+      pitch_hop_seconds: number;
+      pitch_sample_stride: number;
+    } | null;
+    method: string;
+  } | null;
+}
+
+export function localHarmonyKey(analysis: SongHarmony, time: number): HarmonyKey | null {
+  if (analysis.key?.reviewed) return analysis.key;
+  return analysis.structure?.bars.find((bar) => bar.start <= time && time < bar.end)?.key ?? analysis.key;
+}
+
+export function barMeterLabel(bar: { beats: number; complete: boolean; quarter_beats_per_bar?: number | null }): string {
+  return bar.quarter_beats_per_bar ? `${bar.quarter_beats_per_bar}/4${bar.complete ? "" : "（不足一小节）"}` : `重拍候选 · ${bar.beats}拍`;
 }
 
 export const SONG_HARMONY_MIN_CONFIDENCE = 0.77;
@@ -39,19 +71,38 @@ function validRoot(root: number | null): root is number {
 
 // Name the estimated chord independently of its audition confidence.
 export function chordLabel(segment: ChordCandidate): string {
-  if (!validRoot(segment.root) || segment.quality === "N" || !Object.hasOwn(chordIntervals, segment.quality)) return "N";
+  if (segment.symbol) return segment.symbol === "N" ? "/" : segment.symbol;
+  if (segment.quality === "other") return "/";
+  if (!validRoot(segment.root) || segment.quality === "N" || !Object.hasOwn(chordIntervals, segment.quality)) return "/";
   return noteNames[segment.root] + chordSuffixes[segment.quality];
+}
+
+export function sharedChordCharacters(current: string, candidate: string): number {
+  if (current === "/" || candidate === "/") return 0;
+  const remaining = Array.from(current);
+  let matches = 0;
+  for (const character of candidate) {
+    const index = remaining.indexOf(character);
+    if (index < 0) continue;
+    remaining.splice(index, 1);
+    matches++;
+  }
+  return matches;
 }
 
 // Voice an identified chord in root position for comparison with the recording.
 export function chordNotes(segment: ChordCandidate): number[] {
   if (!validRoot(segment.root)) return [];
+  if (segment.pitches?.length) return [...(segment.bass === null || segment.bass === undefined ? [] : [36 + segment.bass]),
+    ...segment.pitches.map((pitch) => 48 + pitch)];
+  if (segment.quality === "other") return [];
   const root = segment.root;
   return (Object.hasOwn(chordIntervals, segment.quality) ? chordIntervals[segment.quality] : []).map((interval) => 48 + root + interval);
 }
 
 // Describe scale degree and chord spelling without asserting harmonic function.
 export function chordRoman(segment: ChordCandidate, key: HarmonyKey | null): string {
+  if (segment.quality === "other") return "—";
   if (!key || !validRoot(key.root) || !validRoot(segment.root) || !Object.hasOwn(scales, key.mode) || segment.quality === "N" || !Object.hasOwn(chordIntervals, segment.quality))
     return "—";
   const scale = scales[key.mode];

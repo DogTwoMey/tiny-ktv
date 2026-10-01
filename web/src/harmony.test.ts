@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  activeSegmentIndex, chordLabel, chordNotes, chordRoman,
-  songHarmonyMidi, type ChordQuality, type HarmonyKey, type HarmonySegment,
+  activeSegmentIndex, barMeterLabel, chordLabel, chordNotes, chordRoman, localHarmonyKey, sharedChordCharacters,
+  songHarmonyMidi, type ChordQuality, type HarmonyKey, type HarmonySegment, type SongHarmony,
 } from "./musicTheory";
 
 const majorKey: HarmonyKey = { root: 0, mode: "major", confidence: 0.9 };
@@ -43,6 +43,30 @@ function midiEvents(midi: Uint8Array) {
 }
 
 describe("song harmony interpretation", () => {
+  it("distinguishes an explicit meter from detected pulses and an incomplete bar", () => {
+    expect(barMeterLabel({ beats: 5, complete: true, quarter_beats_per_bar: 5 })).toBe("5/4");
+    expect(barMeterLabel({ beats: 3, complete: true, quarter_beats_per_bar: 3 })).toBe("3/4");
+    expect(barMeterLabel({ beats: 1, complete: false, quarter_beats_per_bar: 3 })).toBe("3/4（不足一小节）");
+    expect(barMeterLabel({ beats: 8, complete: true })).toBe("重拍候选 · 8拍");
+  });
+  it("uses the local key at bar boundaries and preserves an explicit key correction", () => {
+    const song: SongHarmony = { version: 1, duration: 6, hop_seconds: .2, key: null, segments: [], chroma: [], method: "structured", warnings: [],
+      structure: { version: 1, beats: [0, 1, 2, 3, 4, 5, 6], melody_source: "vocals", melody_coverage: .5, method: "test",
+        bars: [majorKey, minorKey].map((key, i) => ({ start: i * 3, end: (i + 1) * 3, beats: 3, bpm: 60, complete: true, key, pattern: [] })) } };
+    expect(localHarmonyKey(song, 2.99)).toEqual(majorKey);
+    expect(localHarmonyKey(song, 3)).toEqual(minorKey);
+    expect(localHarmonyKey(song, 6)).toBeNull();
+    song.key = { ...majorKey, reviewed: true };
+    expect(localHarmonyKey(song, 4)).toEqual(song.key);
+  });
+  it("counts matching chord characters once with case preserved", () => {
+    expect(sharedChordCharacters("Am7", "Am")).toBe(2);
+    expect(sharedChordCharacters("Am7", "AM7")).toBe(2);
+    expect(sharedChordCharacters("Amm", "Am")).toBe(2);
+    expect(sharedChordCharacters("Am7", "N")).toBe(0);
+    expect(sharedChordCharacters("C:maj/5", "/")).toBe(0);
+    expect(sharedChordCharacters("/", "C:maj/5")).toBe(0);
+  });
   it.each([
     ["maj", "B", [59, 63, 66]], ["min", "Bm", [59, 62, 66]],
     ["7", "B7", [59, 63, 66, 69]], ["maj7", "Bmaj7", [59, 63, 66, 70]],
@@ -56,10 +80,18 @@ describe("song harmony interpretation", () => {
 
   it("keeps unknown chords silent and allows comparison of uncertain candidates", () => {
     for (const chord of [segment(null, "N"), segment(0, "N"), segment(null, "maj"), segment(-1, "maj"), segment(12, "maj"), segment(NaN, "maj")]) {
-      expect(chordLabel(chord)).toBe("N");
+      expect(chordLabel(chord)).toBe("/");
       expect(chordNotes(chord)).toEqual([]);
     }
     expect(chordNotes(segment(0, "maj", 0, 1, 0.2))).toEqual([48, 52, 55]);
+    expect(chordLabel({ ...segment(null, "N"), symbol: "N" })).toBe("/");
+  });
+
+  it("keeps model chord spelling, extensions and inversion bass in playback", () => {
+    const model = { ...segment(0, "other"), symbol: "C:9/3", pitches: [0, 2, 4, 7, 10], bass: 4 };
+    expect(chordLabel(model)).toBe("C:9/3");
+    expect(chordNotes(model)).toEqual([40, 48, 50, 52, 55, 58]);
+    expect(chordRoman(model, majorKey)).toBe("—");
   });
 
   it("retains seventh quality without inferring a secondary dominant", () => {

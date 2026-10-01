@@ -101,7 +101,7 @@ export default function Editor({
   const [searchResult, setSearchResult] = useState<LyricSearchResult | null>(null);
   const [searchWarningClearedFor, setSearchWarningClearedFor] = useState("");
   const [alignScope, setAlignScope] = useState("all");
-  const [singerMode, setSingerMode] = useState<"gender" | "voices">(settings.singer_mode === "voices" ? "voices" : "gender");
+  const [singerMode, setSingerMode] = useState<"gender" | "voices" | "references">(settings.singer_mode === "voices" ? "voices" : "gender");
   const [downloadFormat, setDownloadFormat] = useState<"srt" | "lrc" | "ass">(
     "ass",
   );
@@ -290,9 +290,11 @@ export default function Editor({
   };
   const save = async (): Promise<{ value: Project; index: number }> => {
     const { value, index } = applied();
+    const edits = { ...value };
+    delete edits.harmony; delete edits.harmony_records; delete edits.singer_identity;
     const saved = await api<Project>(`/assets/${asset.id}/project`, {
       method: "PUT",
-      body: JSON.stringify(value),
+      body: JSON.stringify(edits),
     });
     setProject(saved);
     setDirty(false);
@@ -570,8 +572,8 @@ export default function Editor({
                 onClick={() => void action("singers", async () => {
                   await save();
                   onJob(await post<Job>(`/assets/${asset.id}/singers`, { mode: singerMode }));
-                  setMessage("演唱者识别已加入任务；完成后重新加载，可为识别出的角色设置名称和歌词颜色。");
-                })}>{recognizing ? (busy === "singers" ? "正在提交识别…" : "演唱者识别中…") : singerMode === "voices" ? "分析多个演唱者 · 实验" : "识别男声 / 女声"}</Button>
+                  setMessage(singerMode === "references" ? "参考身份匹配已加入任务，完成后重新加载查看候选和待复核时段。" : "演唱者识别已加入任务；完成后重新加载，可为识别出的角色设置名称和歌词颜色。");
+                })}>{recognizing ? (busy === "singers" ? "正在提交识别…" : "演唱者识别中…") : singerMode === "references" ? "匹配参考身份" : singerMode === "voices" ? "分析多个演唱者 · 实验" : "识别男声 / 女声"}</Button>
             </Stack>
             <Collapse in={importOpen}>
               <Stack spacing={2} sx={{ mt: 2 }}>
@@ -734,9 +736,9 @@ export default function Editor({
               <Collapse in={roleAnalysisOpen}>
                 <div className="singer-analysis-panel" id="singer-analysis-panel">
                   <TextField select size="small" label="识别方式" value={singerMode} onChange={event => setSingerMode(event.target.value as typeof singerMode)} sx={{ minWidth: 190 }}>
-                    <MenuItem value="gender">男声 / 女声</MenuItem><MenuItem value="voices">多个演唱者 · 实验</MenuItem>
+                    <MenuItem value="gender">男声 / 女声</MenuItem><MenuItem value="voices">多个演唱者 · 实验</MenuItem><MenuItem value="references">本地多参考身份匹配</MenuItem>
                   </TextField>
-                  <Typography variant="caption" color="text.secondary">多人分析标记歌词中的演唱者时段，可在音轨面板展开男声或女声，调整各角色。</Typography>
+                  <Typography variant="caption" color="text.secondary">{singerMode === "references" ? "请准备完整人声音轨和工程 singer-references/library.json；每位身份需至少两个已确认的独唱参考，阈值需用独立样本校准。" : "多人分析标记歌词中的演唱者时段，可在音轨面板展开男声或女声，调整各角色。"}</Typography>
                 </div>
               </Collapse>
             </div>
@@ -830,6 +832,14 @@ export default function Editor({
               </Collapse>
             </div>
           </div>
+          {project.singer_identity && <div className="panel"><details>
+              <summary>参考身份候选与待复核时段（{project.singer_identity.events.length}）</summary>
+              <Typography variant="caption">相似度未校准为正确概率；这里展示前 50 行，完整事件可从和声页导出歌曲分析包。</Typography>
+              {project.singer_identity.events.slice(0, 50).map(event => <Typography key={event.cue_index} variant="body2">
+                {formatTime(event.start)}–{formatTime(event.end)} · {{ known_identity: "身份候选", unknown_identity: "未知身份", overlap_detected: "重叠待处理", insufficient_evidence: "证据不足" }[event.status]}
+                {event.candidates.slice(0, 3).map(candidate => ` · ${project.singer_identity!.identities.find(identity => identity.singer_id === candidate.singer_id)?.display_name || candidate.singer_id} ${candidate.score.toFixed(3)}`).join("")}
+              </Typography>)}
+            </details></div>}
           {(!!Object.keys(project.singers || {}).length || project.cues.some(item => item.role === "duet")) && <div className="panel">
             <details>
               <summary>演唱者名称与歌词颜色（{Object.keys(project.singers || {}).length}）</summary>

@@ -192,7 +192,10 @@ class Studio:
             updated = copy.deepcopy(project)
             if updated.pop("revision", None) != current["revision"]:
                 raise Conflict("工程已被其他窗口修改，请重新载入后再保存")
-            for key in ("video", "audio", "duration", "key", "version", "stems", "inference", "preview", "separation_mode", "separation_quality", "harmony"):
+            for key in ("harmony", "harmony_records", "singer_identity"):
+                if key not in updated and key in current:
+                    updated[key] = copy.deepcopy(current[key])
+            for key in ("video", "audio", "duration", "key", "version", "stems", "inference", "preview", "separation_mode", "separation_quality", "harmony", "harmony_records", "singer_identity"):
                 if updated.get(key) != current.get(key):
                     raise ValueError("不能修改工程媒体引用、时长或音轨升降调")
             shape = copy.deepcopy(updated)
@@ -228,6 +231,8 @@ class Studio:
             validate(updated)
             path = Path(self.get("asset", identifier)["path"])
             shutil.copy2(path, path.with_suffix(".backup.json"))
+            if self.identity_cue_digest(updated) != self.identity_cue_digest(current):
+                updated.pop("singer_identity", None)
             save_project(path, updated)
             return self.project(identifier)
 
@@ -479,12 +484,55 @@ class Studio:
             return self.submit(project["title"] + " · 歌词对齐", action, identifier,
                                {"operation": "align", "asset_id": identifier, "options": options})
 
+    def match_singers(self, identifier):
+        from .singer_identity import analyze_identities
+        from .model_catalog import model_path
+        from .production import stem_paths
+        with self.lock:
+            project = self.project(identifier)
+            path = Path(self.get("asset", identifier)["path"])
+            folder = path.parent.resolve()
+            vocals = stem_paths(project, folder).get("vocals")
+            if vocals is None:
+                raise ValueError("请先准备完整人声音轨，再匹配参考身份")
+            library = folder / "singer-references" / "library.json"
+            if not library.is_file():
+                raise ValueError("请在工程 singer-references/library.json 准备已确认的身份参考库")
+            model_root = Path(os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT", str(model_path("singer-identity/byol/model.ts").parent.parent)))
+
+            def action(runner, progress, _):
+                digest = self.source_fingerprint(vocals, runner, refresh=True)
+                result = analyze_identities(project, vocals, library, model_root, runner, progress, reference_root=folder)
+                result["binding"] = {"vocals_sha256": digest, "cues_sha256": self.identity_cue_digest(project)}
+                if self.source_fingerprint(vocals, runner, refresh=True) != digest:
+                    raise Conflict("人声音轨在身份匹配期间改变，请重新匹配")
+                with self.lock:
+                    runner.check()
+                    self.check_revision(identifier, project["revision"])
+                    updated = copy.deepcopy(project)
+                    updated.pop("revision", None)
+                    updated["singer_identity"] = result
+                    shutil.copy2(path, path.with_suffix(".backup.json"))
+                    save_project(path, updated)
+                return self.get("asset", identifier)
+
+            return self.submit(project["title"] + " · 参考身份匹配", action, identifier,
+                               {"operation": "singers", "asset_id": identifier, "mode": "references"})
+
+    @staticmethod
+    def identity_cue_digest(project):
+        cues = [(c["start"], c["end"], c.get("role", "lead"), bool((c.get("alignment") or {}).get("estimated")), c.get("overlap_state"))
+                for c in project.get("cues", [])]
+        return hashlib.sha256(json.dumps(cues).encode()).hexdigest()
+
     def identify_singers(self, identifier, mode="gender"):
         """Identify lyric singers from saved stems, preparing gender stems when needed."""
         from .production import stem_paths
         from .runtime import media_environment, separator_command
         from .singers import identify_singers
         import tempfile
+        if mode == "references":
+            return self.match_singers(identifier)
         if mode not in ("gender", "voices"):
             raise ValueError("演唱者识别方式无效")
         with self.lock:
@@ -566,10 +614,57 @@ class Studio:
             if operation == "preview_mix":
                 return self.preview_mix(recipe["asset_id"], recipe["mix"], recipe["start"])
             if operation == "harmony":
-                return self.analyze_harmony(recipe["asset_id"], recipe.get("source", "auto"))
+                return self.analyze_harmony(recipe["asset_id"], recipe.get("source", "auto"), recipe.get("model", "spectral"), recipe.get("meter_sections", []))
             raise ValueError("该历史任务没有可重试的制作请求")
 
     # region Song harmony
+    @staticmethod
+    def harmony_model_id(record):
+        from .harmony_models import MODELS
+
+        method = record["analysis"]["method"]
+        if method in MODELS:
+            return method
+        if method.startswith("spectral-"):
+            return "spectral"
+        raise ValueError("和声分析方法无效")
+
+    @staticmethod
+    def checked_harmony_record(record):
+        from .harmony import validate_analysis
+
+        if (not isinstance(record, dict) or not isinstance(record.get("binding"), dict)
+                or record["binding"].get("selector") not in ("instrumental", "source", "review", "media")
+                or not isinstance(record["binding"].get("fingerprint"), str)
+                or len(record["binding"]["fingerprint"]) != 64
+                or any(char not in "0123456789abcdef" for char in record["binding"]["fingerprint"])):
+            raise ValueError("工程和声记录无效，请重新分析歌曲")
+        auxiliary = record['binding'].get('auxiliary', {})
+        if (not isinstance(auxiliary, dict) or any(name not in ('source', 'review', 'media', 'vocals')
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(char not in '0123456789abcdef' for char in digest) for name, digest in auxiliary.items())):
+            raise ValueError('和声辅助音轨记录无效')
+        return {"analysis": validate_analysis(record.get("analysis")), "binding": record["binding"]}
+
+    def harmony_records(self, project, key, current):
+        from .harmony_models import MODEL_LABELS
+
+        if project is not None:
+            saved = project.get("harmony_records", {})
+        else:
+            try:
+                saved = self.get("harmony", key).get("records", {})
+            except KeyError:
+                saved = {}
+        if not isinstance(saved, dict) or len(saved) > len(MODEL_LABELS) or any(model not in MODEL_LABELS for model in saved):
+            raise ValueError("工程和声模型记录无效")
+        records = {model: self.checked_harmony_record(value) for model, value in saved.items()}
+        if any(self.harmony_model_id(value) != model for model, value in records.items()):
+            raise ValueError("工程和声模型记录无效")
+        if current is not None:
+            records[self.harmony_model_id(current)] = current
+        return records
+
     def harmony_context(self, identifier):
         """Load a canonical asset's source-bound analysis and edit revision."""
         with self.lock:
@@ -587,14 +682,7 @@ class Studio:
                     record = None
                 revision = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             if record is not None:
-                from .harmony import validate_analysis
-                if (not isinstance(record, dict) or not isinstance(record.get("binding"), dict)
-                        or record["binding"].get("selector") not in ("instrumental", "source", "review", "media")
-                        or not isinstance(record["binding"].get("fingerprint"), str)
-                        or len(record["binding"]["fingerprint"]) != 64
-                        or any(char not in "0123456789abcdef" for char in record["binding"]["fingerprint"])):
-                    raise ValueError("工程和声记录无效，请重新分析歌曲")
-                record = {"analysis": validate_analysis(record.get("analysis")), "binding": record["binding"]}
+                record = self.checked_harmony_record(record)
             return asset, project, key, record, revision
 
     def harmony_source(self, asset, project, source="auto"):
@@ -649,21 +737,36 @@ class Studio:
             self._fingerprints[key] = result
         return result
 
+    def harmony_auxiliary_path(self, asset, project, selector):
+        if selector == 'vocals':
+            if project is None or not project.get('stems', {}).get('vocals'):
+                raise ValueError('人声音轨不存在')
+            return self.project_media(Path(asset['path']), project['stems'], 'vocals')
+        return self.harmony_source(asset, project, selector)[0]
+
     def harmony_changed(self, asset, project, record):
         """Detect a moved, replaced or missing analyzed source."""
         try:
             path, selector = self.harmony_source(asset, project, record["binding"]["selector"])
-            return selector != record["binding"]["selector"] or self.source_fingerprint(path) != record["binding"]["fingerprint"]
+            return (selector != record["binding"]["selector"] or self.source_fingerprint(path) != record["binding"]["fingerprint"]
+                    or any(self.source_fingerprint(self.harmony_auxiliary_path(asset, project, name)) != digest
+                           for name, digest in record['binding'].get('auxiliary', {}).items()))
         except (ValueError, OSError):
             return True
 
     def harmony(self, identifier):
         """Expose analysis, stale-source state and a resumable queue identifier."""
-        asset, project, _, record, revision = self.harmony_context(identifier)
-        analysis = copy.deepcopy(record["analysis"]) if record else None
-        if analysis is not None:
-            kind = "instrumental" if record["binding"]["selector"] == "instrumental" else "source"
+        asset, project, key, record, revision = self.harmony_context(identifier)
+        records = self.harmony_records(project, key, record)
+        versions = {}
+        for model, saved in records.items():
+            analysis = copy.deepcopy(saved["analysis"])
+            kind = "instrumental" if saved["binding"]["selector"] == "instrumental" else "source"
             analysis["source"] = {"kind": kind, "label": "分离伴奏（原调原速）" if kind == "instrumental" else "原曲音轨（原调原速）"}
+            versions[model] = {"analysis": analysis, "source_changed": self.harmony_changed(asset, project, saved),
+                               "same_source": bool(record and all(saved['binding'][field] == record['binding'][field]
+                                                                 for field in ('selector', 'fingerprint')))}
+        current_model = self.harmony_model_id(record) if record else None
         active = {job["id"] for job in self.records("job") if job["status"] in ("queued", "running")}
         job_id = None
         for recipe in self.records("recipe"):
@@ -673,34 +776,67 @@ class Studio:
             if os.path.normcase(str(Path(other["path"]).resolve())) == os.path.normcase(str(Path(asset["path"]).resolve())):
                 job_id = recipe["id"]
                 break
-        return {"analysis": analysis, "revision": revision,
-                "source_changed": self.harmony_changed(asset, project, record) if record else False, "job_id": job_id}
+        from .harmony_models import model_status
+        return {"analysis": versions[current_model]["analysis"] if current_model else None,
+                "analyses": versions, "current_model": current_model, "revision": revision, "models": model_status(),
+                "source_changed": versions[current_model]["source_changed"] if current_model else False, "job_id": job_id}
 
     def store_harmony(self, identifier, record, expected):
         """Commit a completed analysis or correction only at its original revision."""
         with self.lock:
-            asset, project, key, _, revision = self.harmony_context(identifier)
+            asset, project, key, current, revision = self.harmony_context(identifier)
             if revision != expected:
                 raise Conflict("歌曲工程或和声分析已被修改，请重新载入")
             if self.harmony_changed(asset, project, record):
                 raise Conflict("歌曲音源已改变，请重新分析")
+            records = self.harmony_records(project, key, current)
+            records[self.harmony_model_id(record)] = record
             if project is not None:
                 path = Path(asset["path"])
                 shutil.copy2(path, path.with_suffix(".backup.json"))
                 project.pop("revision", None)
                 project["harmony"] = record
+                project["harmony_records"] = records
                 save_project(path, project)
             else:
-                self.put("harmony", {"id": key, "value": record})
+                self.put("harmony", {"id": key, "value": record, "records": records})
 
-    def analyze_harmony(self, identifier, source="auto"):
+    def select_harmony(self, identifier, revision, model):
+        with self.lock:
+            if self.asset_busy(identifier):
+                raise Conflict("该歌曲正在处理，请等待任务完成")
+            _, project, key, current, expected = self.harmony_context(identifier)
+            if revision != expected:
+                raise Conflict("和声分析版本已更新，请重新载入")
+            records = self.harmony_records(project, key, current)
+            if model not in records:
+                raise ValueError("该模型尚无保存的和声分析")
+            self.store_harmony(identifier, records[model], expected)
+            return self.harmony(identifier)
+
+    def analyze_harmony(self, identifier, source="auto", model="spectral", meter_sections=None):
         """Queue cancellable song analysis with revision and source-content guards."""
         if source not in ("auto", "source", "instrumental"):
             raise ValueError("和声分析音源无效")
+        from .harmony_models import MODEL_LABELS
+        if model not in MODEL_LABELS:
+            raise ValueError("和声分析模型无效")
+        from .harmony import validate_meter_sections
+        meter_sections = validate_meter_sections(meter_sections or [])
+        if meter_sections and model != 'structured':
+            raise ValueError('分段拍号仅用于结构化和声')
         with self.lock:
             asset, project, _, _, revision = self.harmony_context(identifier)
             path, selector = self.harmony_source(asset, project, source)
             signature = self.source_signature(path)
+            auxiliary_paths = {}
+            rhythm_selector = None
+            if model == 'structured':
+                rhythm, rhythm_selector = self.harmony_source(asset, project, 'source')
+                auxiliary_paths[rhythm_selector] = rhythm
+                if project is not None and project.get('stems', {}).get('vocals'):
+                    auxiliary_paths['vocals'] = self.harmony_auxiliary_path(asset, project, 'vocals')
+            auxiliary_signatures = {name: self.source_signature(value) for name, value in auxiliary_paths.items()}
 
             def action(runner, progress, job_id):
                 from .harmony import analyze_harmony, validate_analysis
@@ -709,31 +845,52 @@ class Studio:
                     raise Conflict("歌曲音源已改变，请重新提交分析")
                 progress("核验歌曲音源")
                 fingerprint = self.source_fingerprint(path, runner, refresh=True)
-                result = validate_analysis(analyze_harmony(path, runner, progress))
+                if any(self.source_signature(value) != auxiliary_signatures[name] for name, value in auxiliary_paths.items()):
+                    raise Conflict('旋律或节拍音轨已改变，请重新分析')
+                auxiliary_hashes = {name: self.source_fingerprint(value, runner, refresh=True) for name, value in auxiliary_paths.items()}
+                extra = ({'rhythm_path': auxiliary_paths[rhythm_selector], 'melody_path': auxiliary_paths.get('vocals'),
+                          'meter_sections': meter_sections}
+                         if model == 'structured' else {})
+                result = validate_analysis(analyze_harmony(path, runner, progress, model=model, **extra) if model != "spectral"
+                                           else analyze_harmony(path, runner, progress))
                 runner.check()
                 record = {"analysis": result, "binding": {"selector": selector, "fingerprint": fingerprint}}
+                if auxiliary_hashes:
+                    record['binding']['auxiliary'] = auxiliary_hashes
                 target = self.harmony_audio_path(asset, record)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                part = target.with_name(job_id + ".partial.wav")
+                part = None
                 try:
-                    progress("准备原调歌曲试听音轨")
-                    runner.ffmpeg("-i", path, "-map", "0:a:0", "-vn", "-t", str(result["duration"]),
-                                  "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", part)
+                    if not target.is_file():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        part = target.with_name(job_id + ".partial.wav")
+                        progress("准备原调歌曲试听音轨")
+                        runner.ffmpeg("-i", path, "-map", "0:a:0", "-vn", "-t", str(result["duration"]),
+                                      "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", part)
+                    else:
+                        progress("复用原调歌曲试听音轨")
                     if self.source_fingerprint(path, runner, refresh=True) != fingerprint:
                         raise Conflict("歌曲音源在分析期间发生变化，请重新分析")
+                    if any(self.source_fingerprint(value, runner, refresh=True) != auxiliary_hashes[name]
+                           for name, value in auxiliary_paths.items()):
+                        raise Conflict('旋律或节拍音轨在分析期间发生变化，请重新分析')
                     with self.lock:
                         runner.check()
                         if self.harmony_context(identifier)[4] != revision:
                             raise Conflict("歌曲工程或和声分析已被修改，请重新载入")
                         self.harmony_audio_path(asset, record)
-                        part.replace(target)
+                        if part is not None:
+                            part.replace(target)
+                        elif not target.is_file():
+                            raise Conflict("歌曲试听音轨在分析期间消失，请重新分析")
                         self.store_harmony(identifier, record, revision)
                 finally:
-                    part.unlink(missing_ok=True)
+                    if part is not None:
+                        part.unlink(missing_ok=True)
                 return self.get("asset", identifier)
 
             return self.submit(asset["title"] + " · 歌曲和声分析", action, identifier,
-                               {"operation": "harmony", "asset_id": identifier, "source": source})
+                               {"operation": "harmony", "asset_id": identifier, "source": source, "model": model,
+                                "meter_sections": meter_sections})
 
     def save_harmony(self, identifier, revision, analysis):
         """Validate manual key and chord edits while preserving source provenance."""
@@ -793,12 +950,18 @@ class Studio:
     @staticmethod
     def bundle_names(project):
         """Validate the media names before reading or extracting a project bundle."""
+        from .harmony_models import MODEL_LABELS
+
         stems = project.get("stems", {})
         if not isinstance(stems, dict) or any(not isinstance(name, str) for name in stems.values()):
             raise ValueError("工程音轨清单无效")
         names = {project["video"], project["audio"], *stems.values()}
         if project.get("harmony") is not None:
             names.add(Studio.harmony_audio_name(project["harmony"]))
+        records = project.get("harmony_records", {})
+        if not isinstance(records, dict) or len(records) > len(MODEL_LABELS) or any(model not in MODEL_LABELS for model in records):
+            raise ValueError("工程和声模型记录无效")
+        names.update(Studio.harmony_audio_name(record) for record in records.values())
         return names
 
     @staticmethod

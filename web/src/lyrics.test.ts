@@ -12,6 +12,9 @@ import {
   replaceCue,
   singerTimelineColor,
   timingWarning,
+  alignedReferenceCues,
+  lyricCoverage,
+  lyricHighlightColor,
 } from "./lyrics";
 import type { Cue, Project } from "./types";
 
@@ -26,6 +29,31 @@ const cue: Cue = {
   reviewed: true,
 };
 describe("lyric playback and edits", () => {
+  it("exposes only aligned lines from a lyric reference", () => {
+    const aligned = { ...cue, alignment: { uncertain: false, probability: .95 } };
+    const estimated = { ...cue, start: 3, end: 5, alignment: { uncertain: true, probability: .2, estimated: true } };
+    const project: Project = { version: 1, title: "Lyrics", language: "zh", video: "song.mp4", audio: "song.wav",
+      duration: 5, key: 0, reference: { text: "你好", status: "lyrics_found" }, cues: [aligned, estimated] };
+    expect(alignedReferenceCues(project)).toEqual([aligned]);
+    expect(alignedReferenceCues({ ...project, reference: undefined })).toEqual([]);
+  });
+  it("keeps complete lyrics while marking the time covered by a chord", () => {
+    const line = { ...cue, start: 0, end: 4, tokens: [{ text: "ABCDEFGH", ruby: "" }], words: undefined };
+    expect(lyricCoverage(line, 1, 2)).toEqual([
+      { text: "AB", covered: false }, { text: "CD", covered: true }, { text: "EFGH", covered: false },
+    ]);
+    expect(lyricCoverage(cue, 1.7, 2.1)).toEqual([
+      { text: "你", covered: false }, { text: "好", covered: true },
+    ]);
+    expect(lyricCoverage(line, 4, 5)).toEqual([{ text: "ABCDEFGH", covered: false }]);
+  });
+  it("uses the subtitle highlight color for each singer", () => {
+    const project: Project = { version: 1, title: "Colors", language: "zh", video: "song.mp4", audio: "song.wav",
+      duration: 5, key: 0, cues: [], subtitle_style: { mode: "karaoke", font_size: 48, color: "#123456", bottom: 110,
+        next_line: true, countdown: false }, singers: { "female-1": { display_name: "女声 1", color: "#654321" } } };
+    expect(lyricHighlightColor(cue, project)).toBe("#123456");
+    expect(lyricHighlightColor({ ...cue, role: "female", singer_id: "female-1" }, project)).toBe("#654321");
+  });
   it("keeps silence gaps and end boundaries outside a cue", () => {
     expect(activeCue([cue], 0.9)).toBe(-1);
     expect(activeCue([cue], 1)).toBe(0);

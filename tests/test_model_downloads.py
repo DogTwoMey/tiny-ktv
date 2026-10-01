@@ -257,7 +257,7 @@ def test_research_registry_is_portable_and_shared_files_agree():
     seen = {}
     for identifier, spec in RESEARCH_MODELS.items():
         assert model_catalog.CATALOG[identifier] is spec
-        assert spec['runtime_status'] == 'not_integrated'
+        assert spec['runtime_status'] == ('integrated' if identifier == 'sony-singer-identity' else 'not_integrated')
         assert spec['group'] in {'voice-extraction', 'voice-separation', 'voice-matching'}
         assert spec['license'] and spec['limitations']
         assert spec['files'] or spec.get('download_unavailable')

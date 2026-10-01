@@ -108,3 +108,12 @@ export async function downloadSubtitles(
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export async function downloadSongAnalysis(assetId: string, revision: string) {
+  const response = await request(`/assets/${encodeURIComponent(assetId)}/analysis/download?${new URLSearchParams({ revision })}`);
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url; link.download = "song-analysis.zip";
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

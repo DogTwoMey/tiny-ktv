@@ -15,6 +15,11 @@ export function singerTimelineColor(cue: Cue, project?: Pick<Project, "singers" 
   return palette[(number - 1) % palette.length];
 }
 
+export function lyricHighlightColor(cue: Cue, project: Pick<Project, "singers" | "role_colors" | "subtitle_style">) {
+  return (cue.role || "lead") === "lead" && !project.role_colors?.lead
+    ? project.subtitle_style?.color || "#FFD54F" : singerTimelineColor(cue, project);
+}
+
 export function singerLabel(cue: Cue, project: Pick<Project, "singers">) {
   return cue.singer_id
     ? project.singers?.[cue.singer_id]?.display_name || `${roleLabels[cue.role || "lead"]} ${cue.singer_id.split("-")[1]}`
@@ -23,6 +28,28 @@ export function singerLabel(cue: Cue, project: Pick<Project, "singers">) {
 
 export function cueText(cue: Cue) {
   return cue.tokens.map((token) => token.text).join("");
+}
+
+export function lyricCoverage(cue: Cue, start: number, end: number) {
+  const groups = cue.words?.length ? cue.words : [{ text: cueText(cue), start: cue.start, end: cue.end }];
+  const parts: { text: string; covered: boolean }[] = [];
+  for (const group of groups) {
+    const characters = Array.from(group.text);
+    characters.forEach((character, index) => {
+      const from = group.start + (group.end - group.start) * index / characters.length;
+      const to = group.start + (group.end - group.start) * (index + 1) / characters.length;
+      const covered = from < end && to > start;
+      const previous = parts[parts.length - 1];
+      if (previous?.covered === covered) previous.text += character;
+      else parts.push({ text: character, covered });
+    });
+  }
+  return parts;
+}
+
+export function alignedReferenceCues(project?: Project): Cue[] {
+  if (!project?.reference?.text.trim() || project.reference.status !== "lyrics_found") return [];
+  return project.cues.filter((cue) => cue.alignment && !cue.alignment.estimated);
 }
 export function notation(cue: Cue) {
   return cue.tokens

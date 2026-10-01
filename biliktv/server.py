@@ -116,18 +116,26 @@ class AlignInput(BaseModel):
 
 class SingerInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    mode: Literal["gender", "voices"] = "gender"
+    mode: Literal["gender", "voices", "references"] = "gender"
 
 
 class HarmonyAnalyzeInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     source: Literal["auto", "source", "instrumental"] = "auto"
+    model: Literal["spectral", "chordmini-btc", "chordmini-chordnet", "chordformer", "crema", "structured"] = "spectral"
+    meter_sections: list[dict] = Field(default_factory=list, max_length=64)
 
 
 class HarmonySaveInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     revision: str = Field(min_length=1, max_length=128)
     analysis: dict
+
+
+class HarmonySelectInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: str = Field(min_length=1, max_length=128)
+    model: Literal["spectral", "chordmini-btc", "chordmini-chordnet", "chordformer", "crema", "structured"]
 
 
 def private_url(value):
@@ -423,17 +431,44 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     def save_project(identifier: str, value: dict):
         return studio.save(identifier, value)
 
+    @app.get("/api/assets/{identifier}/analysis/download")
+    def download_analysis(identifier: str, revision: str):
+        from .song_analysis import analysis_bundle, build_report
+        from fastapi.responses import Response
+        with studio.lock:
+            asset, project, _, record, current = studio.harmony_context(identifier)
+            if revision != current or studio.asset_busy(identifier):
+                raise Conflict("歌曲正在处理或版本已更新，请重新载入后导出")
+            if not record:
+                raise ValueError("请先完成歌曲和声分析")
+            snapshot = studio.harmony(identifier)
+            if snapshot["source_changed"]:
+                raise Conflict("分析音轨已经改变，请重新分析后导出")
+            if project and project.get("singer_identity"):
+                identity_binding = project["singer_identity"].get("binding", {})
+                vocals = studio.harmony_auxiliary_path(asset, project, "vocals")
+                if (identity_binding.get("cues_sha256") != studio.identity_cue_digest(project)
+                        or identity_binding.get("vocals_sha256") != studio.source_fingerprint(vocals)):
+                    raise Conflict("身份分析的音轨或歌词时段已经改变，请重新匹配后导出")
+            report = build_report(asset["title"], revision, record["binding"], snapshot, project)
+        return Response(analysis_bundle(report), media_type="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="song-analysis.zip"'})
+
     @app.get("/api/assets/{identifier}/harmony")
     def harmony(identifier: str):
         return studio.harmony(identifier)
 
     @app.post("/api/assets/{identifier}/harmony/analyze", status_code=202)
     def analyze_harmony(identifier: str, value: HarmonyAnalyzeInput):
-        return studio.analyze_harmony(identifier, value.source)
+        return studio.analyze_harmony(identifier, value.source, value.model, value.meter_sections)
 
     @app.put("/api/assets/{identifier}/harmony")
     def save_harmony(identifier: str, value: HarmonySaveInput):
         return studio.save_harmony(identifier, value.revision, value.analysis)
+
+    @app.put("/api/assets/{identifier}/harmony/select")
+    def select_harmony(identifier: str, value: HarmonySelectInput):
+        return studio.select_harmony(identifier, value.revision, value.model)
 
     @app.api_route("/api/assets/{identifier}/harmony/audio", methods=["GET", "HEAD"])
     def harmony_audio(identifier: str, revision: str | None = None):

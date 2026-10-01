@@ -117,6 +117,24 @@ def test_short_audio_and_compact_chroma_respect_duration(tmp_path, numpy_backend
     assert result["key"] is None
 
 
+def test_analysis_preserves_long_chroma_timeline(tmp_path, monkeypatch):
+    from biliktv import harmony_models
+
+    path = tmp_path / "source.wav"
+    sf.write(path, np.zeros(22050), 22050)
+    count, duration = 2501, 500.2
+    features = np.zeros((count, 12))
+    features[:, 0] = 1
+    monkeypatch.setattr(harmony, "_features", lambda source, runner, progress:
+                        (duration, .2, features, np.zeros(count), np.zeros(count), np.zeros(count, dtype=int), "test"))
+    monkeypatch.setattr(harmony_models, "recognize", lambda source, length, model, runner, progress:
+                        [{"start": 0., "end": length, "root": None, "quality": "N", "confidence": 0.}])
+
+    result = analyze_harmony(path, model="chordformer")
+    assert len(result["chroma"]) == count
+    assert result["chroma"][-1]["time"] == pytest.approx(500.1)
+
+
 def test_actual_video_audio_is_accepted(tmp_path, numpy_backend):
     audio = tmp_path / "audio.wav"
     video = tmp_path / "video.mp4"

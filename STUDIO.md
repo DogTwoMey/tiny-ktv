@@ -69,6 +69,8 @@ macOS 使用 `requirements-macos.lock`，Linux 使用 `requirements-linux.lock` 
 
 模型可在设置页主动下载、取消、续传和校验，也可打包后导入离线主机。具体命令与文件组成见 [模型下载与离线包](docs/MODEL_DISTRIBUTION.md)，替代模型的性能与集成调研见 [功能模型选型](docs/MODEL_OPTIONS.md)。
 
+唱声多参考库、结构化和声证据、原始时间轴分析包及质量验收方法见 [本地歌曲分析与复核](docs/LOCAL_SONG_ANALYSIS.md)。
+
 ## macOS 与 Linux 处理主机
 
 准备 uv、Python 3.12、.NET 10 SDK 和 Node.js 22.12+ 后，完整源码安装可运行 `sh setup.sh`，随后 `sh start.sh`。

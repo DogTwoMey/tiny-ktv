@@ -9,6 +9,7 @@ import threading
 import zipfile
 
 from .model_catalog import CATALOG, model_path
+from .model_registry import harmony_entries, metadata
 from .models import ensure_file, model_lock, sha256
 from .runtime import Cancelled
 
@@ -62,7 +63,9 @@ class ModelDownloads:
                                'limitations': spec.get('limitations'), 'download_available': bool(downloadable),
                                'download_unavailable': spec.get('download_unavailable'),
                                'expected_bytes': sum(item[2] for item in spec['files']),
-                               'partial_bytes': partial, 'installed': complete, 'verified': verified, **state})
+                               'partial_bytes': partial, 'installed': complete, 'verified': verified,
+                               **metadata(identifier, spec), **state})
+            models.extend(harmony_entries())
             return {'models': models, 'model_bytes': sum(cached.values()), 'active': self.active}
 
     def start(self, identifier):

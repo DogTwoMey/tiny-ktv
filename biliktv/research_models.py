@@ -1,6 +1,23 @@
 """Pinned research assets and their Web integration status."""
 
 RESEARCH_MODELS = {
+    "sony-singer-identity": {
+        "label": "Sony 唱声身份编码器 · BYOL",
+        "source": "SonyCSLParis · BernardoTorres",
+        "description": "44.1 kHz 唱声表征，结合多参考库匹配身份。",
+        "group": "voice-matching",
+        "runtime_status": "integrated",
+        "validation_status": "experimental",
+        "license": "代码 MIT；权重库 MIT",
+        "limitations": "身份候选与拒识依赖参考库和阈值；VOCALOID 跨作品质量待验证。",
+        "execution_mode": "local",
+        "payment_required": False,
+        "audio_upload_required": False,
+        "files": (("singer-identity/byol/model.ts",
+                   "https://huggingface.co/BernardoTorres/singer-identity/resolve/fc91e6ec9fef9913725b0c86ea6edafd3530688c/byol/model.ts",
+                   38991345, "e658943ca6ec063cbdafda0b7a8be5ff7b78b66cf9e4aaaddead41edc4d937a0"),),
+    },
+
     "unmixx": {
         "label": "UNMIXX",
         "source": "GitHub · UNMIXX",

@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "settings": {
+    "threshold": 0.8,
+    "margin": 0.08,
+    "calibration_id": "example-unvalidated",
+    "min_seconds": 1,
+    "window_seconds": 4,
+    "min_rms": 0.008,
+    "top_k": 5
+  },
+  "identities": [
+    {
+      "singer_id": "singer-a",
+      "display_name": "Example Singer A",
+      "character_id": "character-a",
+      "voicebank_id": null,
+      "references": [
+        {"path": "audio/singer-a-01.wav", "start": 0, "end": 4, "confirmed": true, "overlap": false, "source": "REPLACE_WITH_AUDIO_SOURCE", "license": "REPLACE_WITH_VERIFIED_PERMISSION"},
+        {"path": "audio/singer-a-02.wav", "start": 0, "end": 4, "confirmed": true, "overlap": false, "source": "REPLACE_WITH_AUDIO_SOURCE", "license": "REPLACE_WITH_VERIFIED_PERMISSION"}
+      ]
+    },
+    {
+      "singer_id": "singer-b",
+      "display_name": "Example Singer B",
+      "character_id": "character-b",
+      "voicebank_id": null,
+      "references": [
+        {"path": "audio/singer-b-01.wav", "start": 0, "end": 4, "confirmed": true, "overlap": false, "source": "REPLACE_WITH_AUDIO_SOURCE", "license": "REPLACE_WITH_VERIFIED_PERMISSION"},
+        {"path": "audio/singer-b-02.wav", "start": 0, "end": 4, "confirmed": true, "overlap": false, "source": "REPLACE_WITH_AUDIO_SOURCE", "license": "REPLACE_WITH_VERIFIED_PERMISSION"}
+      ]
+    }
+  ]
+}
