@@ -34,7 +34,12 @@ export interface LyricStyle {
   countdown: boolean;
   font_family?: string;
 }
+export interface PracticeBookmark {
+  id: string; name: string; start: number; end: number; rate: number;
+  repeats: number; count_in: number; bpm: number; rest: number;
+}
 export interface Project {
+  practice_bookmarks?: PracticeBookmark[];
   preview?: string;
   version: number;
   revision?: string;
@@ -77,6 +82,7 @@ export interface Settings {
   [key: string]: unknown;
 }
 export interface Job {
+  source_asset_id?: string;
   retryable?: boolean;
   operation?: string;
   id: string;
@@ -94,6 +100,8 @@ export interface Asset {
   kind: "video" | "project" | "bundle" | "audio";
   url?: string;
   created_at: number;
+  readiness?: string[];
+  source_asset_id?: string;
 }
 export interface StudioState {
   jobs: Job[];

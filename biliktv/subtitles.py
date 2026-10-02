@@ -69,6 +69,28 @@ def validate(project, reviewed=False):
     duration = project.get("duration")
     if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
         raise ValueError("字幕工程时长无效")
+    bookmarks = project.get("practice_bookmarks", [])
+    if not isinstance(bookmarks, list) or len(bookmarks) > 200:
+        raise ValueError("练习书签最多支持 200 项")
+    seen = set()
+    fields = {"id", "name", "start", "end", "rate", "repeats", "count_in", "bpm", "rest"}
+    for bookmark in bookmarks:
+        if not isinstance(bookmark, dict) or set(bookmark) != fields:
+            raise ValueError("练习书签字段无效")
+        identifier, name = bookmark["id"], bookmark["name"]
+        if not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", identifier) or identifier in seen:
+            raise ValueError("练习书签编号无效或重复")
+        seen.add(identifier)
+        if not isinstance(name, str) or not name.strip() or len(name) > 80 or any(ord(char) < 32 for char in name):
+            raise ValueError("练习书签名称需为 1 至 80 字")
+        if any(type(bookmark[key]) not in (int, float) or not math.isfinite(bookmark[key]) for key in ("start", "end", "rate", "bpm", "rest")):
+            raise ValueError("练习参数须为有限数值")
+        if not 0 <= bookmark["start"] < bookmark["end"] <= duration or not .5 <= bookmark["rate"] <= 1.5:
+            raise ValueError("练习区间或速度无效")
+        if not 40 <= bookmark["bpm"] <= 240 or not 0 <= bookmark["rest"] <= 30:
+            raise ValueError("预备拍或休息时间无效")
+        if type(bookmark["repeats"]) is not int or not 1 <= bookmark["repeats"] <= 100 or type(bookmark["count_in"]) is not int or not 0 <= bookmark["count_in"] <= 12:
+            raise ValueError("练习次数或预备拍数无效")
     cues = project.get("cues")
     if not isinstance(cues, list) or len(cues) > 10000:
         raise ValueError("字幕行数无效")

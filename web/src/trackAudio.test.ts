@@ -169,3 +169,15 @@ it("updates one physical audio element as playback enters different singer inter
   expect(female.currentTime).toBe(4);
   expect(female.play).toHaveBeenCalledOnce();
 });
+
+
+it("preserves positive track gain for recipe export and Web Audio playback", () => {
+  const tracks = [{ id: "source", gain: 10 ** (12 / 20), muted: false, solo: false }];
+  expect(exportTrackGains(tracks, ["source"])).toEqual({ source: 12 });
+  const media = { currentTime: 1, paused: true, ended: false, playbackRate: 1 } as HTMLMediaElement;
+  const source = audio(1);
+  const setVolume = vi.fn();
+  syncTrackAudio(media, { source }, tracks, .5, { setVolume });
+  expect(setVolume).toHaveBeenCalledWith(source, expect.closeTo(10 ** (12 / 20) * .5));
+  expect(exportTrackGains(tracks, ["source"])).toEqual({ source: 12 });
+});

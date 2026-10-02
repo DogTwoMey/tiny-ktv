@@ -157,3 +157,31 @@ def test_retry_uses_durable_validated_descriptor_and_waveform_is_bounded(studio_
     assert 0 < max(waveform["peaks"]) <= 1
     assert client.get(f"/api/assets/{identifier}/waveform?bins=1").status_code == 400
     assert client.get("/api/capabilities").json()["compute_policy"] == "gpu_first"
+
+
+def test_edit_layer_bookmarks_bundle_and_export_revision(studio_client):
+    client, studio, identifier, _ = studio_client
+    endpoint = f"/api/assets/{identifier}"
+    original = studio.project(identifier)
+    bookmark = {"id": "phrase-1", "name": "First phrase", "start": .2, "end": 1.5,
+                "rate": .8, "repeats": 3, "count_in": 4, "bpm": 100, "rest": 1}
+    response = client.put(endpoint + "/edits", json={"revision": original["revision"], "practice_bookmarks": [bookmark]})
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    for key in ("video", "audio", "duration", "key", "stems"):
+        assert saved[key] == original[key]
+    assert saved["source_fingerprint"] == original["source_fingerprint"]
+    assert client.put(endpoint + "/edits", json={"revision": saved["revision"], "stems": {}}).status_code == 400
+    assert client.put(endpoint + "/edits", json={"revision": original["revision"], "title": "Stale"}).status_code == 409
+    for invalid in ({**bookmark, "end": 3}, {**bookmark, "repeats": 0}, {**bookmark, "rate": float('inf')}, {**bookmark, "unknown": True}):
+        if invalid.get("rate") == float('inf'):
+            invalid["rate"] = "Infinity"
+        assert client.put(endpoint + "/edits", json={"revision": saved["revision"], "practice_bookmarks": [invalid]}).status_code == 400
+    for operation, payload in (("produce", {"format": "audio"}), ("preview-mix", {})):
+        assert client.post(endpoint + "/" + operation, json={"revision": original["revision"], **payload}).status_code == 409
+    bundle = finish(studio, client.post(endpoint + "/produce", json={"revision": saved["revision"], "format": "project"}))
+    assert bundle["source_revision"] == saved["revision"]
+    with zipfile.ZipFile(bundle["path"]) as archive:
+        assert json.loads(archive.read("project.json"))["practice_bookmarks"] == [bookmark]
+    imported = finish(studio, client.post("/api/assets/import", json={"path": bundle["path"]}))
+    assert studio.project(imported["id"])["practice_bookmarks"] == [bookmark]

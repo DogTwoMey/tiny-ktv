@@ -1,0 +1,166 @@
+{
+  "version": 1,
+  "models": [
+    "spectral",
+    "structured"
+  ],
+  "thresholds": null,
+  "songs": [
+    {
+      "id": "calibration-01",
+      "split": "calibration",
+      "categories": [
+        "triads",
+        "inversions_extensions"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "calibration-02",
+      "split": "calibration",
+      "categories": [
+        "inversions_extensions",
+        "meter_changes"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "calibration-03",
+      "split": "calibration",
+      "categories": [
+        "meter_changes",
+        "tempo_changes"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "calibration-04",
+      "split": "calibration",
+      "categories": [
+        "tempo_changes",
+        "modulation"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "calibration-05",
+      "split": "calibration",
+      "categories": [
+        "modulation",
+        "dense_accompaniment"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "calibration-06",
+      "split": "calibration",
+      "categories": [
+        "dense_accompaniment",
+        "triads"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "acceptance-01",
+      "split": "acceptance",
+      "categories": [
+        "triads",
+        "inversions_extensions"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "acceptance-02",
+      "split": "acceptance",
+      "categories": [
+        "inversions_extensions",
+        "meter_changes"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "acceptance-03",
+      "split": "acceptance",
+      "categories": [
+        "meter_changes",
+        "tempo_changes"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "acceptance-04",
+      "split": "acceptance",
+      "categories": [
+        "tempo_changes",
+        "modulation"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "acceptance-05",
+      "split": "acceptance",
+      "categories": [
+        "modulation",
+        "dense_accompaniment"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    },
+    {
+      "id": "acceptance-06",
+      "split": "acceptance",
+      "categories": [
+        "dense_accompaniment",
+        "triads"
+      ],
+      "rights": "pending",
+      "audio": null,
+      "audio_sha256": null,
+      "reference": null,
+      "analysis": null
+    }
+  ]
+}

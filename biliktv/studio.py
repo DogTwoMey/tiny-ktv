@@ -113,8 +113,38 @@ class Studio:
 
     def state(self):
         """Return client-safe state without paths, upload metadata or secrets."""
-        return {"settings": self.settings(), "jobs": self.records("job"),
-                "library": [{k: v for k, v in a.items() if k != "path"} for a in self.records("asset")]}
+        assets = self.records("asset")
+        titles = {asset["id"]: asset["title"] for asset in assets}
+        jobs = self.records("job")
+        for job in jobs:
+            if job.get("operation") == "generate" and job["status"] == "completed":
+                job["title"] = titles.get(job.get("asset_id"), job["title"])[:200]
+        library = []
+        for asset in assets:
+            public = {key: value for key, value in asset.items() if key != "path"}
+            public["readiness"] = []
+            if asset["kind"] == "project":
+                try:
+                    project = load_project(asset["path"])
+                    playable = Path(asset["path"]).parent / project.get("preview", "preview.mp4")
+                    public["readiness"] = ["可编辑"] + (["可播放"] if playable.is_file() else ["媒体不可用"])
+                    if not project["cues"]:
+                        public["readiness"].append("待添加歌词")
+                    elif any(cue.get("alignment", {}).get("estimated") for cue in project["cues"]):
+                        public["readiness"].append("待对齐")
+                    if any(not cue.get("reviewed") for cue in project["cues"]) or any(not segment.get("reviewed") for segment in ((project.get("harmony") or {}).get("analysis") or {}).get("segments", [])):
+                        public["readiness"].append("待复核")
+                    outputs = [item for item in assets if item.get("source_asset_id") == asset["id"] and item.get("source_revision")]
+                    if outputs and outputs[0]["source_revision"] != hashlib.sha256(Path(asset["path"]).read_bytes()).hexdigest():
+                        public["readiness"].append("输出过期")
+                except (ValueError, OSError):
+                    public["readiness"] = ["工程不可用"]
+            elif Path(asset["path"]).is_file():
+                public["readiness"] = ["可下载" if asset["kind"] == "bundle" else "可播放"]
+            else:
+                public["readiness"] = ["媒体不可用"]
+            library.append(public)
+        return {"settings": self.settings(), "jobs": jobs, "library": library}
 
     @staticmethod
     def ai_dependencies():
@@ -181,7 +211,23 @@ class Studio:
             path = Path(asset["path"])
             result = load_project(path)
             result["revision"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            try:
+                source = self.project_media(path, result.get("stems", {}), "source") if result.get("stems", {}).get("source") else self.project_media(path, result, "video")
+                result["source_fingerprint"] = self.source_fingerprint(source)
+            except (ValueError, OSError):
+                result["source_fingerprint"] = None
             return result
+
+    def edit_project(self, identifier, edits):
+        editable = {"revision", "title", "language", "cues", "reference", "singers", "role_colors",
+                    "singer_mode", "subtitle_style", "lyrics_search", "mix_settings", "practice_bookmarks"}
+        if not isinstance(edits, dict) or set(edits) - editable:
+            raise ValueError("编辑请求包含不可修改的字段")
+        with self.lock:
+            current = self.project(identifier)
+            if edits.get("revision") != current["revision"]:
+                raise Conflict("工程已被其他窗口修改，请重新载入后再保存")
+            return self.save(identifier, {**current, **copy.deepcopy(edits)})
 
     def save(self, identifier, project, *, keep_estimated=False):
         """Save only the current revision, preserving immutable media references."""
@@ -190,6 +236,8 @@ class Studio:
                 raise Conflict("工程正在对齐或导出，请等待任务完成")
             current = self.project(identifier)
             updated = copy.deepcopy(project)
+            updated.pop("source_fingerprint", None)
+            current.pop("source_fingerprint", None)
             if updated.pop("revision", None) != current["revision"]:
                 raise Conflict("工程已被其他窗口修改，请重新载入后再保存")
             for key in ("harmony", "harmony_records", "singer_identity"):
@@ -306,6 +354,7 @@ class Studio:
                    "created_at": time.time(), "retryable": recipe is not None}
             if asset_id:
                 job["asset_id"] = asset_id
+                job["source_asset_id"] = asset_id
             if recipe:
                 job["operation"] = recipe["operation"]
             if recipe is not None:
@@ -763,7 +812,7 @@ class Studio:
             analysis = copy.deepcopy(saved["analysis"])
             kind = "instrumental" if saved["binding"]["selector"] == "instrumental" else "source"
             analysis["source"] = {"kind": kind, "label": "分离伴奏（原调原速）" if kind == "instrumental" else "原曲音轨（原调原速）"}
-            versions[model] = {"analysis": analysis, "source_changed": self.harmony_changed(asset, project, saved),
+            versions[model] = {"analysis": analysis, "fingerprint": saved["binding"]["fingerprint"], "source_changed": self.harmony_changed(asset, project, saved),
                                "same_source": bool(record and all(saved['binding'][field] == record['binding'][field]
                                                                  for field in ('selector', 'fingerprint')))}
         current_model = self.harmony_model_id(record) if record else None
@@ -1066,7 +1115,7 @@ class Studio:
         from .production import MixSettings, export_daw_bundle, render_mix
         from .subtitles import write_ass
         import tempfile
-        if (not isinstance(request, dict) or set(request) - {"format", "mix", "burn_subtitles"}
+        if (not isinstance(request, dict) or set(request) - {"format", "mix", "burn_subtitles", "revision"}
                 or request.get("format") not in ("audio", "video", "stems", "project")
                 or type(request.get("burn_subtitles", False)) is not bool):
             raise ValueError("制作导出选项无效")
@@ -1074,6 +1123,8 @@ class Studio:
         format = request["format"]
         with self.lock:
             project = self.project(identifier)
+            if request.get("revision") is not None and request["revision"] != project["revision"]:
+                raise Conflict("工程已更新，请重新载入后导出")
             path = Path(self.get("asset", identifier)["path"])
             if request.get("burn_subtitles") and format == "video":
                 validate(project)
@@ -1110,12 +1161,12 @@ class Studio:
                         render(self.project_media(path, project, "video"), mixed, target, 0, runner,
                                subtitles=subtitles, compatible=True, tempo=settings.tempo, sample_rate=settings.sample_rate, fontsdir=fontsdir)
                 runner.check()
-                return self.register(target, project["title"], source_asset_id=identifier, production=request)
+                return self.register(target, project["title"], source_asset_id=identifier, source_revision=project["revision"], production=request)
 
             return self.submit(project["title"] + " · 制作导出", action, identifier,
                                {"operation": "produce", "asset_id": identifier, "request": request})
 
-    def preview_mix(self, identifier, mix, start=0):
+    def preview_mix(self, identifier, mix, start=0, revision=None):
         """Queue a short excerpt so a mix can be auditioned before full export."""
         from .production import MixSettings, render_mix
         import math
@@ -1123,6 +1174,8 @@ class Studio:
         with self.lock:
             project = self.project(identifier)
             path = Path(self.get("asset", identifier)["path"])
+            if revision is not None and revision != project["revision"]:
+                raise Conflict("工程已更新，请重新载入后试听")
             if isinstance(start, bool) or not isinstance(start, (int, float)) or not math.isfinite(start) or not 0 <= start < project["duration"]:
                 raise ValueError("试听起点需要位于歌曲时长之内")
             length = min(20, project["duration"] - start)
@@ -1131,7 +1184,7 @@ class Studio:
                 progress("生成混音试听片段…")
                 target = self.output / (safe_name(project["title"]) + "_preview_" + uuid.uuid4().hex[:8] + ".wav")
                 render_mix(project, path.parent, target, settings, runner, start=start, length=length)
-                return self.register(target, project["title"] + f" · {length:g} 秒试听", source_asset_id=identifier,
+                return self.register(target, project["title"] + f" · {length:g} 秒试听", source_asset_id=identifier, source_revision=project["revision"],
                                      production={"format": "preview", "mix": settings.model_dump(), "start": start, "length": length})
 
             return self.submit(project["title"] + " · 混音试听", action, identifier,

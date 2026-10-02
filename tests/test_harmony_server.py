@@ -632,3 +632,22 @@ def test_harmony_waveform_uses_bound_stereo_audio_and_checks_revision_before_cac
     assert opens == []
     sf.write(source, np.zeros((rate * 8, 2)), rate)
     assert client.get(endpoint, params=params).status_code == 409
+
+
+def test_finite_chord_edits_preserve_model_evidence(workspace):
+    client, studio, folder = workspace
+    identifier = studio.register(song(folder / "finite-chords.wav"))["id"]
+    endpoint = f"/api/assets/{identifier}/harmony"
+    result = analyze(client, identifier)
+    evidence = {key: copy.deepcopy(value) for key, value in result["analysis"].items() if key not in ("key", "segments")}
+    segments = [
+        {"start": 0., "end": 2., "root": 0, "quality": "maj", "bass": 4, "confidence": .5, "reviewed": True},
+        {"start": 2., "end": 4., "root": 2, "quality": "sus4", "confidence": .5, "reviewed": True},
+        {"start": 4., "end": 6., "root": 7, "quality": "7", "confidence": .5, "reviewed": True},
+        {"start": 6., "end": 8., "root": None, "quality": "N", "confidence": 0., "reviewed": True},
+    ]
+    response = client.put(endpoint, json={"revision": result["revision"], "analysis": {"key": None, "segments": segments}})
+    assert response.status_code == 200, response.text
+    saved = client.get(endpoint).json()["analysis"]
+    assert [{key: stored[key] for key in expected} for stored, expected in zip(saved["segments"], segments)] == segments
+    assert {key: value for key, value in saved.items() if key not in ("key", "segments")} == evidence

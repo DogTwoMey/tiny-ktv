@@ -74,7 +74,7 @@ export function chordLabel(segment: ChordCandidate): string {
   if (segment.symbol) return segment.symbol === "N" ? "/" : segment.symbol;
   if (segment.quality === "other") return "/";
   if (!validRoot(segment.root) || segment.quality === "N" || !Object.hasOwn(chordIntervals, segment.quality)) return "/";
-  return noteNames[segment.root] + chordSuffixes[segment.quality];
+  return noteNames[segment.root] + chordSuffixes[segment.quality] + (segment.bass === null || segment.bass === undefined ? "" : `/${noteNames[segment.bass]}`);
 }
 
 export function sharedChordCharacters(current: string, candidate: string): number {
@@ -97,7 +97,7 @@ export function chordNotes(segment: ChordCandidate): number[] {
     ...segment.pitches.map((pitch) => 48 + pitch)];
   if (segment.quality === "other") return [];
   const root = segment.root;
-  return (Object.hasOwn(chordIntervals, segment.quality) ? chordIntervals[segment.quality] : []).map((interval) => 48 + root + interval);
+  return [...(segment.bass === null || segment.bass === undefined ? [] : [36 + segment.bass]), ...(Object.hasOwn(chordIntervals, segment.quality) ? chordIntervals[segment.quality] : []).map((interval) => 48 + root + interval)];
 }
 
 // Describe scale degree and chord spelling without asserting harmonic function.

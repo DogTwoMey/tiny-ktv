@@ -74,6 +74,8 @@ const Editor = lazy(() => import("./Editor"));
 const Settings = lazy(() => import("./Settings"));
 const Production = lazy(() => import("./Production"));
 const Harmony = lazy(() => import("./Harmony"));
+const Practice = lazy(() => import("./Practice"));
+import { parseRoute, readLocal, rememberSong, songContext, writeLocal, type EditActions, type WorkspaceRoute } from "./workspace";
 
 const navigation = [
   {
@@ -116,10 +118,12 @@ const emptyState: StudioState = {
 function Jobs({
   jobs,
   openAsset,
+  openJob,
   refresh,
 }: {
   jobs: Job[];
   openAsset: (id: string) => void;
+  openJob?: (job: Job) => void;
   refresh: () => Promise<void>;
 }) {
   const [error, setError] = useState("");
@@ -194,13 +198,14 @@ function Jobs({
                 }
                 variant="outlined"
               />
+              {job.status === "completed" && job.asset_id && ["produce", "preview_mix"].includes(job.operation || "") && <Button component="a" href={downloadUrl(job.asset_id)} download>下载结果</Button>}
               {job.asset_id && (
                 <Tooltip
                   title="打开作品"
                 >
                   <IconButton
                     aria-label="打开作品"
-                    onClick={() => openAsset(job.asset_id!)}
+                    onClick={() => openJob ? openJob(job) : openAsset(job.asset_id!)}
                   >
                     <ArrowForwardRounded />
                   </IconButton>
@@ -583,13 +588,14 @@ function Library({
   refresh: () => Promise<void>;
 }) {
   const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
   const [path, setPath] = useState("");
   const [importOpen, setImportOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const filtered = assets.filter((asset) =>
-    asset.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
+  const filtered = [...assets].sort((a, b) => (songContext(b.id).openedAt || 0) - (songContext(a.id).openedAt || 0)).filter((asset) =>
+    asset.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()) && (statusFilter === "all" || statusFilter === "project" && asset.kind === "project" || !!asset.readiness?.includes(statusFilter)),
   );
   return (
     <div className="library-page page-enter">
@@ -631,6 +637,7 @@ function Library({
           htmlInput: { "aria-label": "搜索资源库" },
         }}
       />
+      <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", my: 2 }}>{[["all", "全部"], ["project", "可编辑"], ["可播放", "可播放"], ["待对齐", "待对齐"], ["待复核", "待复核"], ["输出过期", "输出过期"]].map(([id, label]) => <Button key={id} size="small" variant={statusFilter === id ? "contained" : "outlined"} onClick={() => setStatusFilter(id)}>{label}</Button>)}{(query || statusFilter !== "all") && <Button onClick={() => { setQuery(""); setStatusFilter("all"); }}>清空筛选</Button>}</Stack>
       {!filtered.length ? (
         <div className="panel empty-state">
           <div className="empty-illustration">
@@ -684,7 +691,9 @@ function Library({
                   ·{" "}
                   {asset.kind === "project" ? "分轨 · 歌词 · 混音" : asset.kind === "bundle" ? "下载后在制作软件中打开" : "可播放与输出"}
                 </Typography>
+                <Stack direction="row" sx={{ gap: .5, flexWrap: "wrap", my: 1 }}>{asset.readiness?.map(label => <Chip key={label} size="small" label={label} />)}</Stack>
                 <div className="asset-actions">
+                  {asset.kind === "project" && <Button size="small" variant="contained" onClick={() => onPlay(asset)}>练这首</Button>}
                   {asset.kind === "project" ? (
                     <Button
                       size="small"
@@ -941,6 +950,8 @@ function Stage({
 }) {
   const current = assets.find((asset) => asset.id === currentId);
   const [project, setProject] = useState<Project | null>(null);
+  const [autoPlayId, setAutoPlayId] = useState("");
+  useEffect(() => { if (suspended) setAutoPlayId(""); }, [suspended]);
   const [error, setError] = useState("");
   const loadedId = useRef("");
   useEffect(() => {
@@ -963,7 +974,7 @@ function Stage({
   }, [current?.id, suspended]);
   const next = () => {
     const index = queue.indexOf(currentId);
-    if (index + 1 < queue.length) setCurrentId(queue[index + 1]);
+    if (index + 1 < queue.length) { setAutoPlayId(queue[index + 1]); setCurrentId(queue[index + 1]); }
   };
   return (
     <div className="stage-page page-enter">
@@ -992,13 +1003,14 @@ function Stage({
           </div>
           {current ? (
             <Player
+              key={current.id}
               asset={current}
               project={project}
               settings={settings}
+              autoPlay={!suspended && autoPlayId === current.id}
               onEnded={() => {
                 if (settings.auto_play_next) next();
               }}
-              autoPlay
               suspended={suspended}
               keyboardEnabled={keyboardEnabled}
             />
@@ -1131,7 +1143,16 @@ export default function App() {
   const [page, setPage] = useState<Page>("create");
   const [editing, setEditing] = useState<Asset>();
   const [harmonyId, setHarmonyId] = useState("");
-  const [workTab, setWorkTab] = useState<"lyrics" | "mix">("lyrics");
+  const [workTab, setWorkTab] = useState<"lyrics" | "mix" | "practice">("lyrics");
+  const editActions = useRef<EditActions | undefined>(undefined);
+  const onActions = useCallback((actions: EditActions) => { editActions.current = actions; }, []);
+  const [pendingNavigation, setPendingNavigation] = useState<(() => void) | undefined>(undefined);
+  const [navigationSaving, setNavigationSaving] = useState(false);
+  const [navigationError, setNavigationError] = useState("");
+  const [jobsOpen, setJobsOpen] = useState(false);
+  const initialised = useRef(false);
+  const returnRoute = useRef<WorkspaceRoute | undefined>(undefined);
+  const route = useRef<WorkspaceRoute>({ page: "create" });
   const [dirty, setDirty] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [token, setTokenValue] = useState("");
@@ -1252,14 +1273,48 @@ export default function App() {
       /* Browser storage may be disabled; the current queue remains usable. */
     }
   };
-  const go = (target: Page, asset?: Asset) => {
-    if (dirty && !window.confirm("工程还有未保存的修改，确认离开吗？")) return false;
-    setDirty(false);
-    setPage(target);
-    setEditing(asset);
-    setWorkTab("lyrics");
-    return true;
+  const applyRoute = (target: WorkspaceRoute, replaceHistory = false) => {
+    const asset = target.assetId ? state.library.find(item => item.id === target.assetId) : undefined;
+    if (target.assetId && !asset) { setNotice("上次歌曲已不可用，请从曲库选择歌曲。"); target = { page: "library" }; }
+    if (target.page === "settings") returnRoute.current = route.current;
+    setDirty(false); editActions.current = undefined;
+    setPage(target.page); setEditing(target.page === "library" && asset?.kind === "project" ? asset : undefined);
+    setWorkTab(target.tab || "lyrics");
+    if (target.page === "harmony") setHarmonyId(asset?.id || "");
+    if (target.page === "stage" && asset) setCurrentId(asset.id);
+    route.current = target;
+    const query = new URLSearchParams({ page: target.page, ...(target.assetId ? { song: target.assetId } : {}), ...(target.tab ? { tab: target.tab } : {}) });
+    const url = `${window.location.pathname}${window.location.search}#${query}`;
+    if (replaceHistory) history.replaceState({ workspace: target }, "", url); else history.pushState({ workspace: target }, "", url);
+    if (target.assetId && target.page !== "settings") writeLocal("biliktv-last-workspace", target);
+    if (asset) rememberSong(asset.id, { openedAt: Date.now() }, true);
   };
+  const navigate = (action: () => void) => {
+    if (dirty) { setNavigationError(""); setPendingNavigation(() => action); }
+    else action();
+  };
+  const go = (target: Page, asset?: Asset, tab: "lyrics" | "mix" | "practice" = "lyrics") => {
+    if (route.current.page === target && route.current.assetId === asset?.id && (target !== "library" || !asset || route.current.tab === tab)) return;
+    navigate(() => applyRoute({ page: target, ...(asset ? { assetId: asset.id, ...(target === "library" ? { tab } : {}) } : {}) }));
+  };
+  useEffect(() => {
+    if (!ready || initialised.current) return;
+    initialised.current = true;
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    const requested = parseRoute({ page: params.get("page"), assetId: params.get("song") || undefined, tab: params.get("tab") || undefined });
+    const saved = requested || parseRoute(readLocal("biliktv-last-workspace")) || { page: "create" as const };
+    applyRoute(saved, true);
+  }, [ready]);
+  useEffect(() => {
+    const back = (event: PopStateEvent) => {
+      const target = parseRoute(event.state?.workspace); if (!target) return;
+      if (dirty) {
+        history.pushState({ workspace: route.current }, "", `#${new URLSearchParams({ page: route.current.page, ...(route.current.assetId ? { song: route.current.assetId } : {}), ...(route.current.tab ? { tab: route.current.tab } : {}) })}`);
+        navigate(() => applyRoute(target, true));
+      } else applyRoute(target, true);
+    };
+    window.addEventListener("popstate", back); return () => window.removeEventListener("popstate", back);
+  }, [dirty, state.library]);
   const onJob = (job: Job) => {
     setState((previous) => ({
       ...previous,
@@ -1272,15 +1327,20 @@ export default function App() {
     setNotice(`已将「${asset.title}」加入点歌队列`);
   };
   const play = (asset: Asset) => {
-    addQueue(asset);
-    setCurrentId(asset.id);
-    go("stage");
+    if (asset.kind === "project") { go("library", asset, "practice"); return; }
+    navigate(() => { addQueue(asset); setCurrentId(asset.id); applyRoute({ page: "stage", assetId: asset.id }); });
   };
   const openAsset = (id: string) => {
     const asset = state.library.find((item) => item.id === id);
     if (asset?.kind === "bundle") go("library");
     else if (asset) asset.kind === "project" ? go("library", asset) : play(asset);
     else void refresh();
+  };
+  const openJob = (job: Job) => {
+    const source = state.library.find(asset => asset.id === (job.source_asset_id || job.asset_id));
+    if (source && job.operation?.startsWith("harmony")) go("harmony", source);
+    else if (source?.kind === "project") go("library", source, ["produce", "preview_mix", "separate", "stem"].includes(job.operation || "") ? "mix" : "lyrics");
+    else if (job.asset_id) openAsset(job.asset_id);
   };
   const running = state.jobs.filter((job) =>
     ["queued", "running"].includes(job.status),
@@ -1354,12 +1414,12 @@ export default function App() {
             </div>
             <div className="topbar-right">
               {currentId && page !== "stage" && <Chip size="small" icon={<PlayArrowRounded />} label="返回播放" onClick={() => go("stage")} />}
-              {running > 0 && (
+              {(running > 0 || state.jobs.length > 0) && (
                 <Chip
                   size="small"
                   icon={<EqualizerRounded />}
-                  label={`${running} 个创作进行中`}
-                  onClick={() => go("create")}
+                  label={running ? `${running} 个任务进行中` : "查看任务"}
+                  onClick={() => setJobsOpen(true)}
                 />
               )}
               <Chip
@@ -1407,63 +1467,34 @@ export default function App() {
                 </div>
               }
             >
-              {!ready ? (
-                <div className="loading">
-                  <CircularProgress />
-                  <Typography color="text.secondary">
-                    正在连接你的音乐工作室…
-                  </Typography>
-                </div>
-              ) : editing ? (
-                <div>
-                <Stack direction="row" sx={{ gap: 1, mb: 2 }}>
-                  {([["lyrics", "歌词与时间轴"], ["mix", "混音与导出"]] as const).map(([value, label]) => <Button key={value} variant={workTab === value ? "contained" : "outlined"} onClick={() => {
-                    if (workTab === value) return;
-                    if (dirty && !window.confirm("工程还有未保存的修改，确认切换吗？")) return;
-                    setDirty(false); setWorkTab(value);
-                  }}>{label}</Button>)}
-                </Stack>
-                {workTab === "lyrics" ? <Editor
-                  asset={editing}
-                  settings={state.settings}
-                  jobs={state.jobs}
-                  onBack={() => go("library")}
-                  onDirty={setDirty}
-                  onJob={onJob}
-                /> : <Production key={editing.id} asset={editing} settings={state.settings} onJob={onJob} onDirty={setDirty} onBack={() => go("library")} />}
-                </div>
-              ) : page === "create" ? (
-                <Create
-                  settings={state.settings}
-                  capabilities={state.capabilities}
-                  onJob={onJob}
-                  jobs={state.jobs}
-                  openAsset={openAsset}
-                  refresh={refresh}
-                />
-              ) : page === "library" ? (
-                <Library
-                  assets={state.library}
-                  onEdit={(asset) => go("library", asset)}
-                  onProduce={(asset) => { if (go("library", asset)) setWorkTab("mix"); }}
-                  onHarmony={(asset) => { if (go("harmony")) setHarmonyId(asset.id); }}
-                  onPlay={play}
-                  onQueue={addQueue}
-                  onCreate={() => go("create")}
-                  refresh={refresh}
-                />
-              ) : page === "stage" ? null : page === "harmony" ? <Harmony assets={state.library} initialAssetId={harmonyId || currentId} jobs={state.jobs} onJob={onJob} onDirty={setDirty} onCreate={() => go("create")} /> : (
-                <Settings
-                  settings={state.settings}
-                  onSave={(settings) =>
-                    setState((previous) => ({ ...previous, settings }))
-                  }
-                />
-              )}
+              {ready && <div hidden={page !== "create" || !!editing}><Create settings={state.settings} capabilities={state.capabilities} onJob={onJob} jobs={state.jobs} openAsset={openAsset} refresh={refresh} /></div>}
+              {ready && (editing || page === "harmony" && harmonyId || page === "stage" && currentId) && <div className="panel song-workspace-header">
+                <Typography variant="h6">{(editing || state.library.find(item => item.id === (page === "harmony" ? harmonyId : currentId)))?.title}</Typography>
+                <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
+                  {([['practice', '练习'], ['lyrics', '歌词'], ['mix', '混音'], ['harmony', '和声']] as const).map(([view, label]) => {
+                    const asset = editing || state.library.find(item => item.id === (page === "harmony" ? harmonyId : currentId));
+                    return <Button key={view} disabled={!asset || view !== "harmony" && asset.kind !== "project"} variant={(page === "harmony" ? view === "harmony" : !!editing && workTab === view) ? "contained" : "outlined"} onClick={() => { if (asset) go(view === "harmony" ? "harmony" : "library", asset, view === "harmony" ? "lyrics" : view); }}>{label}</Button>;
+                  })}
+                  <Button onClick={() => go("settings")}>准备模型 / 设置</Button>
+                  <Button onClick={() => setJobsOpen(true)}>查看任务</Button>
+                </Stack><Typography variant="body2" role="status">{dirty ? "有未提交草稿" : "工程已载入"} · 定位使用原曲秒数 · 返回后暂停</Typography>
+              </div>}
+              {!ready ? <div className="loading"><CircularProgress /><Typography color="text.secondary">正在连接你的音乐工作室…</Typography></div>
+                : editing ? <div>
+                  {workTab === "practice" ? <Practice key={editing.id} asset={editing} settings={state.settings} onEdit={() => go("library", editing, "lyrics")} />
+                    : workTab === "lyrics" ? <Editor key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onBack={() => go("library")} onDirty={setDirty} onJob={onJob} onActions={onActions} />
+                    : <Production key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onJob={onJob} onDirty={setDirty} onActions={onActions} onBack={() => go("library")} />}
+                </div> : page === "create" ? null : page === "library" ? <>
+                  {parseRoute(readLocal("biliktv-last-workspace"))?.assetId && <Button sx={{ mb: 2 }} onClick={() => { const saved = parseRoute(readLocal("biliktv-last-workspace")); if (saved) navigate(() => applyRoute(saved)); }}>继续上次歌曲</Button>}
+                  <Library assets={state.library} onEdit={asset => go("library", asset)} onProduce={asset => go("library", asset, "mix")} onHarmony={asset => go("harmony", asset)} onPlay={play} onQueue={addQueue} onCreate={() => go("create")} refresh={refresh} />
+                </> : page === "stage" ? null : page === "harmony" ? <Harmony key={harmonyId || "all"} assets={state.library} initialAssetId={harmonyId || currentId} jobs={state.jobs} onJob={onJob} onDirty={setDirty} onActions={onActions} onAsset={id => { const asset = state.library.find(item => item.id === id); if (asset) go("harmony", asset); }} onSettings={() => go("settings")} onCreate={() => go("create")} /> : <>
+                  {returnRoute.current && <Button sx={{ mb: 2 }} onClick={() => { if (returnRoute.current) navigate(() => applyRoute(returnRoute.current!)); }}>返回歌曲工作区</Button>}
+                  <Settings settings={state.settings} onSave={settings => setState(previous => ({ ...previous, settings }))} />
+                </>}
               {ready && <div hidden={page !== "stage" || !!editing}>
                 <Stage assets={state.library} queue={queue} setQueue={setQueue}
                   currentId={currentId} setCurrentId={setCurrentId} settings={state.settings}
-                  goLibrary={() => go("library")} suspended={!!editing || page === "harmony"}
+                  goLibrary={() => go("library")} suspended={!!editing || page !== "stage"}
                   keyboardEnabled={page === "stage" && !editing} />
               </div>}
             </Suspense>
@@ -1491,6 +1522,14 @@ export default function App() {
             </button>
           ))}
         </nav>
+        <Dialog open={!!pendingNavigation} onClose={() => { if (!navigationSaving) setPendingNavigation(undefined); }} aria-labelledby="navigation-draft-title">
+          <DialogTitle id="navigation-draft-title">保留当前编辑成果</DialogTitle><DialogContent><Typography>当前歌曲有未提交的修改。保存成功后可以继续切换。</Typography>{navigationError && <Alert severity="error">{navigationError}</Alert>}</DialogContent>
+          <DialogActions sx={{ flexWrap: "wrap" }}><Button disabled={navigationSaving} onClick={() => setPendingNavigation(undefined)}>继续编辑</Button><Button disabled={navigationSaving} onClick={() => { editActions.current?.discard(); const action = pendingNavigation; setPendingNavigation(undefined); action?.(); }}>放弃并继续</Button><Button variant="contained" disabled={navigationSaving || !editActions.current} onClick={async () => {
+            setNavigationSaving(true); setNavigationError("");
+            try { await editActions.current!.save(); const action = pendingNavigation; setPendingNavigation(undefined); action?.(); } catch (cause) { setNavigationError((cause as Error).message); } finally { setNavigationSaving(false); }
+          }}>{navigationSaving ? "正在保存…" : "保存并继续"}</Button></DialogActions>
+        </Dialog>
+        <Dialog open={jobsOpen} onClose={() => setJobsOpen(false)} fullWidth maxWidth="md"><DialogTitle>工作室任务</DialogTitle><DialogContent><Jobs jobs={state.jobs} refresh={refresh} openAsset={id => { setJobsOpen(false); openAsset(id); }} openJob={job => { setJobsOpen(false); openJob(job); }} /></DialogContent><DialogActions><Button onClick={() => setJobsOpen(false)}>返回当前工作</Button></DialogActions></Dialog>
         <Dialog open={authOpen} fullWidth maxWidth="xs">
           <DialogTitle>连接你的工作室</DialogTitle>
           <DialogContent>

@@ -59,6 +59,8 @@ import { lyricCandidates, normalizeLyricSongTitle, referenceLyrics, visibleLyric
 import { timelineScrollLeft, timelineTickStep } from "./timelineView";
 import { activeEditorJob } from "./jobs";
 import "./lyrics.css";
+import DraftRecovery from "./DraftRecovery";
+import { draftKey, draftMatches, projectEdits, readLocal, rememberSong, songContext, writeLocal, type EditActions, type LocalDraft } from "./workspace";
 
 interface Props {
   asset: Asset;
@@ -67,6 +69,7 @@ interface Props {
   onBack: () => void;
   onDirty: (dirty: boolean) => void;
   onJob: (job: Job) => void;
+  onActions?: (actions: EditActions) => void;
 }
 
 export default function Editor({
@@ -76,12 +79,20 @@ export default function Editor({
   onBack,
   onDirty,
   onJob,
+  onActions,
 }: Props) {
   const [project, setProject] = useState<Project | null>(null);
   const [dirty, setDirty] = useState(false);
   const [selected, setSelected] = useState(0);
   const [draft, setDraft] = useState<{ text: string; start: number; end: number; role: LyricRole; singer_id?: string; words?: Word[] }>({ text: "", start: 0, end: 0, role: "lead" });
-  const [time, setTime] = useState(0);
+  const initialContext = useRef(songContext(asset.id));
+  const [time, setTime] = useState(initialContext.current.time);
+  const position = useRef(initialContext.current.time);
+  const generation = useRef(0);
+  const saving = useRef(false);
+  const [recovery, setRecovery] = useState<LocalDraft<{ edit: Partial<Project>; input: typeof draft; selected: number }>>();
+  const [draftStored, setDraftStored] = useState(false);
+  const localKey = draftKey(asset.id, "lyrics");
   const [seek, setSeek] = useState<{ time: number; key: number }>();
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
@@ -110,13 +121,14 @@ export default function Editor({
   const [filter, setFilter] = useState("all");
   const [offset, setOffset] = useState(0.1);
   const [shiftScope, setShiftScope] = useState("selected");
-  const [timelineZoom, setTimelineZoom] = useState(1);
+  const [timelineZoom, setTimelineZoom] = useState(initialContext.current.zoom || 1);
   const file = useRef<HTMLInputElement>(null);
   const timelineScroll = useRef<HTMLDivElement>(null);
   const editorGrid = useRef<HTMLFieldSetElement>(null);
   const [previewHeight, setPreviewHeight] = useState(0);
   const undoStack = useRef<Project[]>([]);
   const redoStack = useRef<Project[]>([]);
+  const loadedSingerJob = useRef<string | null>(null);
   const cue = project?.cues[selected];
   const activeJob = activeEditorJob(jobs, asset.id);
   const locked = !!busy || !!activeJob;
@@ -169,11 +181,14 @@ export default function Editor({
       !window.confirm("重新加载会放弃当前未保存的修改，继续吗？")
     )
       return;
+    const request = ++generation.current;
     setBusy("load");
     setError("");
     try {
       const value = await api<Project>(`/assets/${asset.id}/project`);
+      if (request !== generation.current) return;
       setProject(value);
+      setRecovery(readLocal(localKey));
       const reference = value.reference as LyricSearchResult | undefined;
       if (reference?.sources) setSources(reference.sources);
       const defaultSong = normalizeLyricSongTitle(asset.title);
@@ -183,20 +198,35 @@ export default function Editor({
         setSearchResult({ text: "", status: (value.lyrics_search as { status: string }).status,
           sources: reference?.sources || [] });
       }
-      undoStack.current = [];
-      redoStack.current = [];
+      const history = readLocal<LocalDraft<{ undo: Partial<Project>[]; redo: Partial<Project>[] }>>(`${localKey}:history`);
+      const matching = history && draftMatches(history, value.revision || "", value.source_fingerprint as string | undefined);
+      undoStack.current = matching ? history.value.undo.map(edit => ({ ...value, ...edit })) : [];
+      redoStack.current = matching ? history.value.redo.map(edit => ({ ...value, ...edit })) : [];
       setDirty(false);
-      pick(value, 0);
+      const selectedTime = songContext(asset.id).selectedTime ?? position.current;
+      pick(value, Math.max(0, value.cues.findIndex(cue => cue.start <= selectedTime && selectedTime < cue.end)));
+      setSeek({ time: position.current, key: Date.now() });
     } catch (cause) {
-      setError((cause as Error).message);
+      if (request === generation.current) setError((cause as Error).message);
     } finally {
-      setBusy("");
+      if (request === generation.current) setBusy("");
     }
   };
   useEffect(() => setSong(normalizeLyricSongTitle(asset.title)), [asset.id]);
   useEffect(() => {
+    loadedSingerJob.current = jobs.find(job => job.asset_id === asset.id && ["singers", "align", "separate", "stem", "lyrics"].includes(job.operation || "") && job.status === "completed")?.id || null;
     void load();
+    return () => { generation.current++; rememberSong(asset.id, { time: position.current }, true); };
   }, [asset.id]);
+  const completedSingerJob = jobs.find(job => job.asset_id === asset.id && ["singers", "align", "separate", "stem", "lyrics"].includes(job.operation || "") && job.status === "completed")?.id;
+  useEffect(() => {
+    if (!completedSingerJob || completedSingerJob === loadedSingerJob.current) return;
+    if (dirty || pending || editorGrid.current?.contains(document.activeElement) && document.activeElement?.matches("input, textarea")) {
+      setMessage("任务结果已就绪，请保存或保留草稿后重新载入。"); return;
+    }
+    loadedSingerJob.current = completedSingerJob;
+    void load();
+  }, [completedSingerJob, dirty, pending]);
 
   const change = (value: Project) => {
     if (project) undoStack.current = [...undoStack.current.slice(-49), project];
@@ -289,19 +319,34 @@ export default function Editor({
     }
   };
   const save = async (): Promise<{ value: Project; index: number }> => {
+    if (saving.current || locked) throw new Error("请等待当前操作完成。");
     const { value, index } = applied();
-    const edits = { ...value };
-    delete edits.harmony; delete edits.harmony_records; delete edits.singer_identity;
-    const saved = await api<Project>(`/assets/${asset.id}/project`, {
-      method: "PUT",
-      body: JSON.stringify(edits),
-    });
+    if (!dirty && !pending) return { value, index };
+    saving.current = true;
+    let saved: Project;
+    try {
+      saved = await api<Project>(`/assets/${asset.id}/edits`, { method: "PUT", body: JSON.stringify(projectEdits(value)) });
+    } finally { saving.current = false; }
+    storeHistory(saved.revision || "");
+    writeLocal(localKey, undefined); setRecovery(undefined);
     setProject(saved);
     setDirty(false);
     pick(saved, Math.min(index, Math.max(0, saved.cues.length - 1)));
     setMessage("歌词工程已保存");
     return { value: saved, index };
   };
+  useEffect(() => {
+    if (!project) return;
+    position.current = time;
+    rememberSong(asset.id, { time, selectedTime: cue?.start, zoom: timelineZoom });
+  }, [time, selected, timelineZoom]);
+  const storeHistory = (revision: string) => writeLocal(`${localKey}:history`, { revision, fingerprint: project?.source_fingerprint, value: { undo: undoStack.current.map(projectEdits), redo: redoStack.current.map(projectEdits) }, savedAt: Date.now() });
+  useEffect(() => {
+    if (!project) return;
+    storeHistory(project.revision || "");
+    if ((dirty || pending) && !recovery) setDraftStored(writeLocal(localKey, { revision: project.revision, fingerprint: project.source_fingerprint, value: { edit: projectEdits(project), input: draft, selected }, savedAt: Date.now() }));
+  }, [project, dirty, draft, selected, recovery]);
+  useEffect(() => { onActions?.({ save, discard: () => { writeLocal(localKey, undefined); writeLocal(`${localKey}:history`, undefined); undoStack.current = []; redoStack.current = []; setDirty(false); } }); });
   const action = async (name: string, fn: () => Promise<unknown>) => {
     setBusy(name);
     setError("");
@@ -435,6 +480,9 @@ export default function Editor({
       }
       if (event.ctrlKey && event.key === "Enter") { event.preventDefault(); apply(); }
     }}>
+      {recovery && <DraftRecovery draft={recovery} matches={draftMatches(recovery, project.revision || "", project.source_fingerprint as string | undefined)} onDiscard={() => { writeLocal(localKey, undefined); undoStack.current = []; redoStack.current = []; writeLocal(`${localKey}:history`, undefined); setRecovery(undefined); }} onRestore={() => { const value = { ...project, ...recovery.value.edit }; change(value); setSelected(Math.min(recovery.value.selected, value.cues.length - 1)); setDraft(recovery.value.input); setRecovery(undefined); }} />}
+      {(dirty || pending) && <Typography role="status">{draftStored ? "未提交 · 已存本机草稿" : "未保存 · 本机草稿暂不可用"}</Typography>}
+      {completedSingerJob && completedSingerJob !== loadedSingerJob.current && (dirty || pending) && <Alert severity="info">任务结果已就绪。保留或保存草稿后重新载入查看。</Alert>}
       <div className="section-heading">
         <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
           <IconButton aria-label="返回资源库" onClick={onBack}>

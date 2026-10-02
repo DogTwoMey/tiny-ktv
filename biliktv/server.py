@@ -84,6 +84,7 @@ class OutputInput(PlaybackInput):
 
 class ProductionInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    revision: str | None = Field(default=None, min_length=1, max_length=128)
     format: Literal["video", "audio", "stems", "project"]
     mix: dict = Field(default_factory=dict)
     burn_subtitles: bool = False
@@ -103,6 +104,7 @@ class StemInput(BaseModel):
 
 class MixPreviewInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    revision: str | None = Field(default=None, min_length=1, max_length=128)
     mix: dict = Field(default_factory=dict)
     start: float = Field(default=0, ge=0, allow_inf_nan=False)
 
@@ -427,6 +429,10 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     def project(identifier: str):
         return studio.project(identifier)
 
+    @app.put("/api/assets/{identifier}/edits")
+    def edit_project(identifier: str, value: dict):
+        return studio.edit_project(identifier, value)
+
     @app.put("/api/assets/{identifier}/project")
     def save_project(identifier: str, value: dict):
         return studio.save(identifier, value)
@@ -512,7 +518,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
 
     @app.post("/api/assets/{identifier}/preview-mix", status_code=202)
     def preview_mix(identifier: str, value: MixPreviewInput):
-        return studio.preview_mix(identifier, value.mix, value.start)
+        return studio.preview_mix(identifier, value.mix, value.start, value.revision)
 
     @app.post("/api/assets/{identifier}/separate", status_code=202)
     def separate(identifier: str, value: SeparationInput):

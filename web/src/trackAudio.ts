@@ -37,7 +37,7 @@ export function singerTracksForProject(project?: Pick<Project, "cues" | "singer_
 }
 
 // Resolve parent controls and time-gated singer gains without duplicating a shared stem.
-export function effectiveTrackVolumes(tracks: readonly TrackMixState[], masterVolume: number, time?: number): Record<string, number> {
+export function effectiveTrackVolumes(tracks: readonly TrackMixState[], masterVolume: number, time?: number, ceiling = 1): Record<string, number> {
   const hasSolo = tracks.some((track) => track.solo);
   const master = Number.isFinite(masterVolume) ? Math.max(0, Math.min(1, masterVolume)) : 0;
   return Object.fromEntries(tracks.filter(track => !track.parentId).map(track => {
@@ -54,7 +54,7 @@ export function effectiveTrackVolumes(tracks: readonly TrackMixState[], masterVo
       factor = levels.length ? Math.max(...levels) : childSolo ? 0 : 1;
     }
     return [track.id, track.muted || (hasSolo && !track.solo && !childSolo) || !Number.isFinite(track.gain * factor)
-      ? 0 : Math.max(0, Math.min(1, track.gain * factor * master))];
+      ? 0 : Math.max(0, Math.min(ceiling, track.gain * factor * master))];
   }));
 }
 
@@ -80,7 +80,7 @@ export function exportSingerMix(tracks: readonly TrackMixState[]): { singerGains
 
 // Convert the audible track mix to the project's export gain recipe in decibels.
 export function exportTrackGains(tracks: readonly TrackMixState[], availableIds: readonly string[]): Record<string, number> {
-  const volumes = effectiveTrackVolumes(tracks, 1);
+  const volumes = effectiveTrackVolumes(tracks, 1, undefined, 10 ** (12 / 20));
   return Object.fromEntries(availableIds.filter((id) => volumes[id] > 0).map((id) => [
     id, Math.max(-60, Math.round(20 * Math.log10(volumes[id]) * 10) / 10),
   ]));
@@ -89,6 +89,7 @@ export function exportTrackGains(tracks: readonly TrackMixState[], availableIds:
 interface SyncOptions {
   forceSeek?: boolean;
   onError?: (id: string) => void;
+  setVolume?: (audio: HTMLAudioElement, gain: number) => void;
 }
 
 // Follow the video clock for every audible stem; the caller controls the video's own audio.
@@ -99,14 +100,14 @@ export function syncTrackAudio(
   masterVolume: number,
   options: SyncOptions = {},
 ): void {
-  const volumes = effectiveTrackVolumes(tracks, masterVolume, video.currentTime);
+  const volumes = effectiveTrackVolumes(tracks, masterVolume, video.currentTime, options.setVolume ? 10 ** (12 / 20) : 1);
   for (const track of tracks.filter(track => !track.parentId)) {
     const audio = elements[track.id];
     if (!audio) continue;
     const volume = volumes[track.id];
     if (volume > 0 && lastVolume.get(audio) === 0) failed.delete(audio);
     lastVolume.set(audio, volume);
-    audio.volume = volume;
+    if (options.setVolume) options.setVolume(audio, volume); else audio.volume = volume;
     audio.playbackRate = video.playbackRate;
     if (video.paused || video.ended || volume === 0) {
       startTicket.delete(audio);

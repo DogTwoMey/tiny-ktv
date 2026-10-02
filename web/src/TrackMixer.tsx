@@ -17,6 +17,7 @@ export interface TrackRow {
 
 interface Props {
   tracks: TrackRow[];
+  maxGain?: number;
   time: number;
   duration: number;
   onSeek: (time: number) => void;
@@ -40,7 +41,7 @@ export function waveformPath(peaks: number[]): string {
 }
 
 // Render the project's playable stems against one shared playback clock.
-export default function TrackMixer({ tracks, time, duration, onSeek, onToggleMute, onToggleSolo, onGainChange }: Props) {
+export default function TrackMixer({ tracks, time, duration, onSeek, onToggleMute, onToggleSolo, onGainChange, maxGain = 1 }: Props) {
   const [expanded, setExpanded] = useState<string[]>([]);
   const groupId = useId();
   const position = duration > 0 ? Math.max(0, Math.min(1, time / duration)) : 0;
@@ -84,7 +85,7 @@ export default function TrackMixer({ tracks, time, duration, onSeek, onToggleMut
           })}
           <span className="track-mixer-playhead" style={{ left: `${position * 100}%` }} aria-hidden="true" />
         </div>
-        <div className="track-mixer-gain"><input type="range" min="0" max="1" step="0.01" value={track.gain} aria-label={`${track.label}音量`} disabled={!track.available} onChange={event => onGainChange(track.id, Number(event.target.value))} /><span>{Math.round(track.gain * 100)}%</span></div>
+        <div className="track-mixer-gain"><input type="range" min="0" max={child ? 1 : maxGain} step="0.01" value={track.gain} aria-label={`${track.label}音量`} disabled={!track.available} onChange={event => onGainChange(track.id, Number(event.target.value))} /><span>{Math.round(track.gain * 100)}%</span></div>
       </div>;
   };
   return <section className="track-mixer" aria-label="音轨混音台">

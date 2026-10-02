@@ -2,24 +2,30 @@ import argparse
 import json
 from pathlib import Path
 
-import mir_eval
 import numpy as np
 
 
 def chord_label(segment):
-    if segment.get('symbol'):
-        return segment['symbol']
     if segment['root'] is None or segment['quality'] == 'N':
         return 'N'
+    if segment['quality'] == 'other' and not segment.get('pitches'):
+        if not segment.get('symbol'):
+            raise ValueError('Extended chords require a symbol or pitch classes')
+        return segment['symbol']
     root = int(segment['root'])
     label = ('C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B')[root]
-    label += ':' + segment['quality']
+    if segment['quality'] == 'other':
+        degrees = ('1', 'b2', '2', 'b3', '3', '4', 'b5', '5', 'b6', '6', 'b7', '7')
+        label += ':(' + ','.join(degrees[pitch] for pitch in sorted({(p-root)%12 for p in segment['pitches']})) + ')'
+    else:
+        label += ':' + segment['quality']
     if segment.get('bass') is not None:
         label += '/' + ('1', 'b2', '2', 'b3', '3', '4', 'b5', '5', 'b6', '6', 'b7', '7')[(segment['bass'] - root) % 12]
     return label
 
 
 def evaluate_analysis(reference_intervals, reference_labels, analysis):
+    import mir_eval
     reference_intervals = np.asarray(reference_intervals, dtype=float)
     if reference_intervals.size == 0:
         raise ValueError('Reference intervals must be nonempty')
@@ -59,6 +65,7 @@ def main():
     parser.add_argument('analysis', type=Path)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
+    import mir_eval
     intervals, labels = mir_eval.io.load_labeled_intervals(str(args.reference))
     bundle = json.loads(args.analysis.read_text(encoding='utf-8-sig'))
     records = bundle.get('analyses') or {'analysis': {'analysis': bundle.get('analysis', bundle)}}
