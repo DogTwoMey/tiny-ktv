@@ -105,6 +105,17 @@ def test_audio_video_and_preview_exports_use_saved_media(studio_client):
         assert media.streams.audio[0].codec_context.sample_rate == 48000
         assert float(media.streams.video[0].duration * media.streams.video[0].time_base) == pytest.approx(1.6, abs=.05)
     assert studio.project(identifier)["key"] == 0
+    ticket = client.post('/api/output', json={'asset_id': video['id'], 'overlay': True}).json()['ticket']
+    state = client.get(f'/api/output/{ticket}/state', headers={'Authorization': ''}).json()
+    assert state['project']['duration'] == pytest.approx(1.6)
+    assert state['project']['cues'][0]['start'] == pytest.approx(.2 / 1.25)
+    assert state['project']['key'] == 2
+    assert not {'source_fingerprint', 'stems', 'path', 'revision'} & state['project'].keys()
+    project = studio.project(identifier)
+    client.put(endpoint + '/edits', json={'revision': project['revision'], 'title': 'Updated lyrics source'})
+    stale = client.get(f'/api/output/{ticket}/state', headers={'Authorization': ''}).json()
+    assert stale['project'] is None and stale['presentation_warning']
+    assert client.get(f'/api/output/{ticket}/media', headers={'Authorization': ''}).status_code == 200
 
 
 def test_band_stem_portable_bundle_and_import_roundtrip(studio_client):

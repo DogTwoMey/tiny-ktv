@@ -53,6 +53,7 @@ class MixSettings(BaseModel):
     beat_offset: float = Field(default=0, ge=0, allow_inf_nan=False)
     markers: list[Marker] = Field(default_factory=list, max_length=1000)
     click: bool = False
+    click_source: Literal["fixed", "structure"] = "fixed"
 
     @field_validator("gains")
     @classmethod
@@ -121,13 +122,15 @@ def describe(project_path):
             "separation_quality": project.get("separation_quality", "standard")}
 
 
-def _settings(settings, duration):
+def _settings(settings, duration, project=None):
     """Validate recipe timing and processing capabilities before rendering."""
     settings = settings if isinstance(settings, MixSettings) else MixSettings.model_validate(settings)
     if any(marker.time > duration for marker in settings.markers) or settings.beat_offset > duration:
         raise ValueError("段落或节拍起点超出歌曲时长")
-    if settings.click and settings.bpm is None:
+    if settings.click and settings.click_source == "fixed" and settings.bpm is None:
         raise ValueError("导出节拍器需要先填写 BPM")
+    if settings.click and settings.click_source == "structure" and not _project_structure(project):
+        raise ValueError("结构化节拍器需要已保存的有效和声结构")
     if settings.quality == "rubberband" and not rubberband_available():
         raise ValueError("当前 FFmpeg 不支持 Rubber Band；请选择标准处理或安装支持该滤镜的版本")
     return settings
@@ -218,14 +221,35 @@ def _publish(part, target):
         part.unlink()
 
 
-def _write_click(target, duration, settings, runner, start=0):
+def _project_structure(project):
+    from .harmony_corrections import effective_structure
+    analysis = ((project or {}).get("harmony") or {}).get("analysis")
+    return effective_structure(analysis, require_confirmed=True) if analysis else None
+
+
+def click_events(project, settings, start, duration):
+    if settings.click_source == "structure":
+        structure = _project_structure(project)
+        if not structure:
+            raise ValueError("歌曲没有结构化拍点")
+        accents = {b["start"] for b in structure["bars"] if b["complete"]} | {s["start"] for s in structure.get("meter_sections", [])}
+        return [((beat - start) / settings.tempo, beat in accents) for beat in structure["beats"]
+                if start <= beat < start + duration]
+    spacing = 60 / settings.bpm
+    first = max(0, math.ceil((start - settings.beat_offset) / spacing))
+    last = math.ceil((start + duration - settings.beat_offset) / spacing)
+    return [((settings.beat_offset + beat * spacing - start) / settings.tempo, beat % settings.beats_per_bar == 0)
+            for beat in range(first, last)]
+
+
+def _write_click(target, duration, settings, runner, start=0, project=None):
     """Generate a bar-accented click track on the transformed song timeline."""
     import numpy as np
     import soundfile as sf
     rate = settings.sample_rate
     frames = round(duration / settings.tempo * rate)
-    spacing = 60 / (settings.bpm * settings.tempo) * rate
-    offset = (settings.beat_offset - start) / settings.tempo * rate
+    events = click_events(project, settings, start, duration)
+    positions = np.asarray([round(time * rate) for time, _ in events])
     length = round(.025 * rate)
     wave_time = np.arange(length) / rate
     pulse = [(.25 * np.sin(2 * np.pi * hz * wave_time) * np.exp(-wave_time * 150)).astype("float32")
@@ -234,13 +258,13 @@ def _write_click(target, duration, settings, runner, start=0):
         for start in range(0, frames, rate):
             runner.check()
             chunk = np.zeros(min(rate, frames - start), dtype="float32")
-            first = max(0, math.ceil((start - length - offset) / spacing))
-            last = math.floor((start + len(chunk) - 1 - offset) / spacing)
-            for beat in range(first, last + 1):
-                position = round(offset + beat * spacing)
+            first = int(np.searchsorted(positions, start - length, side="right"))
+            last = int(np.searchsorted(positions, start + len(chunk)))
+            for beat in range(first, last):
+                position = positions[beat]
                 a, b = max(start, position), min(start + len(chunk), position + length)
                 if b > a:
-                    sound = pulse[0 if beat % settings.beats_per_bar == 0 else 1]
+                    sound = pulse[0 if events[beat][1] else 1]
                     chunk[a-start:b-start] += sound[a-position:b-position]
             output.write(np.column_stack((chunk, chunk)))
 
@@ -249,7 +273,7 @@ def render_mix(project, folder, target, settings, runner=None, start=0, length=N
     """Render selected stems to a complete stereo 24-bit WAV with peak protection."""
     runner = runner or Runner()
     runner.check()
-    settings = _settings(settings, project["duration"])
+    settings = _settings(settings, project["duration"], project)
     if type(start) not in (int, float) or not math.isfinite(start) or not 0 <= start < project["duration"]:
         raise ValueError("试听起点超出歌曲时长")
     if length is not None and (type(length) not in (int, float) or not math.isfinite(length) or length <= 0):
@@ -275,7 +299,7 @@ def render_mix(project, folder, target, settings, runner=None, start=0, length=N
                 labels.append(f"[a{index}]")
             if settings.click:
                 click = Path(temporary) / "click.wav"
-                _write_click(click, duration, settings, runner, start)
+                _write_click(click, duration, settings, runner, start, project)
                 index = len(gains)
                 args.extend(["-i", click])
                 filters.append(f"[{index}:a:0]anull[a{index}]")
@@ -297,7 +321,7 @@ def render_mix(project, folder, target, settings, runner=None, start=0, length=N
 def export_daw_bundle(project, folder, target, settings, runner=None):
     """Export aligned WAV stems, mix, optional click and tempo-aware cue markers."""
     runner = runner or Runner()
-    settings = _settings(settings, project["duration"])
+    settings = _settings(settings, project["duration"], project)
     target = Path(target)
     if target.exists():
         raise FileExistsError("输出文件已存在")
@@ -315,7 +339,20 @@ def export_daw_bundle(project, folder, target, settings, runner=None):
                 render_mix(project, folder, work / f"{name}.wav", solo, runner)
             render_mix(project, folder, work / "mix.wav", settings.model_copy(update={"click": False}), runner)
             if settings.click:
-                _write_click(work / "click.wav", project["duration"], settings, runner)
+                _write_click(work / "click.wav", project["duration"], settings, runner, project=project)
+            structure = _project_structure(project)
+            if structure:
+                with (work / "beats.csv").open("w", encoding="utf-8-sig", newline="") as output:
+                    writer = csv.writer(output)
+                    writer.writerow(["original_seconds", "output_seconds"])
+                    writer.writerows((beat, beat / settings.tempo) for beat in structure['beats'])
+                with (work / "bars.csv").open("w", encoding="utf-8-sig", newline="") as output:
+                    writer = csv.writer(output)
+                    writer.writerow(["original_start", "original_end", "output_start", "output_end", "quarter_beats", "complete", "key_root", "key_mode", "reviewed"])
+                    for bar in structure['bars']:
+                        key = bar.get('key') or {}
+                        writer.writerow([bar['start'], bar['end'], bar['start'] / settings.tempo, bar['end'] / settings.tempo,
+                                         bar.get('quarter_beats_per_bar'), bar['complete'], key.get('root'), key.get('mode'), key.get('reviewed', False)])
             markers = [{"time": marker.time / settings.tempo, "label": marker.label} for marker in settings.markers]
             with (work / "markers.csv").open("w", encoding="utf-8-sig", newline="") as output:
                 writer = csv.writer(output)
@@ -326,13 +363,16 @@ def export_daw_bundle(project, folder, target, settings, runner=None):
                         "frames": round(project["duration"] / settings.tempo * settings.sample_rate),
                         "bpm": settings.bpm * settings.tempo if settings.bpm else None,
                         "settings": settings.model_dump(), "stems": names, "markers": markers,
-                        "peak_limit": .98, "inference": project.get("inference")}
+                        "peak_limit": .98, "inference": project.get("inference"),
+                        "timeline": {"time_basis": "original_seconds", "output_scale": 1 / settings.tempo,
+                                     "source": "manual_correction" if ((project.get("harmony") or {}).get("analysis") or {}).get("structure_correction") else "model_structure" if structure else "fixed_bpm",
+                                     "structure": structure}}
             (work / "session.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             (work / "IMPORT.md").write_text(
                 "# DAW 素材导入\n\n将需要的 WAV 分别放到音轨，从 00:00:00 同时开始。所有 WAV 采样率、声道数、长度一致。\n\n"
                 "mix.wav 是当前混音；source 是原始全混音；vocals 与 male/female 是替代人声版本。请选择需要的组合，避免把完整混音和组成音轨叠加。\n\n"
                 "session.json 记录实际 BPM、升降调和速度；markers.csv 的时间已按速度换算。click.wav（如存在）可独立路由到耳返。"
-                "BPM 和第一拍由用户设定，请先试听核对。立体声 24-bit WAV，可导入支持 WAV 的 DAW。\n",
+                "beats.csv 与 bars.csv（如存在）分别保留原曲和输出秒数；节拍来源见 session.json。固定 BPM 与模型结构均请先试听核对。立体声 24-bit WAV，可导入支持 WAV 的 DAW。\n",
                 encoding="utf-8")
             with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
                 for path in sorted(work.iterdir()):

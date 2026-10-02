@@ -62,6 +62,24 @@ class OutputSessions:
         state = self.get(ticket)
         asset = self.studio.get("asset", state.pop("asset_id"))
         project = self.studio.project(asset["id"]) if asset["kind"] == "project" else None
+        if asset['kind'] == 'video' and asset.get('source_asset_id') and asset.get('production', {}).get('format') == 'video':
+            try:
+                source = self.studio.project(asset['source_asset_id'])
+            except (KeyError, ValueError, OSError):
+                source = None
+            if source and source['revision'] == asset.get('source_revision'):
+                project = copy.deepcopy(source)
+                tempo = asset['production']['mix']['tempo']
+                project['duration'] /= tempo
+                project['key'] = asset['production']['mix']['key']
+                for cue in project['cues']:
+                    cue['start'] /= tempo
+                    cue['end'] /= tempo
+                    for word in cue.get('words', []):
+                        word['start'] /= tempo
+                        word['end'] /= tempo
+            else:
+                state['presentation_warning'] = '源工程已变化或不可用，请重新导出以显示对应歌词。'
         now = time.time()
         elapsed = max(0, now - state["updated_at"])
         # A disconnected controller must not leave a stage silently running ahead.

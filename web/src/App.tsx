@@ -31,13 +31,9 @@ import {
 } from "@mui/material";
 import {
   AddRounded,
-  ArrowDownwardRounded,
   ArrowForwardRounded,
-  ArrowUpwardRounded,
   AudiotrackRounded,
   AutoAwesomeRounded,
-  CastConnectedRounded,
-  CastRounded,
   CheckCircleOutlineRounded,
   CloseRounded,
   CloudUploadOutlined,
@@ -48,27 +44,25 @@ import {
   LibraryMusicRounded,
   LinkRounded,
   MoreHorizRounded,
-  PauseRounded,
   PlayArrowRounded,
   PlaylistAddRounded,
   QueueMusicRounded,
   RadioButtonCheckedRounded,
   SearchRounded,
   SettingsOutlined,
-  StopRounded,
 } from "@mui/icons-material";
 import { api, ApiError, downloadUrl, post, readToken, setToken } from "./api";
 import {
   defaults,
   type Asset,
-  type CastDevice,
   type Job,
   type Project,
   type Resolved,
   type Settings as Preferences,
   type StudioState,
 } from "./types";
-import Player from "./Player";
+import PartyStage from "./PartyStage";
+import { newRequestId, type SingingQueue } from "./party";
 import { visibleJobs } from "./jobs";
 const Editor = lazy(() => import("./Editor"));
 const Settings = lazy(() => import("./Settings"));
@@ -360,7 +354,9 @@ function Create({
           <Typography variant="caption" color="text.secondary">
             MP4 / MKV / WAV / FLAC / MP3
           </Typography>
+          <Button disabled={!!busy} onClick={() => void run("example", async () => onJob(await post<Job>("/examples")))}>{busy === "example" ? "正在创建示例…" : "创建离线练习示例"}</Button>
         </Stack>
+        <Typography variant="caption" color="text.secondary">示例音视频和歌词由程序合成（CC0），每次创建独立工程；可离线练习、编辑及导出。</Typography>
         {!capabilities.bilibili && (
           <Alert severity="info" sx={{ mb: 2 }}>
             链接解析尚未就绪，请先完成主机设置。你仍然可以上传本地素材。
@@ -795,346 +791,6 @@ function Library({
   );
 }
 
-function CastPanel({ asset }: { asset?: Asset }) {
-  const [devices, setDevices] = useState<CastDevice[]>([]);
-  const [selected, setSelected] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  const [error, setError] = useState("");
-  const run = async (fn: () => Promise<unknown>) => {
-    setBusy(true);
-    setError("");
-    setMessage("");
-    try {
-      await fn();
-    } catch (cause) {
-      setError((cause as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <section className="panel cast-panel">
-      <div className="section-heading">
-        <div className="heading-icon">
-          <CastConnectedRounded color="secondary" />
-          <Typography variant="h6">连接大屏</Typography>
-        </div>
-        <Chip size="small" variant="outlined" label="DLNA" />
-      </div>
-      <Typography variant="body2" color="text.secondary">
-        由运行 BiliKTV 的电脑搜索同一局域网中的 DLNA 设备，播放已导出的 MP4。
-      </Typography>
-      <Stack spacing={1.5} sx={{ mt: 2 }}>
-        <details>
-          <summary>KTV 扫码投屏连接指引</summary>
-          <Typography component="div" variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-            <ol style={{ paddingLeft: 20, margin: 0 }}>
-              <li>按包厢屏幕提示，在指定手机应用中扫码并完成连接。</li>
-              <li>让运行 BiliKTV 的电脑也接入包厢允许的投屏网络，再搜索设备。</li>
-              <li>核对设备名称与包厢后，选择设备并投屏成片。</li>
-            </ol>
-            <p style={{ marginBottom: 0 }}>
-              包厢须开放标准 DLNA 接收。仅手机连上 Wi-Fi，无法让异地电脑发现设备。
-              若包厢要求专用应用或投屏码，可下载成片后按该应用支持的方式投屏。
-              扫码连接是否兼容本面板，需在具体门店验证。
-            </p>
-          </Typography>
-        </details>
-        <Button
-          variant="outlined"
-          disabled={busy}
-          onClick={() =>
-            void run(async () => {
-              setDevices([]);
-              setSelected("");
-              const result = await api<{ devices: CastDevice[] }>(
-                "/cast/devices",
-              );
-              setDevices(result.devices);
-              setMessage(
-                result.devices.length
-                  ? `发现 ${result.devices.length} 台设备，请选择当前包厢或大屏。`
-                  : "未发现 DLNA 设备。请确认电脑和接收端在同一投屏网络，接收端已开启 DLNA；访客网络隔离、防火墙或 VPN 也可能影响发现。",
-              );
-            })
-          }
-        >
-          {busy ? "正在处理…" : "发现投屏设备"}
-        </Button>
-        {devices.length > 0 && (
-          <TextField
-            select
-            size="small"
-            label="接收设备"
-            value={selected}
-            helperText="请核对包厢或大屏名称后再投屏。"
-            onChange={(event) => setSelected(event.target.value)}
-          >
-            {devices.map((device) => (
-              <MenuItem key={device.id} value={device.id}>
-                {device.name}{device.address ? ` · ${device.address}` : ""}
-              </MenuItem>
-            ))}
-          </TextField>
-        )}
-        <Button
-          variant="contained"
-          startIcon={<CastRounded />}
-          disabled={busy || !selected || !asset || asset.kind !== "video"}
-          onClick={() =>
-            void run(async () => {
-              await post("/cast", { asset_id: asset!.id, device_id: selected });
-              setMessage("播放请求已发送，可使用下方按钮遥控。");
-            })
-          }
-        >
-          {asset?.kind === "project" ? "导出成片后即可投屏" : "投屏当前歌曲"}
-        </Button>
-        {selected && (
-          <Stack direction="row" spacing={2} sx={{ justifyContent: "center" }}>
-            {[
-              ["play", "播放", <PlayArrowRounded />],
-              ["pause", "暂停", <PauseRounded />],
-              ["stop", "停止", <StopRounded />],
-            ].map(([action, label, icon]) => (
-              <Tooltip title={String(label)} key={String(action)}>
-                <span>
-                  <IconButton
-                    aria-label={`投屏${label}`}
-                    disabled={busy}
-                    onClick={() =>
-                      void run(async () => {
-                        await post("/cast/control", {
-                          device_id: selected,
-                          action,
-                        });
-                        setMessage(`已发送${label}指令`);
-                      })
-                    }
-                  >
-                    {icon}
-                  </IconButton>
-                </span>
-              </Tooltip>
-            ))}
-          </Stack>
-        )}
-        {error && <Alert severity="error">{error}</Alert>}
-        {message && <Alert severity="info">{message}</Alert>}
-      </Stack>
-    </section>
-  );
-}
-
-function Stage({
-  assets,
-  queue,
-  setQueue,
-  currentId,
-  setCurrentId,
-  settings,
-  goLibrary,
-  suspended,
-  keyboardEnabled,
-}: {
-  assets: Asset[];
-  queue: string[];
-  setQueue: (ids: string[]) => void;
-  currentId: string;
-  setCurrentId: (id: string) => void;
-  settings: Preferences;
-  goLibrary: () => void;
-  suspended?: boolean;
-  keyboardEnabled?: boolean;
-}) {
-  const current = assets.find((asset) => asset.id === currentId);
-  const [project, setProject] = useState<Project | null>(null);
-  const [autoPlayId, setAutoPlayId] = useState("");
-  useEffect(() => { if (suspended) setAutoPlayId(""); }, [suspended]);
-  const [error, setError] = useState("");
-  const loadedId = useRef("");
-  useEffect(() => {
-    if (suspended) return;
-    let active = true;
-    if (loadedId.current !== current?.id) setProject(null);
-    loadedId.current = current?.id || "";
-    setError("");
-    if (current?.kind === "project")
-      api<Project>(`/assets/${current.id}/project`)
-        .then((value) => {
-          if (active) setProject(value);
-        })
-        .catch((cause) => {
-          if (active) setError(cause.message);
-        });
-    return () => {
-      active = false;
-    };
-  }, [current?.id, suspended]);
-  const next = () => {
-    const index = queue.indexOf(currentId);
-    if (index + 1 < queue.length) { setAutoPlayId(queue[index + 1]); setCurrentId(queue[index + 1]); }
-  };
-  return (
-    <div className="stage-page page-enter">
-      <div className="section-heading">
-        <div>
-          <Typography variant="h4">今晚，这里是你的舞台</Typography>
-          <Typography color="text.secondary">
-            选一首歌，调好音量，尽情开唱。
-          </Typography>
-        </div>
-        <Button
-          startIcon={<PlaylistAddRounded />}
-          variant="outlined"
-          onClick={goLibrary}
-        >
-          去点歌
-        </Button>
-      </div>
-      <div className="stage-grid">
-        <div>
-          <div className="stage-now">
-            <span className="eyebrow">NOW PLAYING</span>
-            <Typography variant="h5">
-              {current?.title || "等待你的第一首歌"}
-            </Typography>
-          </div>
-          {current ? (
-            <Player
-              key={current.id}
-              asset={current}
-              project={project}
-              settings={settings}
-              autoPlay={!suspended && autoPlayId === current.id}
-              onEnded={() => {
-                if (settings.auto_play_next) next();
-              }}
-              suspended={suspended}
-              keyboardEnabled={keyboardEnabled}
-            />
-          ) : (
-            <div className="empty-stage">
-              <div className="stage-mic">
-                <GraphicEqRounded />
-              </div>
-              <Typography variant="h5">好音乐值得一起听</Typography>
-              <Typography color="text.secondary">
-                从资源库添加歌曲，开始你的私人 KTV。
-              </Typography>
-              <Button
-                variant="contained"
-                startIcon={<AddRounded />}
-                onClick={goLibrary}
-              >
-                添加歌曲
-              </Button>
-            </div>
-          )}
-          {error && (
-            <Alert severity="error" sx={{ mt: 2 }}>
-              {error}
-            </Alert>
-          )}
-          <CastPanel asset={current} />
-        </div>
-        <section className="panel queue-panel">
-          <div className="section-heading">
-            <Typography variant="h6">已点歌曲</Typography>
-            <Chip size="small" label={`${queue.length} 首`} />
-          </div>
-          {!queue.length && (
-            <div className="empty-state small">
-              <QueueMusicRounded
-                sx={{ fontSize: 40, color: "text.secondary" }}
-              />
-              <Typography color="text.secondary">
-                属于你的歌单，从这里开始。
-              </Typography>
-            </div>
-          )}
-          {queue.map((id, index) => {
-            const asset = assets.find((item) => item.id === id);
-            if (!asset) return null;
-            return (
-              <div
-                className={`queue-row ${id === currentId ? "current" : ""}`}
-                key={id}
-              >
-                <button className="queue-song" onClick={() => setCurrentId(id)}>
-                  <span className="queue-number">
-                    {id === currentId ? (
-                      <EqualizerRounded fontSize="small" />
-                    ) : (
-                      String(index + 1).padStart(2, "0")
-                    )}
-                  </span>
-                  <span>{asset.title}</span>
-                </button>
-                <div className="queue-actions">
-                  <IconButton
-                    size="small"
-                    disabled={index === 0}
-                    aria-label="向上移动歌曲"
-                    onClick={() => {
-                      const value = [...queue];
-                      [value[index - 1], value[index]] = [
-                        value[index],
-                        value[index - 1],
-                      ];
-                      setQueue(value);
-                    }}
-                  >
-                    <ArrowUpwardRounded sx={{ fontSize: 15 }} />
-                  </IconButton>
-                  <IconButton
-                    size="small"
-                    disabled={index === queue.length - 1}
-                    aria-label="向下移动歌曲"
-                    onClick={() => {
-                      const value = [...queue];
-                      [value[index + 1], value[index]] = [
-                        value[index],
-                        value[index + 1],
-                      ];
-                      setQueue(value);
-                    }}
-                  >
-                    <ArrowDownwardRounded sx={{ fontSize: 15 }} />
-                  </IconButton>
-                  <IconButton
-                    size="small"
-                    aria-label="从队列移除"
-                    onClick={() => {
-                      setQueue(queue.filter((item) => item !== id));
-                      if (id === currentId)
-                        setCurrentId(
-                          queue[index + 1] || queue[index - 1] || "",
-                        );
-                    }}
-                  >
-                    <CloseRounded sx={{ fontSize: 15 }} />
-                  </IconButton>
-                </div>
-              </div>
-            );
-          })}
-          <Button
-            fullWidth
-            size="small"
-            sx={{ mt: 2 }}
-            startIcon={<AddRounded />}
-            onClick={goLibrary}
-          >
-            继续点歌
-          </Button>
-        </section>
-      </div>
-    </div>
-  );
-}
-
 export default function App() {
   const [state, setState] = useState<StudioState>(emptyState);
   const [ready, setReady] = useState(false);
@@ -1241,6 +897,14 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       const value = await api<StudioState>("/state");
+      if (value.queue && !value.queue.migrated) {
+        let legacy: string[] = [];
+        try { const stored = JSON.parse(localStorage.getItem('biliktv-queue') || '[]'); if (Array.isArray(stored)) legacy = stored.filter(id => typeof id === 'string'); } catch {}
+        try { value.queue = await post<SingingQueue>('/party/queue', { operation: 'migrate', revision: value.queue.revision, request_id: newRequestId(), legacy_assets: legacy }); }
+        catch (cause) { if ((cause as ApiError).status !== 409) throw cause; value.queue = await api<SingingQueue>('/party/queue'); }
+        if (value.queue.migrated) { try { localStorage.removeItem('biliktv-queue'); } catch {} }
+      }
+      if (value.queue) updateQueue(value.queue.entries.filter(e => ['queued', 'current', 'preparing', 'pending'].includes(e.status)).map(e => e.asset_id));
       setState({ ...value, settings: { ...defaults, ...value.settings } });
       setConnected(true);
       setError("");
@@ -1265,14 +929,6 @@ export default function App() {
       .querySelector('meta[name="theme-color"]')
       ?.setAttribute("content", dark ? "#101719" : "#f6fafc");
   }, [dark]);
-  const setQueue = (ids: string[]) => {
-    updateQueue(ids);
-    try {
-      localStorage.setItem("biliktv-queue", JSON.stringify(ids));
-    } catch {
-      /* Browser storage may be disabled; the current queue remains usable. */
-    }
-  };
   const applyRoute = (target: WorkspaceRoute, replaceHistory = false) => {
     const asset = target.assetId ? state.library.find(item => item.id === target.assetId) : undefined;
     if (target.assetId && !asset) { setNotice("上次歌曲已不可用，请从曲库选择歌曲。"); target = { page: "library" }; }
@@ -1322,9 +978,22 @@ export default function App() {
     }));
     void refresh();
   };
-  const addQueue = (asset: Asset) => {
-    if (!queue.includes(asset.id)) setQueue([...queue, asset.id]);
-    setNotice(`已将「${asset.title}」加入点歌队列`);
+  const queueRequests = useRef(new Map<string, string>());
+  const queueAdds = useRef(new Set<string>());
+  const addQueue = async (asset: Asset) => {
+    if (queueAdds.current.has(asset.id)) return;
+    queueAdds.current.add(asset.id);
+    const requestId = queueRequests.current.get(asset.id) || newRequestId();
+    queueRequests.current.set(asset.id, requestId);
+    try {
+      const current = await api<SingingQueue>('/party/queue');
+      const saved = await post<SingingQueue>('/party/queue', { operation: 'add', revision: current.revision, request_id: requestId, entry: { asset_id: asset.id } });
+      queueRequests.current.delete(asset.id);
+      setState(previous => ({ ...previous, queue: saved }));
+      updateQueue(saved.entries.filter(e => ['queued', 'current', 'preparing', 'pending'].includes(e.status)).map(e => e.asset_id));
+      setNotice(`已将「${asset.title}」加入共享演唱队列`);
+    } catch (cause) { setNotice((cause as Error).message); }
+    finally { queueAdds.current.delete(asset.id); }
   };
   const play = (asset: Asset) => {
     if (asset.kind === "project") { go("library", asset, "practice"); return; }
@@ -1339,6 +1008,7 @@ export default function App() {
   const openJob = (job: Job) => {
     const source = state.library.find(asset => asset.id === (job.source_asset_id || job.asset_id));
     if (source && job.operation?.startsWith("harmony")) go("harmony", source);
+    else if (source?.kind === "project" && job.operation?.startsWith("practice_")) go("library", source, "practice");
     else if (source?.kind === "project") go("library", source, ["produce", "preview_mix", "separate", "stem"].includes(job.operation || "") ? "mix" : "lyrics");
     else if (job.asset_id) openAsset(job.asset_id);
   };
@@ -1481,7 +1151,7 @@ export default function App() {
               </div>}
               {!ready ? <div className="loading"><CircularProgress /><Typography color="text.secondary">正在连接你的音乐工作室…</Typography></div>
                 : editing ? <div>
-                  {workTab === "practice" ? <Practice key={editing.id} asset={editing} settings={state.settings} onEdit={() => go("library", editing, "lyrics")} />
+                  {workTab === "practice" ? <Practice key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onJob={onJob} onEdit={() => go("library", editing, "lyrics")} />
                     : workTab === "lyrics" ? <Editor key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onBack={() => go("library")} onDirty={setDirty} onJob={onJob} onActions={onActions} />
                     : <Production key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onJob={onJob} onDirty={setDirty} onActions={onActions} onBack={() => go("library")} />}
                 </div> : page === "create" ? null : page === "library" ? <>
@@ -1492,8 +1162,8 @@ export default function App() {
                   <Settings settings={state.settings} onSave={settings => setState(previous => ({ ...previous, settings }))} />
                 </>}
               {ready && <div hidden={page !== "stage" || !!editing}>
-                <Stage assets={state.library} queue={queue} setQueue={setQueue}
-                  currentId={currentId} setCurrentId={setCurrentId} settings={state.settings}
+                <PartyStage assets={state.library} queue={state.queue} onQueue={saved => { setState(previous => ({ ...previous, queue: saved })); updateQueue(saved.entries.filter(e => ["queued", "current", "preparing", "pending"].includes(e.status)).map(e => e.asset_id)); }}
+                  setCurrentId={setCurrentId} settings={state.settings}
                   goLibrary={() => go("library")} suspended={!!editing || page !== "stage"}
                   keyboardEnabled={page === "stage" && !editing} />
               </div>}

@@ -1,0 +1,150 @@
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+import soundfile as sf
+from fastapi.testclient import TestClient
+
+from biliktv.party import PartyQueue
+from biliktv.server import create_app
+from biliktv.studio import Studio
+
+TOKEN = 'party-queue-http-test-access-token'
+
+
+def add_song(studio, folder):
+    path = folder / 'song.wav'
+    sf.write(path, np.zeros(22050, dtype='float32'), 22050)
+    return studio.register(path)['id']
+
+
+def command(party, operation, **kwargs):
+    snapshot = party.snapshot()
+    return party.command({'revision': snapshot['revision'], 'request_id': 'request-' + snapshot['revision'], 'operation': operation, **kwargs})
+
+
+def test_queue_conflicts_idempotency_duplicate_songs_and_restart(tmp_path):
+    studio = Studio(tmp_path / 'state')
+    try:
+        asset = add_song(studio, tmp_path)
+        party = PartyQueue(studio)
+        initial = party.snapshot()
+        request = {'operation': 'add', 'revision': initial['revision'], 'request_id': 'same-request', 'entry': {'asset_id': asset, 'singer': 'A'}}
+        first = party.command(request)
+        assert party.command(request) == first
+        with pytest.raises(ValueError, match='重复'):
+            party.command({**request, 'entry': {'asset_id': asset, 'singer': 'B'}})
+        with pytest.raises(ValueError, match='更新'):
+            party.command({**request, 'request_id': 'second-request'})
+        second = command(party, 'add', entry={'asset_id': asset, 'singer': 'B', 'rate': .8})
+        assert len(second['entries']) == 2
+        assert second['entries'][0]['id'] != second['entries'][1]['id']
+        current = command(party, 'start', entry_id=first['entries'][0]['id'])
+        assert current['entries'][0]['status'] == 'current'
+        finished = command(party, 'finish', entry_id=first['entries'][0]['id'], advance=True)
+        assert [e['status'] for e in finished['entries']] == ['completed', 'current']
+        final_revision = finished['revision']
+    finally:
+        studio.close()
+    restored = Studio(tmp_path / 'state')
+    try:
+        saved = PartyQueue(restored).snapshot()
+        assert saved['revision'] == final_revision
+        assert saved['entries'][0]['status'] == 'completed'
+        assert saved['entries'][1]['rate'] == .8
+    finally:
+        restored.close()
+
+
+def test_guest_requests_are_concurrent_scoped_idempotent_and_revocable(tmp_path):
+    app = create_app(tmp_path / 'state', token=TOKEN)
+    with TestClient(app, base_url='http://127.0.0.1', headers={'Authorization': 'Bearer ' + TOKEN}) as client:
+        studio = app.state.studio
+        asset = add_song(studio, tmp_path)
+        party = PartyQueue(studio)
+        session, token = party.create_session()
+        clients = ['guest-client-' + str(i).zfill(20) for i in range(5)]
+        def submit(index):
+            return party.request_song(token, clients[index], {'asset_id': asset, 'singer': str(index), 'request_id': 'guest-request-' + str(index)})
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            receipts = list(executor.map(submit, range(5)))
+        assert len({r['id'] for r in receipts}) == 5
+        assert submit(0) == receipts[0]
+        headers = {'Authorization': '', 'X-Guest-Token': token, 'X-Guest-ID': clients[0]}
+        assert client.get('/api/party/guest/catalog', headers=headers).status_code == 200
+        mine = client.get('/api/party/guest/state', headers=headers).json()['requests']
+        assert len(mine) == 1 and mine[0]['singer'] == '0'
+        for path in ('/api/state', '/api/settings', '/api/party/queue', '/api/diagnostics'):
+            assert client.get(path, headers=headers).status_code == 401
+        assert client.post(f'/api/assets/{asset}/harmony/analyze', headers=headers, json={}).status_code == 401
+        assert client.delete('/api/party/sessions/' + session['id']).status_code == 204
+        assert client.get('/api/party/guest/catalog', headers=headers).status_code == 401
+        assert client.get('/api/party/guest/state', headers=headers).status_code == 401
+
+
+def test_old_browser_queue_migrates_once_without_resurrecting_finished_songs(tmp_path):
+    studio = Studio(tmp_path / 'state')
+    try:
+        asset = add_song(studio, tmp_path)
+        party = PartyQueue(studio)
+        saved = command(party, 'migrate', legacy_assets=[asset])
+        assert saved['migrated']
+        command(party, 'start', entry_id=saved['entries'][0]['id'])
+        command(party, 'finish', entry_id=saved['entries'][0]['id'])
+        saved = command(party, 'migrate', legacy_assets=[asset])
+        assert len(saved['entries']) == 1
+        assert saved['entries'][0]['status'] == 'completed'
+    finally:
+        studio.close()
+
+
+def test_guest_wait_uses_current_original_clock_without_changing_queue_revision(tmp_path, monkeypatch):
+    from biliktv.subtitles import save_project
+    studio = Studio(tmp_path / 'state')
+    try:
+        folder = tmp_path / 'project'
+        folder.mkdir()
+        (folder / 'video.mp4').write_bytes(b'video')
+        (folder / 'preview.mp4').write_bytes(b'preview')
+        sf.write(folder / 'audio.wav', np.zeros(22050), 22050)
+        save_project(folder / 'project.json', {'version': 1, 'title': 'Clock', 'language': 'en', 'duration': 100., 'key': 0,
+            'video': 'video.mp4', 'audio': 'audio.wav', 'cues': []})
+        asset = studio.register(folder / 'project.json')['id']
+        party = PartyQueue(studio)
+        first = command(party, 'add', entry={'asset_id': asset})['entries'][0]
+        current = command(party, 'start', entry_id=first['id'])
+        _, token = party.create_session()
+        client = 'guest-client-with-clock-estimate'
+        requested = party.request_song(token, client, {'asset_id': asset, 'request_id': 'clock-song-request'})
+        revision = command(party, 'approve', entry_id=requested['id'])['revision']
+        monkeypatch.setattr('biliktv.party.time.time', lambda: 1000.)
+        party.update_clock({'entry_id': first['id'], 'time': 40., 'rate': .5, 'playing': False})
+        assert party.snapshot()['revision'] == revision
+        assert party.guest_state(token, client)['requests'][0]['wait_seconds'] == 120.
+        party.update_clock({'entry_id': first['id'], 'time': 40., 'rate': .5, 'playing': True})
+        monkeypatch.setattr('biliktv.party.time.time', lambda: 1030.)
+        assert party.guest_state(token, client)['requests'][0]['wait_seconds'] == 110.
+        with pytest.raises(ValueError, match='变化'):
+            party.update_clock({'entry_id': 'stale', 'time': 40., 'rate': .5, 'playing': True})
+    finally:
+        studio.close()
+
+
+def test_missing_preparation_and_invalid_next_recipe_keep_queue_recoverable(tmp_path):
+    studio = Studio(tmp_path / 'state')
+    try:
+        asset = add_song(studio, tmp_path)
+        party = PartyQueue(studio)
+        first = command(party, 'add', entry={'asset_id': asset})['entries'][0]
+        command(party, 'add', entry={'asset_id': asset, 'key': 2})
+        command(party, 'add', entry={'asset_id': asset})
+        state = party.load()
+        state['entries'][0].update(status='preparing', preparation_job_id='missing', prepared_asset_id='stale')
+        party.publish(state)
+        assert party.snapshot()['entries'][0]['status'] == 'queued'
+        assert command(party, 'start', entry_id=first['id'])['entries'][0].get('prepared_asset_id') is None
+        finished = command(party, 'finish', entry_id=first['id'], advance=True)
+        assert [entry['status'] for entry in finished['entries']] == ['completed', 'queued', 'current']
+        assert finished['entries'][1]['preparation_failed']
+    finally:
+        studio.close()

@@ -10,7 +10,7 @@ interface Mix {
   key: number; tempo: number; gains: Record<string, number>; sample_rate: 44100 | 48000;
   singer_gains?: Record<string, number>; singer_solo?: string[];
   quality: "standard" | "rubberband"; bpm: number | null; beats_per_bar: number;
-  beat_offset: number; markers: { time: number; label: string }[]; click: boolean;
+  beat_offset: number; click_source?: "fixed" | "structure"; markers: { time: number; label: string }[]; click: boolean;
 }
 interface ProductionInfo {
   stems: { id: string; label: string; available: boolean }[];
@@ -168,11 +168,12 @@ export default function Production({ asset, settings, onJob, onDirty, onBack, jo
         <TextField select label="采样率" value={mix.sample_rate} onChange={(e) => update({ sample_rate: Number(e.target.value) as Mix["sample_rate"] })}><MenuItem value={48000}>48 kHz · 视频 / DAW</MenuItem><MenuItem value={44100}>44.1 kHz · 音乐</MenuItem></TextField>
       </div><Typography variant="caption" color="text.secondary">数值相对原始音轨。导出时声音、视频、歌词与段落标记一起调整速度。</Typography></div>
       <div className="panel production-panel"><Typography variant="h6">乐队排练与段落</Typography><div className="option-grid" style={{ marginTop: 20 }}>
+        <TextField select label="节拍来源" value={mix.click_source || "fixed"} onChange={e => update({ click_source: e.target.value as "fixed" | "structure" })}><MenuItem value="fixed">手填固定 BPM</MenuItem><MenuItem value="structure">已保存的歌曲结构</MenuItem></TextField>
         <TextField type="number" label="原曲 BPM" value={mix.bpm ?? ""} onChange={(e) => update({ bpm: e.target.value === "" ? null : Number(e.target.value) })} slotProps={{ htmlInput: { min: 40, max: 240 } }} />
         <TextField type="number" label="每小节拍数" value={mix.beats_per_bar} onChange={(e) => update({ beats_per_bar: Number(e.target.value) })} slotProps={{ htmlInput: { min: 2, max: 12 } }} />
         <TextField type="number" label="第一拍时间（秒）" value={mix.beat_offset} onChange={(e) => update({ beat_offset: Number(e.target.value) })} slotProps={{ htmlInput: { min: 0, step: .01 } }} />
         <FormControlLabel label="混音加入节拍器" control={<Checkbox checked={mix.click} onChange={(_, click) => update({ click })} />} />
-      </div><TextField sx={{ mt: 2 }} fullWidth multiline minRows={3} label="段落标记（秒数 名称）" placeholder="0 前奏\n32.5 副歌" value={markers} onChange={(e) => { setMarkers(e.target.value); markDirty(true); }} /><Button size="small" onClick={() => { setMarkers(`${markers}${markers ? "\n" : ""}${time.toFixed(2)} 新段落`); markDirty(true); }}>在播放位置添加段落</Button><Typography variant="caption" component="p" color="text.secondary">节拍器使用恒定 BPM；自由速度歌曲需在 DAW 中编辑速度图。DAW 包的节拍轨独立导出。</Typography></div>
+      </div><TextField sx={{ mt: 2 }} fullWidth multiline minRows={3} label="段落标记（秒数 名称）" placeholder="0 前奏\n32.5 副歌" value={markers} onChange={(e) => { setMarkers(e.target.value); markDirty(true); }} /><Button size="small" onClick={() => { setMarkers(`${markers}${markers ? "\n" : ""}${time.toFixed(2)} 新段落`); markDirty(true); }}>在播放位置添加段落</Button><Typography variant="caption" component="p" color="text.secondary">歌曲结构使用已保存的拍点与小节重音，人工校正需先确认应用。固定 BPM 使用上方设置。DAW 包独立导出节拍轨，并保留原曲与变速后的拍点、小节秒数。</Typography></div>
       <div className="panel production-panel"><Typography variant="h6">输出资源</Typography><TextField select fullWidth sx={{ my: 2 }} label="用途" value={format} onChange={(e) => setFormat(e.target.value)}><MenuItem value="video">KTV / 投屏 MP4</MenuItem><MenuItem value="audio">无损混音 WAV · 24 bit</MenuItem><MenuItem value="stems">DAW 分轨包 · WAV / 标记 / 配方</MenuItem><MenuItem value="project">完整可携带工程 ZIP</MenuItem></TextField>
         {format === "video" && <FormControlLabel label="烧录当前歌词" control={<Checkbox checked={burn} onChange={(_, checked) => setBurn(checked)} />} />}
         <Button variant="contained" fullWidth disabled={!!activeJob || format !== "project" && !Object.keys(mix.gains).length} onClick={() => void run("export", async () => { const snapshot = currentMix(); const saved = await save(); const job = await post<Job>(`/assets/${asset.id}/produce`, { revision: saved.revision, format, mix: snapshot, burn_subtitles: format === "video" && burn }); setExportJob(job.id); onJob(job); setMessage("已保存有效配方，输出完成后可在这里下载。"); })}>保存并导出</Button>

@@ -158,6 +158,22 @@ class HarmonicStructure(_StrictModel):
     evidence: StructureEvidence | None = None
 
 
+class LocalKeyCorrection(_StrictModel):
+    start: float = Field(ge=0, le=MAX_DURATION)
+    end: float = Field(gt=0, le=MAX_DURATION)
+    key: TonalKey
+
+
+class StructureCorrection(_StrictModel):
+    version: Literal[1] = 1
+    revision: int = Field(default=1, ge=1)
+    beats: list[float] = Field(min_length=2, max_length=MAX_SEGMENTS + 1)
+    meter_sections: list[MeterSection] = Field(default_factory=list, max_length=64)
+    local_keys: list[LocalKeyCorrection] = Field(default_factory=list, max_length=1000)
+    confirmed: bool = False
+    bars: list[MetricBar] = Field(default_factory=list, max_length=MAX_SEGMENTS)
+
+
 class HarmonyAnalysis(_StrictModel):
     version: int = Field(ge=1, le=1)
     duration: float = Field(gt=0, le=MAX_DURATION)
@@ -169,6 +185,7 @@ class HarmonyAnalysis(_StrictModel):
     warnings: list[str] = Field(max_length=20)
     backend: str | None = Field(default=None, max_length=80)
     structure: HarmonicStructure | None = None
+    structure_correction: StructureCorrection | None = None
 
     @model_validator(mode="after")
     def ordered_timeline(self):
@@ -239,6 +256,9 @@ class HarmonyAnalysis(_StrictModel):
 def validate_analysis(value, duration=None):
     """Return a validated copy for stored analyses and explicit user corrections."""
     result = HarmonyAnalysis.model_validate(value).model_dump()
+    if result['structure_correction']:
+        from .harmony_corrections import derive_correction
+        result['structure_correction'] = StructureCorrection.model_validate(derive_correction(result, result['structure_correction'])).model_dump()
     if duration is not None:
         if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
             raise ValueError("媒体时长无效")

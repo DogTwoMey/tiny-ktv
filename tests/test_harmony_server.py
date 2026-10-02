@@ -651,3 +651,32 @@ def test_finite_chord_edits_preserve_model_evidence(workspace):
     saved = client.get(endpoint).json()["analysis"]
     assert [{key: stored[key] for key in expected} for stored, expected in zip(saved["segments"], segments)] == segments
     assert {key: value for key, value in saved.items() if key not in ("key", "segments")} == evidence
+
+
+def test_structure_preview_and_save_preserve_raw_evidence_and_reject_stale_sources(workspace):
+    from test_harmony_corrections import corrected_analysis
+    client, studio, folder = workspace
+    source = folder / 'correction.wav'
+    sf.write(source, np.zeros(44100), 22050)
+    identifier = studio.register(source)['id']
+    original = corrected_analysis()
+    correction = original.pop('structure_correction')
+    _, _, _, _, revision = studio.harmony_context(identifier)
+    studio.store_harmony(identifier, {'analysis': original, 'binding': {'selector': 'media', 'fingerprint': studio.source_fingerprint(source)}}, revision)
+    endpoint = f'/api/assets/{identifier}/harmony'
+    snapshot = client.get(endpoint).json()
+    request = {'revision': snapshot['revision'], 'analysis': {'structure_correction': correction}}
+    preview = client.post(endpoint + '/structure/preview', json=request)
+    assert preview.status_code == 200, preview.text
+    assert client.get(endpoint).json()['analysis']['structure_correction'] is None
+    assert client.post(endpoint + '/structure/preview', json={**request, 'analysis': {'segments': []}}).status_code == 400
+    saved = client.put(endpoint, json=request)
+    assert saved.status_code == 200, saved.text
+    analysis = client.get(endpoint).json()['analysis']
+    assert analysis['structure'] == original['structure']
+    assert analysis['structure_correction']['confirmed']
+    assert client.post(endpoint + '/structure/preview', json=request).status_code == 409
+    request['revision'] = client.get(endpoint).json()['revision']
+    sf.write(source, np.ones(44100) * .05, 22050)
+    assert client.post(endpoint + '/structure/preview', json=request).status_code == 409
+    assert client.put(endpoint, json=request).status_code == 409

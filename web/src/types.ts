@@ -104,6 +104,7 @@ export interface Asset {
   source_asset_id?: string;
 }
 export interface StudioState {
+  queue?: import("./party").SingingQueue;
   jobs: Job[];
   library: Asset[];
   settings: Settings;

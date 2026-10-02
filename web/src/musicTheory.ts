@@ -12,6 +12,15 @@ export interface HarmonySegment extends ChordCandidate {
   alternatives?: ChordCandidate[];
   reviewed?: boolean;
 }
+export interface HarmonyBar { start: number; end: number; beats: number; bpm: number; complete: boolean; quarter_beats_per_bar?: number | null; key: HarmonyKey | null; pattern: number[] }
+export interface StructureCorrection {
+  version: 1; revision: number; beats: number[]; meter_sections: MeterSection[];
+  local_keys: { start: number; end: number; key: HarmonyKey }[]; confirmed: boolean; bars: HarmonyBar[];
+}
+export function effectiveStructure(analysis: SongHarmony) {
+  const correction = analysis.structure_correction;
+  return correction && analysis.structure ? { ...analysis.structure, beats: correction.beats, bars: correction.bars, meter_sections: correction.meter_sections } : analysis.structure;
+}
 export interface SongHarmony {
   version: number;
   duration: number;
@@ -23,6 +32,7 @@ export interface SongHarmony {
   warnings: string[];
   source?: { kind: string; label: string };
   backend?: string | null;
+  structure_correction?: StructureCorrection | null;
   structure?: {
     version: number;
     beats: number[];
@@ -48,8 +58,10 @@ export interface SongHarmony {
 }
 
 export function localHarmonyKey(analysis: SongHarmony, time: number): HarmonyKey | null {
+  const local = effectiveStructure(analysis)?.bars.find((bar) => bar.start <= time && time < bar.end)?.key;
+  if (local?.reviewed) return local;
   if (analysis.key?.reviewed) return analysis.key;
-  return analysis.structure?.bars.find((bar) => bar.start <= time && time < bar.end)?.key ?? analysis.key;
+  return local ?? analysis.key;
 }
 
 export function barMeterLabel(bar: { beats: number; complete: boolean; quarter_beats_per_bar?: number | null }): string {

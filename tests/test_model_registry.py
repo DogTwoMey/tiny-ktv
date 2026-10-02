@@ -5,8 +5,8 @@ from biliktv import harmony_models, model_catalog, model_downloads, model_regist
 
 def test_harmony_readiness_is_independent_of_download_and_quality(monkeypatch):
     monkeypatch.setattr(harmony_models, 'model_status', lambda: {
-        'structured': {'label': 'Structured', 'ready': True},
-        'chordformer': {'label': 'ChordFormer', 'ready': False},
+        'structured': {'label': 'Structured', 'ready': True, 'order': 0, 'capabilities': ['chords', 'key', 'beats', 'pitch']},
+        'chordformer': {'label': 'ChordFormer', 'ready': False, 'order': 1, 'capabilities': ['chords', 'key']},
     })
     monkeypatch.setattr(model_downloads, 'CATALOG', {})
     result = model_downloads.ModelDownloads().snapshot()
@@ -14,6 +14,10 @@ def test_harmony_readiness_is_independent_of_download_and_quality(monkeypatch):
     assert result['model_bytes'] == 0 and result['active'] is None
     assert models['structured']['runtime_ready'] is True
     assert models['chordformer']['runtime_ready'] is False
+    assert models['structured']['capabilities'] == ['chords', 'key', 'beats', 'pitch']
+    assert models['practice-crepe']['runtime_ready'] is True
+    assert models['practice-crepe']['group'] == 'pitch'
+    assert models['practice-crepe']['capabilities'] == ['pitch']
     for model in models.values():
         assert model['runtime_status'] == 'integrated'
         assert model['installed'] is None and model['verified'] is None

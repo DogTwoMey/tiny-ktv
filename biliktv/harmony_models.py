@@ -89,6 +89,9 @@ def model_status():
         if identifier == 'structured':
             result[identifier]['ready'] = result[identifier]['ready'] and all(
                 (root / 'structure' / name).is_file() for name in ('final0.ckpt', 'ready.json', 'beat-dbn.json'))
+    for order, identifier in enumerate(MODEL_LABELS):
+        result[identifier]['order'] = order
+        result[identifier]['capabilities'] = ['chords', 'key', 'beats', 'pitch'] if identifier == 'structured' else ['chords', 'key']
     return result
 # endregion
 

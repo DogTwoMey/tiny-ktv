@@ -646,6 +646,9 @@ class Studio:
             operation = recipe.get("operation")
             if operation == "generate":
                 return self.generate(JobRequest.model_validate(recipe["request"]))
+            if operation == 'example':
+                from .example import create_example
+                return create_example(self)
             if operation == "export":
                 return self.export(recipe["asset_id"])
             if operation == "align":
@@ -664,6 +667,12 @@ class Studio:
                 return self.preview_mix(recipe["asset_id"], recipe["mix"], recipe["start"])
             if operation == "harmony":
                 return self.analyze_harmony(recipe["asset_id"], recipe.get("source", "auto"), recipe.get("model", "spectral"), recipe.get("meter_sections", []))
+            if operation in ('practice_recording', 'practice_pitch'):
+                from .recordings import PracticeRecordings
+                recordings = PracticeRecordings(self)
+                if operation == 'practice_pitch':
+                    return recordings.analyze(recipe['recording_id'])
+                return recordings.attach(recipe['asset_id'], {k: recipe[k] for k in ('revision', 'upload_id', 'offset')})
             raise ValueError("该历史任务没有可重试的制作请求")
 
     # region Song harmony
@@ -953,12 +962,17 @@ class Studio:
             if not record:
                 raise ValueError("请先分析歌曲，再修订和弦")
             public = self.harmony(identifier)["analysis"]
-            if any(value != public.get(key) for key, value in analysis.items() if key not in ("key", "segments")):
+            if any(value != public.get(key) for key, value in analysis.items() if key not in ("key", "segments", "structure_correction")):
                 raise ValueError("只能修订调性与和弦片段，不能修改分析音源或方法")
             updated = copy.deepcopy(record)
             updated["analysis"] = validate_analysis({**record["analysis"],
                 "key": analysis.get("key", record["analysis"]["key"]),
-                "segments": analysis.get("segments", record["analysis"]["segments"])}, duration=record["analysis"]["duration"])
+                "segments": analysis.get("segments", record["analysis"]["segments"]),
+                "structure_correction": analysis.get("structure_correction", record["analysis"].get("structure_correction"))}, duration=record["analysis"]["duration"])
+            correction = updated['analysis'].get('structure_correction')
+            previous = record['analysis'].get('structure_correction')
+            if correction and correction != previous:
+                correction['revision'] = (previous or {}).get('revision', 0) + 1
             self.store_harmony(identifier, updated, revision)
             return self.harmony(identifier)
 
@@ -1128,6 +1142,10 @@ class Studio:
             path = Path(self.get("asset", identifier)["path"])
             if request.get("burn_subtitles") and format == "video":
                 validate(project)
+            harmony = (project.get('harmony') or {}).get('analysis') or {}
+            if (settings.click and settings.click_source == 'structure') or (format == 'stems' and (harmony.get('structure') or harmony.get('structure_correction'))):
+                if self.harmony(identifier)['source_changed']:
+                    raise Conflict("歌曲音源已改变，请重新分析后使用结构")
             request = {"format": format, "mix": settings.model_dump(), "burn_subtitles": request.get("burn_subtitles", False)}
 
             def action(runner, progress, _):
@@ -1178,6 +1196,8 @@ class Studio:
                 raise Conflict("工程已更新，请重新载入后试听")
             if isinstance(start, bool) or not isinstance(start, (int, float)) or not math.isfinite(start) or not 0 <= start < project["duration"]:
                 raise ValueError("试听起点需要位于歌曲时长之内")
+            if settings.click and settings.click_source == 'structure' and self.harmony(identifier)['source_changed']:
+                raise Conflict("歌曲音源已改变，请重新分析后使用结构")
             length = min(20, project["duration"] - start)
 
             def action(runner, progress, _):

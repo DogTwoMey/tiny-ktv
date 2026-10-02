@@ -19,41 +19,7 @@ from harmony_structure import (acoustic_chords, cadence_evidence, chord_segments
 
 
 # region Acoustic evidence
-def read_audio(path, rate):
-    samples, original_rate = sf.read(path, dtype='float32', always_2d=True)
-    samples = samples.mean(axis=1)
-    if original_rate != rate:
-        samples = librosa.resample(samples, orig_sr=original_rate, target_sr=rate)
-    return samples
-
-
-def extract_melody(path, duration, device):
-    hop = .02
-    histogram = np.zeros((int(np.ceil(duration / hop)), 12))
-    # NOTE: ponytail: 5000 observed frames bound JSON size; use a separate artifact for full-resolution pitch editing.
-    stride = max(1, int(np.ceil(len(histogram) / 5000)))
-    trace = []
-    if not path:
-        return histogram, 0., trace, stride
-    voice = read_audio(path, 16000)
-    if abs(len(voice) / 16000 - duration) > .5:
-        raise ValueError('人声音轨与歌曲时长不一致')
-    voiced = 0
-    for first in range(0, len(voice), 30 * 16000):
-        audio = torch.from_numpy(voice[first:first + 30 * 16000]).unsqueeze(0)
-        pitch, periodicity = torchcrepe.predict(audio, 16000, 320, 65, 1100, 'full',
-                                              batch_size=256, device=device, return_periodicity=True)
-        periodicity = torchcrepe.threshold.Silence(-50)(periodicity, audio, 16000, 320)
-        pitch = pitch[0].cpu().numpy()
-        confidence = periodicity[0].cpu().numpy()
-        offset = first // 320
-        count = min(int(np.ceil(audio.shape[1] / 320)), len(pitch), len(histogram) - offset)
-        trace.extend(pitch_points(pitch[:count], confidence[:count], offset, hop, duration, stride))
-        indices = np.flatnonzero((confidence[:count] >= .35) & np.isfinite(pitch[:count]) & (pitch[:count] > 0))
-        notes = np.rint(librosa.hz_to_midi(pitch[indices])).astype(int) % 12
-        histogram[offset + indices, notes] = confidence[indices]
-        voiced += len(indices)
-    return histogram, voiced / max(1, len(histogram)), trace, stride
+from pitch_worker import extract_melody, read_audio
 
 
 def chord_evidence(root, audio):

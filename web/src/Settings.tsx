@@ -23,6 +23,8 @@ import {
 } from "@mui/icons-material";
 import { api, post } from "./api";
 import { searchProviders, selectSearchProvider } from "./lyricSearch";
+import DiagnosticsPanel from "./DiagnosticsPanel";
+import StoragePanel from "./StoragePanel";
 import type { Settings as Preferences } from "./types";
 import RuntimePanel from "./RuntimePanel";
 
@@ -168,6 +170,8 @@ export default function Settings({
         </Alert>
       )}
       <fieldset className="settings-grid" disabled={!!busy || stopped}>
+        <DiagnosticsPanel />
+        <StoragePanel />
         <RuntimePanel preferredModel={draft.model} />
         <section className="panel settings-panel">
           <Typography variant="h6">创作默认值</Typography>

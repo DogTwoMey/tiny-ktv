@@ -29,6 +29,7 @@ from .preferences import JobRequest, Preferences
 from .runtime import DATA_ROOT, PACKAGED, ROOT, Bridge
 from .sources import BilibiliSource
 from .studio import Conflict, Studio, StudioBusy
+from .recordings import RecordingInput, RecordingOffset
 
 MAX_UPLOAD = 8 * 1024**3
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".m4v", ".m4s",
@@ -134,6 +135,12 @@ class HarmonySaveInput(BaseModel):
     analysis: dict
 
 
+class CleanupInput(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    revision: str = Field(min_length=64, max_length=64)
+    paths: list[str] = Field(min_length=1, max_length=500)
+
+
 class HarmonySelectInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     revision: str = Field(min_length=1, max_length=128)
@@ -195,6 +202,8 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     caster = CastController()
     from .output import OutputSessions
     outputs = OutputSessions(studio)
+    from .party import PartyQueue, QueueCommand, GuestRequest, PartyClock, GuestAccessDenied
+    party = PartyQueue(studio)
     from .model_downloads import DownloadBusy, ModelDownloads
     model_downloads = ModelDownloads()
     tickets = {}
@@ -228,19 +237,26 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
             return JSONResponse({"detail": "不接受跨站请求"}, status_code=403)
         path = request.url.path
         output_read = request.method in ("GET", "HEAD") and re.fullmatch(r"/api/output/[A-Za-z0-9_-]{32,64}/(state|media|font)", path)
-        if path.startswith("/api/") and not path.startswith("/api/cast/media/") and not output_read:
+        guest_route = (request.method == 'GET' and path in ('/api/party/guest/catalog', '/api/party/guest/state')
+                       or request.method == 'POST' and path == '/api/party/guest/requests')
+        if guest_route:
+            try:
+                party.guest(request.headers.get('x-guest-token', ''), request.headers.get('x-guest-id', ''))
+            except PermissionError as error:
+                return JSONResponse({'detail': str(error)}, status_code=401)
+        if path.startswith("/api/") and not path.startswith("/api/cast/media/") and not output_read and not guest_route:
             supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
             if request.method in ("GET", "HEAD") and (path.endswith(("/media", "/audio", "/download", "/subtitles")) or path.startswith("/api/fonts/")):
                 supplied = supplied or request.query_params.get("token", "")
             if not secrets.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
                 return JSONResponse({"detail": "请使用主机提供的连接链接或访问令牌"}, status_code=401)
-            if request.method in ("POST", "PUT", "PATCH") and path != "/api/uploads":
-                try:
-                    length = int(request.headers.get("content-length", "0"))
-                except ValueError:
-                    return JSONResponse({"detail": "请求长度无效"}, status_code=400)
-                if length < 0 or length > 2_000_000 or request.headers.get("transfer-encoding"):
-                    return JSONResponse({"detail": "请求内容过大"}, status_code=413)
+        if path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH") and path != "/api/uploads":
+            try:
+                length = int(request.headers.get("content-length", "0"))
+            except ValueError:
+                return JSONResponse({"detail": "请求长度无效"}, status_code=400)
+            if length < 0 or length > 2_000_000 or request.headers.get("transfer-encoding"):
+                return JSONResponse({"detail": "请求内容过大"}, status_code=413)
         response = await call_next(request)
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -253,6 +269,10 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     @app.exception_handler(Conflict)
     async def conflict(_, error):
         return JSONResponse({"detail": str(error)}, status_code=409)
+
+    @app.exception_handler(GuestAccessDenied)
+    async def guest_expired(_, error):
+        return JSONResponse({'detail': str(error)}, status_code=401)
 
     @app.exception_handler(ValueError)
     async def invalid(_, error):
@@ -269,10 +289,92 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     @app.get("/api/state")
     def state():
         result = studio.state()
+        result["queue"] = party.snapshot()
         bridge_folder = ROOT / ("runtime/bridge" if PACKAGED else ".build")
         result["capabilities"] = {"bilibili": any(bridge_folder.glob("BiliKtv.Bridge*")), "dlna": bool(cast_url),
                                   "output": True, "production": True}
         return result
+
+    @app.post('/api/examples', status_code=202)
+    def example():
+        from .example import create_example
+        return create_example(studio)
+
+    @app.get('/api/party/queue')
+    def singing_queue():
+        return party.snapshot()
+
+    @app.post('/api/party/queue')
+    def change_queue(value: QueueCommand):
+        return party.command(value.model_dump())
+
+    @app.get('/api/party/sessions')
+    def party_sessions():
+        return [{k: s[k] for k in ('id', 'expires', 'revoked')} for s in studio.records('party_session')
+                if s['expires'] > time.time() and not s['revoked']]
+
+    @app.post('/api/party/clock', status_code=204)
+    def update_party_clock(value: PartyClock):
+        party.update_clock(value.model_dump())
+
+    @app.post('/api/party/sessions')
+    def create_party_session(request: Request):
+        import qrcode
+        session, guest_token = party.create_session()
+        base = public_url or str(request.base_url).rstrip('/')
+        url = base + '/?page=guest#guest=' + guest_token
+        buffer = io.BytesIO()
+        qrcode.make(url).save(buffer, format='PNG')
+        return {**session, 'url': url, 'qr': 'data:image/png;base64,' + base64.b64encode(buffer.getvalue()).decode('ascii')}
+
+    @app.delete('/api/party/sessions/{identifier}', status_code=204)
+    def end_party_session(identifier: str):
+        with studio.lock:
+            session = studio.get('party_session', identifier)
+            session['revoked'] = True
+            studio.put('party_session', session)
+
+    @app.get('/api/party/guest/catalog')
+    def guest_catalog():
+        catalog = []
+        for asset in studio.records('asset'):
+            if asset.get('practice_recording_id'):
+                continue
+            try:
+                party.playable(asset['id'])
+                catalog.append({k: asset[k] for k in ('id', 'title', 'kind')})
+            except (KeyError, ValueError, OSError):
+                continue
+        return catalog
+
+    @app.get('/api/party/guest/state')
+    def guest_status(request: Request):
+        return party.guest_state(request.headers.get('x-guest-token', ''), request.headers.get('x-guest-id', ''))
+
+    @app.post('/api/party/guest/requests')
+    def guest_request(request: Request, value: GuestRequest):
+        return party.request_song(request.headers.get('x-guest-token', ''), request.headers.get('x-guest-id', ''), value.model_dump())
+
+    @app.get("/api/diagnostics")
+    def diagnostics():
+        from .diagnostics import diagnostic_report
+        return diagnostic_report(studio, outputs)
+
+    @app.get('/api/maintenance/storage')
+    def storage():
+        from .maintenance import storage_snapshot
+        with studio.lock:
+            return storage_snapshot(studio)
+
+    @app.post('/api/maintenance/cleanup')
+    def cleanup(value: CleanupInput):
+        from .maintenance import clean_files
+        return clean_files(studio, value.revision, value.paths)
+
+    @app.post('/api/maintenance/restore/{identifier}')
+    def restore_cleanup(identifier: str):
+        from .maintenance import restore_files
+        return restore_files(studio, identifier)
 
     @app.get("/api/capabilities")
     def capabilities():
@@ -460,6 +562,34 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
         return Response(analysis_bundle(report), media_type="application/zip",
                         headers={"Content-Disposition": 'attachment; filename="song-analysis.zip"'})
 
+    @app.get('/api/assets/{identifier}/practice-recordings')
+    def practice_recordings(identifier: str):
+        from .recordings import PracticeRecordings
+        return PracticeRecordings(studio).list(identifier)
+
+    @app.api_route('/api/assets/{identifier}/practice-reference/audio', methods=['GET', 'HEAD'])
+    def recording_reference(identifier: str, revision: str):
+        from .recordings import PracticeRecordings
+        project, path = PracticeRecordings(studio).source(identifier)
+        if project['revision'] != revision:
+            raise Conflict('歌曲版本已变化，请重新载入后回听')
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or 'application/octet-stream')
+
+    @app.post('/api/assets/{identifier}/practice-recordings', status_code=202)
+    def attach_practice_recording(identifier: str, value: RecordingInput):
+        from .recordings import PracticeRecordings
+        return PracticeRecordings(studio).attach(identifier, value.model_dump())
+
+    @app.put('/api/practice-recordings/{identifier}')
+    def recording_offset(identifier: str, value: RecordingOffset):
+        from .recordings import PracticeRecordings
+        return PracticeRecordings(studio).set_offset(identifier, value.offset)
+
+    @app.post('/api/practice-recordings/{identifier}/pitch', status_code=202)
+    def recording_pitch(identifier: str):
+        from .recordings import PracticeRecordings
+        return PracticeRecordings(studio).analyze(identifier)
+
     @app.get("/api/assets/{identifier}/harmony")
     def harmony(identifier: str):
         return studio.harmony(identifier)
@@ -471,6 +601,18 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     @app.put("/api/assets/{identifier}/harmony")
     def save_harmony(identifier: str, value: HarmonySaveInput):
         return studio.save_harmony(identifier, value.revision, value.analysis)
+
+    @app.post("/api/assets/{identifier}/harmony/structure/preview")
+    def preview_structure(identifier: str, value: HarmonySaveInput):
+        from .harmony import validate_analysis
+        snapshot = studio.harmony(identifier)
+        if snapshot['revision'] != value.revision or snapshot['source_changed']:
+            raise Conflict("歌曲版本或音源已变化，请重新载入")
+        if set(value.analysis) != {'structure_correction'} or not snapshot['analysis']:
+            raise ValueError("预览只接收节拍校正层")
+        original = {k: v for k, v in snapshot['analysis'].items() if k != 'source'}
+        corrected = validate_analysis({**original, **value.analysis})
+        return corrected['structure_correction']
 
     @app.put("/api/assets/{identifier}/harmony/select")
     def select_harmony(identifier: str, value: HarmonySelectInput):

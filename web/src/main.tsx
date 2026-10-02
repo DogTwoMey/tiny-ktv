@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 const App = React.lazy(() => import("./App"));
+const Guest = React.lazy(() => import("./Guest"));
 const OutputReceiver = React.lazy(() => import("./OutputReceiver"));
 import "./styles.css";
 
@@ -18,7 +19,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <PageBoundary>
     <React.Suspense fallback={<div className="loading">正在打开工作室…</div>}>
-      {new URLSearchParams(location.search).has("output") ? <OutputReceiver /> : <App />}
+      {new URLSearchParams(location.search).has("output") ? <OutputReceiver /> : new URLSearchParams(location.search).get("page") === "guest" ? <Guest /> : <App />}
     </React.Suspense>
     </PageBoundary>
   </React.StrictMode>,

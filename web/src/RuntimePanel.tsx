@@ -16,6 +16,8 @@ interface Model {
   stage: string;
   error?: string;
   group?: string;
+  order?: number;
+  capabilities?: string[];
   runtime_status: string;
   runtime_ready?: boolean;
   quality_status?: string;
@@ -73,7 +75,7 @@ const groups: ModelGroup[] = [
   { id: "kana", label: "日语假名声学校验", models: ["kana"], candidates: [] },
   { id: "stems", label: "多乐器分轨", models: [], candidates: ["demucs-v4"] },
   { id: "melody", label: "旋律 / MIDI", models: [], candidates: ["basic-pitch"] },
-  { id: "pitch", label: "练唱音高轨迹", models: [], candidates: ["torchcrepe"] },
+  { id: "pitch", label: "练唱音高轨迹", models: [], candidates: [] },
   { id: "harmony", label: "和声 / 节拍 / 旋律分析", models: [], candidates: [] },
 ];
 const specifications: Record<string, string> = {
@@ -92,7 +94,6 @@ const candidates: Candidate[] = [
   { id: "sensevoice-small", label: "SenseVoiceSmall", description: "轻量中日韩歌词识别候选", url: "https://huggingface.co/FunAudioLLM/SenseVoiceSmall", caveat: "权重条款待核" },
   { id: "distil-whisper-large-v3", label: "Distil-Whisper large-v3", description: "英文歌词识别候选", url: "https://huggingface.co/distil-whisper/distil-large-v3", caveat: "仅英语" },
   { id: "basic-pitch", label: "Basic Pitch", description: "单独声部的旋律 / MIDI 音符提取候选", url: "https://github.com/spotify/basic-pitch" },
-  { id: "torchcrepe", label: "torchcrepe", description: "已用于结构化和声；练唱评分流程候选", url: "https://github.com/maxrmorrison/torchcrepe" },
 ];
 
 export default function RuntimePanel({ preferredModel = "turbo" }: { preferredModel?: string }) {
@@ -150,7 +151,7 @@ export default function RuntimePanel({ preferredModel = "turbo" }: { preferredMo
         <Chip label="CUDA 可用时优先 GPU" variant="outlined" />
       </Stack>
       <div className="model-list">{groups.map((group) => {
-        const options = data.models.filter((model) => group.models.includes(model.id) || model.group === group.id);
+        const options = data.models.filter((model) => group.models.includes(model.id) || model.group === group.id).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
         const candidateOptions = group.candidates.flatMap((id) => candidates.filter((candidate) => candidate.id === id));
         const active = options.find((model) => model.status === "running" || model.id === data.active);
         const requested = selection[group.id] || group.defaultModel;

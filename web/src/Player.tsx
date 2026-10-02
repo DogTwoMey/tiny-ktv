@@ -45,6 +45,7 @@ interface Props {
   settings: Settings;
   seek?: { time: number; key: number };
   onTime?: (time: number) => void;
+  onClock?: (clock: PlaybackClock) => void;
   onEnded?: () => void;
   compact?: boolean;
   splitMixer?: boolean;
@@ -53,6 +54,7 @@ interface Props {
   keyboardEnabled?: boolean;
   mixResetKey?: number;
   initialTime?: number;
+  initialRate?: number;
   mixRecipe?: { gains: Record<string, number>; singer_gains?: Record<string, number>; singer_solo?: string[] };
   onTrackMixChange?: (gains: Record<string, number>, singerGains: Record<string, number>, singerSolo: string[]) => void;
   onSavePractice?: (bookmarks: PracticeBookmark[]) => void;
@@ -88,6 +90,7 @@ export default function Player({
   settings,
   seek,
   onTime,
+  onClock,
   onEnded,
   compact,
   splitMixer = false,
@@ -96,7 +99,7 @@ export default function Player({
   keyboardEnabled = true,
   mixResetKey = 0,
   onApplyTrackMix,
-  initialTime, mixRecipe, onTrackMixChange, onSavePractice, practiceSaving,
+  initialTime, initialRate, mixRecipe, onTrackMixChange, onSavePractice, practiceSaving,
 }: Props) {
   const video = useRef<HTMLVideoElement>(null);
   const restoreTime = useRef(initialTime ?? songContext(asset.id).time);
@@ -122,11 +125,12 @@ export default function Player({
   const [time, setTime] = useState(restoreTime.current);
   const [duration, setDuration] = useState(project?.duration || 0);
   const [volume, setVolume] = useState(0.8);
-  const [rate, setRate] = useState(songContext(asset.id).rate || 1);
+  const [rate, setRate] = useState(initialRate ?? songContext(asset.id).rate ?? 1);
+  useEffect(() => { onClock?.({ time, playing, rate }); }, [time, playing, rate]);
   const [error, setError] = useState("");
   const [original, setOriginal] = useState(false);
   const mediaKey = `${asset.id}-${project?.preview || ""}`;
-  const canSwitchTrack = !!project && project.separation_mode !== "none";
+  const canSwitchTrack = asset.kind === "project" && !!project && project.separation_mode !== "none";
   const trackKey = `${asset.id}:${JSON.stringify(project?.stems || {})}`;
   const [catalog, setCatalog] = useState<TrackCatalog>();
   const [trackSelection, setTrackSelection] = useState<{ key: string; tracks: TrackMixState[]; recipeKey?: string }>();
@@ -224,7 +228,7 @@ export default function Player({
   useEffect(() => () => { practiceToken.current++; clearTimeout(practiceTimer.current); void practiceAudio.current?.close(); void mixAudio.current?.close(); rememberSong(asset.id, clock.current, true); }, [asset.id]);
 
   useEffect(() => {
-    if (!project) return;
+    if (!project || asset.kind !== "project") return;
     let active = true;
     void api<{ stems: Stem[] }>(`/assets/${asset.id}/production`).then(result => {
       if (!active) return;
@@ -492,7 +496,7 @@ export default function Player({
           }
           onClick={toggle}
         />
-        {project && !mixerReady && (
+        {asset.kind === "project" && project && !mixerReady && (
           <audio
             ref={audition}
             src={mediaUrl(asset.id, true)}
@@ -541,7 +545,7 @@ export default function Player({
         </Tooltip>
       </div>
       <div className="player-controls">
-        {compact && project && !mixerReady && <Waveform assetId={asset.id} time={time} onSeek={seekTo} />}
+        {compact && asset.kind === "project" && project && !mixerReady && <Waveform assetId={asset.id} time={time} onSeek={seekTo} />}
         <Stack direction="row" spacing={1.5} sx={{ alignItems: "center" }}>
           <Typography className="time-label">{formatTime(time)}</Typography>
           <Slider
@@ -611,7 +615,7 @@ export default function Player({
               inputProps={{ "aria-label": "播放速度" }}
               sx={{ fontSize: 12 }}
             >
-              {[0.5, 0.75, 0.9, 1, 1.1, 1.25, 1.5].map((value) => (
+              {[...new Set([0.5, 0.75, 0.9, 1, 1.1, 1.25, 1.5, rate])].sort((a, b) => a - b).map((value) => (
                 <MenuItem key={value} value={value}>
                   {value}×
                 </MenuItem>

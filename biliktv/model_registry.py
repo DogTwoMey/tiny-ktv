@@ -64,7 +64,7 @@ def harmony_entries():
         description = ('Beat This! 节拍、CREPE 单音旋律与 ChordFormer 和弦概率联合分析。'
                        if identifier == 'structured' else '在和声分析页选择并运行；复用独立准备的本地环境。')
         entries.append({
-            'id': identifier, 'label': status['label'], 'source': 'BiliKTV' if identifier == 'spectral' else '官方源码 · 本地环境',
+            'id': identifier, 'label': status['label'], 'order': status['order'], 'capabilities': status['capabilities'], 'source': 'BiliKTV' if identifier == 'spectral' else '官方源码 · 本地环境',
             'description': description, 'group': 'harmony', 'runtime_status': 'integrated',
             'runtime_ready': status['ready'], 'validation_status': 'pending',
             'status': 'builtin' if identifier == 'spectral' else 'external', 'stage': 'idle',
@@ -72,6 +72,13 @@ def harmony_entries():
             'completed_bytes': 0, 'partial_bytes': 0, 'download_available': False,
             **metadata(identifier, spec),
         })
+    structured = next((entry for entry in entries if entry['id'] == 'structured'), None)
+    if structured:
+        entries.append({**structured, **metadata('practice-crepe', {'execution_mode': 'local', 'audio_upload_required': False}),
+                        'id': 'practice-crepe', 'label': 'CREPE-full · 独唱音高', 'group': 'pitch',
+                        'description': '练习页录音音高已接入；复用结构化和声环境，轨迹质量需人工听审。',
+                        'capabilities': ['pitch'], 'components': [STRUCTURED_COMPONENTS[1]],
+                        'source_url': STRUCTURED_COMPONENTS[1]['source_url']})
     return entries
 
 
