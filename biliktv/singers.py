@@ -107,13 +107,20 @@ def identify_singers(project, male_path, female_path, mode="gender"):
     result = copy.deepcopy(project)
     cues = result["cues"]
     features = {"male": [], "female": []}
-    assigned = uncertain = 0
+    analyzed = set()
     with sf.SoundFile(male_path) as male, sf.SoundFile(female_path) as female:
         if male.samplerate != female.samplerate:
             raise ValueError("男声与女声音轨采样率不一致")
         for index, cue in enumerate(cues):
+            if cue.get("alignment", {}).get("estimated"):
+                if cue.get("role_source") == "auto":
+                    cue["role_score"] = 0
+                    cue.pop("singer_id", None)
+                    cue.pop("singer_score", None)
+                continue
             if cue.get("role_source") == "manual" or cue.get("role_source") != "auto" and cue.get("role", "lead") != "lead":
                 continue
+            analyzed.add(index)
             a = _audio_slice(male, cue["start"], cue["end"])
             b = _audio_slice(female, cue["start"], cue["end"])
             male_level, female_level = _level(a), _level(b)
@@ -124,25 +131,50 @@ def identify_singers(project, male_path, female_path, mode="gender"):
             cue["role_score"] = round(strongest ** 2 / (male_level ** 2 + female_level ** 2), 3) if strongest else 0.0
             if strongest < MIN_LEVEL:
                 cue["role"] = "lead"
-                uncertain += 1
                 continue
             if weakest >= DUET_LEVEL and weakest >= DUET_RATIO * strongest:
                 cue["role"] = "duet"
-                assigned += 1
                 continue
             if strongest < DOMINANCE * max(weakest, 1e-6):
                 cue["role"] = "lead"
-                uncertain += 1
                 continue
             role = "male" if male_level > female_level else "female"
             cue["role"] = role
-            assigned += 1
             if mode == "gender":
                 cue["singer_id"] = f"{role}-1"
             if mode == "voices":
                 signature = _signature(a if role == "male" else b, male.samplerate)
                 if signature is not None:
                     features[role].append((index, signature))
+    preserved = set()
+    active = []
+    for index, cue in enumerate(cues):
+        active = [other for other in active if cues[other]["end"] > cue["start"]]
+        for other in active:
+            if cues[other].get("alignment", {}).get("estimated") or cue.get("alignment", {}).get("estimated"):
+                continue
+            old_roles = {project["cues"][other].get("role", "lead"), project["cues"][index].get("role", "lead")}
+            new_roles = {cues[other].get("role", "lead"), cue.get("role", "lead")}
+            if old_roles == {"male", "female"} and new_roles != old_roles:
+                # NOTE: Existing opposite-gender overlaps remain valid when stem energy is ambiguous.
+                for affected in (other, index):
+                    original = project["cues"][affected]
+                    if affected in preserved or original.get("role_source") != "auto":
+                        continue
+                    current = cues[affected]
+                    current.update(role=original["role"], role_score=0)
+                    if original.get("singer_id"):
+                        current["singer_id"] = original["singer_id"]
+                    else:
+                        current.pop("singer_id", None)
+                    current.pop("singer_score", None)
+                    preserved.add(affected)
+        active.append(index)
+    if preserved:
+        features = {role: [(index, signature) for index, signature in items if index not in preserved]
+                    for role, items in features.items()}
+    assigned = sum(index not in preserved and cues[index]["role"] != "lead" for index in analyzed)
+    uncertain = len(analyzed) - assigned
     identities = {role: _assign_identities(cues, group, role) for role, group in features.items()} if mode == "voices" else {}
     result["singers"] = _display_names(project, cues, mode)
     result["singer_analysis"] = {"mode": mode, "method": "bs-roformer-stem-energy",

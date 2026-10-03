@@ -218,3 +218,39 @@ def test_alignment_regions_split_around_untouched_lyrics_and_support_overlap():
     assert alignment_regions(data, role="female")[0]["indices"] == [1]
     for indices in ([], [-1], [True], [10]):
         with pytest.raises(ValueError): alignment_regions(data, indices)
+
+
+def test_adjacent_auto_aligned_roles_share_one_gap_boundary():
+    from biliktv.alignment import alignment_regions
+
+    data = reference_project(project(), "春风\n归来")
+    data["cues"][0].update(start=2, end=4, role="duet")
+    data["cues"][1].update(start=5, end=7, role="female")
+    regions = {region["role"]: region for region in alignment_regions(data)}
+
+    assert regions["duet"]["end"] == 4.5
+    assert regions["female"]["start"] == 4.5
+
+
+def test_adjacent_role_alignment_can_fill_both_regions_without_overlap(tmp_path, monkeypatch):
+    from biliktv import alignment
+    from biliktv.subtitles import validate
+
+    data = reference_project(project(), "春风\n归来")
+    data["cues"][0].update(start=2, end=4, role="duet")
+    data["cues"][1].update(start=5, end=7, role="female")
+    data["stems"] = {"vocals": "vocals.wav"}
+    (tmp_path / "vocals.wav").touch()
+
+    class Runner:
+        def check(self): pass
+        def ffmpeg(self, *args): args[-1].touch()
+
+    def fill_region(draft, *_args, **_kwargs):
+        draft["cues"][0].update(start=0, end=draft["duration"])
+        return draft
+
+    monkeypatch.setattr(alignment, "_align_region", fill_region)
+    result = alignment.align_project(data, tmp_path, Runner())
+    validate(result)
+    assert [(cue["start"], cue["end"]) for cue in result["cues"]] == [(0, 4.5), (4.5, 15)]

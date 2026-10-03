@@ -313,8 +313,17 @@ def alignment_regions(project, indices=None, role=None):
         def finish():
             if not run:
                 return
-            before = max((c["end"] for i, c in enumerate(cues) if i < run[0] and conflict(c)), default=0)
-            after = min((c["start"] for i, c in enumerate(cues) if i > run[-1] and conflict(c)), default=project["duration"])
+            preceding = max(((i, c) for i, c in enumerate(cues) if i < run[0] and conflict(c)),
+                            key=lambda item: item[1]["end"], default=None)
+            following = min(((i, c) for i, c in enumerate(cues) if i > run[-1] and conflict(c)),
+                            key=lambda item: item[1]["start"], default=None)
+            before = preceding[1]["end"] if preceding else 0
+            after = following[1]["start"] if following else project["duration"]
+            # NOTE: Two independently aligned conflicting roles must not both consume the original gap.
+            if preceding and preceding[0] in selected:
+                before = (before + cues[run[0]]["start"]) / 2
+            if following and following[0] in selected:
+                after = (cues[run[-1]]["end"] + after) / 2
             start = max(before, cues[run[0]]["start"] - 1.5) if indices is not None else before
             end = min(after, cues[run[-1]]["end"] + 1.5) if indices is not None else after
             regions.append({"indices": list(run), "role": singer, "start": max(0, start), "end": min(project["duration"], end)})

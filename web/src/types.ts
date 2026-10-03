@@ -113,6 +113,8 @@ export interface StudioState {
 export interface Resolved {
   link: string;
   title: string;
+  song?: string;
+  artist?: string;
   provider: string;
   selected_page?: number;
   pages: { page: number; part: string }[];

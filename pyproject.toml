@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bili-ktv"
-version = "0.8.0"
+version = "0.9.0"
 description = "Cross-platform local karaoke resource studio and mobile remote"
 requires-python = ">=3.12,<3.13"
 dependencies = ["audio-separator==0.47.0", "qrcode[pil]==8.2", "imageio-ffmpeg==0.6.0", "librosa==0.11.0", "audioread==3.1.0", "av==18.1.0", "openai-whisper==20250625", "pykakasi==2.3.0", "stable-ts==2.19.1", "torchaudio>=2.11,<3", "transformers==4.57.6", "fastapi>=0.115,<1", "uvicorn>=0.34,<1", "keyring>=25,<26"]

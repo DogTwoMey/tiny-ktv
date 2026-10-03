@@ -49,7 +49,8 @@ export default function Guest() {
     finally { setBusy(false); }
   };
   return <main className="guest-page" style={{ maxWidth: 640, padding: 24, margin: "auto" }}>
-    <h1>手机点歌</h1><p>选择歌曲、填写名字，主持人接收后加入演唱队列。</p>
+    <h1>手机点歌</h1>
+    {credentials.current.token && /Android/i.test(navigator.userAgent) && <p><a href={`biliktv://guest?url=${encodeURIComponent(`${location.origin}/?page=guest#guest=${credentials.current.token}`)}`}>在 Android 应用打开</a></p>}<p>选择歌曲、填写名字，主持人接收后加入演唱队列。</p>
     {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
     <form onSubmit={e => { e.preventDefault(); void submit(); }} style={{ display: "grid", gap: 16 }}>
       <label>演唱者<input style={{ width: "100%" }} maxLength={80} value={singer} disabled={busy || !!pending.current} onChange={e => setSinger(e.target.value)} /></label>

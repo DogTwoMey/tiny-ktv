@@ -57,7 +57,7 @@ class Studio:
         self.lock = threading.RLock()
         self._close_lock = threading.Lock()
         self._closed = self._closing = False
-        self.db = self.executor = None
+        self.db = self.executor = self.media_executor = None
         self.runners = {}
         self.futures = {}
         self.bridges = {}
@@ -69,8 +69,9 @@ class Studio:
             self.uploads.mkdir(exist_ok=True)
             self.db = sqlite3.connect(self.root / "studio.sqlite3", check_same_thread=False)
             self.db.execute("CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, data TEXT, PRIMARY KEY(kind,id))")
-            # NOTE: One worker owns the GPU; requests remain responsive while inference runs.
-            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ktv-media")
+            # NOTE: Model jobs share one GPU lane; independent media jobs use a bounded lane.
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ktv-model")
+            self.media_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ktv-media")
             for job in self.records("job"):
                 if job["status"] in ("queued", "running"):
                     job.update(status="failed", stage="处理服务已重启，请重新提交任务", error="任务中断")
@@ -380,6 +381,8 @@ class Studio:
                     runner.check()
                     job.update(status="completed", stage="工程已就绪" if asset["kind"] == "project" else "已完成",
                                asset_id=asset["id"])
+                    if job.get("operation") == "generate":
+                        job["title"] = asset["title"][:200]
                 except Cancelled:
                     job.update(status="cancelled", stage="已取消")
                 except (ValueError, Conflict) as error:
@@ -398,7 +401,14 @@ class Studio:
                             bridge.close()
                         self.busy_assets.discard(asset_id)
 
-            self.futures[identifier] = (self.executor.submit(work), asset_id)
+            operation = recipe.get("operation") if recipe else None
+            request = recipe.get("request", {}) if operation == "generate" else {}
+            media_only = operation in ("export", "import", "produce", "preview_mix", "stem") or (
+                operation == "harmony" and recipe.get("model", "spectral") == "spectral") or (
+                operation == "generate" and request.get("mode") == "none" and
+                request.get("lyrics_source") not in ("online", "transcribe"))
+            executor = self.media_executor if media_only else self.executor
+            self.futures[identifier] = (executor.submit(work), asset_id)
             return dict(job)
 
     def generate(self, request):
@@ -441,9 +451,10 @@ class Studio:
                     import re
                     progress("正在搜索歌词…")
                     try:
-                        title = re.sub(r"^(?:[【\[].+?[】\]]\s*)+", "", project["title"]).strip() or project["title"]
+                        title = request.lyrics_song.strip() or re.sub(r"^(?:[【\[].+?[】\]]\s*)+", "", project["title"]).strip() or project["title"]
                         title = re.sub(r"(?<=[^\x00-\x7f])\s+(?=[^\x00-\x7f])", "", title)
-                        found = search_reference(load_config(), title, "", check=runner.check)
+                        artist = request.lyrics_artist.strip()
+                        found = search_reference(load_config(), title, artist, check=runner.check)
                         candidates = found.get("candidates", [])
                         lyric = next((item.get("text", "") for item in candidates if item.get("status") == "lyrics_found"), "")
                         if not lyric and found.get("status") == "lyrics_found" and found.get("sources"):
@@ -458,7 +469,7 @@ class Studio:
                                                for i, line in enumerate(lines)]
                             project["reference"] = {"text": lyric, "sources": found.get("sources", []),
                                                     "status": "lyrics_found", "song": found.get("song", project["title"]),
-                                                    "provider": found.get("provider", "")}
+                                                    "artist": found.get("artist", artist), "provider": found.get("provider", "")}
                             from .alignment import alignment_model_cached, align_project
                             try:
                                 if alignment_model_cached(project) and self.ai_dependencies()["alignment"]:
@@ -472,18 +483,31 @@ class Studio:
                             progress("歌词已找到，可在工程中试听校准时间轴")
                         else:
                             project["lyrics_search"] = {"status": "not_found", "message": "没有找到可用歌词，请查看相关来源或调整歌名后再搜索。"}
-                            project["reference"] = {"text": "", "sources": found.get("sources", []), "status": found.get("status", "not_found")}
+                            project["reference"] = {"text": "", "sources": found.get("sources", []),
+                                                    "status": found.get("status", "not_found"), "song": title, "artist": artist}
                             save_project(path, project)
                     except (RuntimeError, ValueError) as error:
                         runner.check()
                         project = load_project(path)
                         project["lyrics_search"] = {"status": "error", "message": str(error)[:300]}
+                        project["reference"] = {"text": "", "sources": [], "status": "error",
+                                                "song": title, "artist": artist}
                         save_project(path, project)
                 progress("准备练唱预览…")
                 self.preview(path, runner)
-            return self.register(path, upload["title"] if upload else None)
+            asset = self.register(path, upload["title"] if upload else None)
+            if path.suffix == ".json" and request.singer_mode == "voices":
+                project = load_project(path)
+                ready = any(not cue.get("alignment", {}).get("estimated") for cue in project["cues"])
+                stems = project.get("stems", {})
+                if ready and project.get("singer_mode") == "gender" and "male" in stems and "female" in stems:
+                    try:
+                        self.identify_singers(asset["id"], "voices")
+                    except (ValueError, Conflict, RuntimeError) as error:
+                        logging.getLogger(__name__).warning("Could not queue singer analysis: %s", error)
+            return asset
 
-        return self.submit(upload["title"] if upload else link.id, action,
+        return self.submit(upload["title"] if upload else (request.resolved_title or "").strip() or link.id, action,
                            recipe={"operation": "generate", "request": request.model_dump()})
 
     def export(self, identifier):
@@ -1402,7 +1426,7 @@ class Studio:
             return job
 
     def close(self):
-        """Cancel owned work before releasing the database and single-worker lock."""
+        """Cancel owned work before releasing the database and worker lock."""
         with self._close_lock:
             if self._closed:
                 return
@@ -1417,6 +1441,8 @@ class Studio:
                 try:
                     if self.executor is not None:
                         self.executor.shutdown(wait=True)
+                    if self.media_executor is not None:
+                        self.media_executor.shutdown(wait=True)
                 finally:
                     try:
                         if self.db is not None:

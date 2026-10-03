@@ -271,9 +271,9 @@ RESEARCH_MODELS = {
         "description": "16 kHz 参考音频条件生成式目标提取。",
         "group": "voice-extraction",
         "runtime_status": "not_integrated",
-        "validation_status": "pending",
+        "validation_status": "experimental",
         "license": "代码 Apache-2.0；UniSE 权重许可未明确；BiCodec CC-BY-NC-SA-4.0；WavLM CC-BY-SA-3.0",
-        "limitations": "完整资产已核验，仅微型 CPU 接口通过；真实模型及歌声效果待验证，需隔离依赖，Web 推理待接入。",
+        "limitations": "已完成两曲短片段 CUDA 实测，七/六角色波形保真验证未通过；需隔离依赖，Web 推理待接入。",
         "files": (
             ("separation-experiments/quarkaudio-unise/unise/epoch=20-step=109367.ckpt",
              "https://huggingface.co/QuarkAudio/QuarkAudio-UniSE/resolve/706a5c02106d7525262345d087bf07c9b4188597/epoch=20-step=109367.ckpt",

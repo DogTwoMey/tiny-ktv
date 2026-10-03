@@ -8,6 +8,7 @@ export function normalizeLyricSongTitle(title: string): string {
 
 export interface LyricSearchResult {
   song?: string;
+  artist?: string;
   text: string;
   status: string;
   sources: { title: string; url: string }[];

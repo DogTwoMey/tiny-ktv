@@ -64,6 +64,7 @@ import {
 import PartyStage from "./PartyStage";
 import { newRequestId, type SingingQueue } from "./party";
 import { visibleJobs } from "./jobs";
+import { normalizeLyricSongTitle } from "./lyricSearch";
 const Editor = lazy(() => import("./Editor"));
 const Settings = lazy(() => import("./Settings"));
 const Production = lazy(() => import("./Production"));
@@ -255,6 +256,8 @@ function Create({
   const [upload, setUpload] = useState<{ id: string; title: string }>();
   const [key, setKey] = useState(settings.default_key);
   const [lyrics, setLyrics] = useState(settings.lyrics_source);
+  const [lyricsSong, setLyricsSong] = useState("");
+  const [lyricsArtist, setLyricsArtist] = useState("");
   const [language, setLanguage] = useState(settings.language);
   const [model, setModel] = useState(settings.model);
   const [singerMode, setSingerMode] = useState(settings.singer_mode);
@@ -273,6 +276,13 @@ function Create({
       setBusy("");
     }
   };
+  const resolveSource = () => void run("resolve", async () => {
+    const result = await post<Resolved>("/resolve", { text });
+    setResolved(result);
+    setPage(result.selected_page || result.pages[0]?.page || 1);
+    setLyricsSong(result.song || normalizeLyricSongTitle(result.title));
+    setLyricsArtist(result.artist || "");
+  });
 
   return (
     <div className="create-page page-enter">
@@ -303,6 +313,8 @@ function Create({
               setText(event.target.value);
               setResolved(undefined);
               setUpload(undefined);
+              setLyricsSong("");
+              setLyricsArtist("");
             }}
             slotProps={{
               input: { disableUnderline: true },
@@ -315,23 +327,13 @@ function Create({
                 !busy &&
                 capabilities.bilibili
               )
-                void run("resolve", async () => {
-                  const result = await post<Resolved>("/resolve", { text });
-                  setResolved(result);
-                  setPage(result.selected_page || result.pages[0]?.page || 1);
-                });
+                resolveSource();
             }}
           />
           <Button
             variant="contained"
             disabled={!!busy || !text.trim() || !capabilities.bilibili}
-            onClick={() =>
-              void run("resolve", async () => {
-                const result = await post<Resolved>("/resolve", { text });
-                setResolved(result);
-                setPage(result.selected_page || result.pages[0]?.page || 1);
-              })
-            }
+            onClick={resolveSource}
           >
             {busy === "resolve" ? "解析中…" : "解析链接"}
             <ArrowForwardRounded sx={{ fontSize: 18, ml: 1 }} />
@@ -385,6 +387,8 @@ function Create({
                 setUpload(result);
                 setResolved(undefined);
                 setText("");
+                setLyricsSong(normalizeLyricSongTitle(result.title));
+                setLyricsArtist("");
               });
             event.target.value = "";
           }}
@@ -453,6 +457,14 @@ function Create({
             )}
           </TextField>
         </div>
+        {lyrics === "online" && (
+          <div className="option-grid" style={{ marginTop: 18 }}>
+            <TextField size="small" label="搜索歌名" value={lyricsSong} onChange={event => setLyricsSong(event.target.value)}
+              slotProps={{ htmlInput: { maxLength: 200 } }} helperText="根据视频标题、简介预填，可手动修改" />
+            <TextField size="small" label="搜索歌手（可选）" value={lyricsArtist} onChange={event => setLyricsArtist(event.target.value)}
+              slotProps={{ htmlInput: { maxLength: 100 } }} />
+          </div>
+        )}
         {settings.default_mode === "none" && <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>
           当前按偏好设置仅保留原声；如需自动准备伴奏，可在偏好设置中调整。
         </Typography>}
@@ -502,7 +514,7 @@ function Create({
               <MenuItem value="large-v3">Large v3 · 精度优先</MenuItem>
             </TextField>
             <TextField select size="small" label="演唱者识别" value={singerMode}
-              helperText="本地识别时自动分辨男女声；在线歌词可在对齐后识别。多人音色聚类仍属实验。"
+              helperText="先区分男声和女声；选择多人时，工程生成后异步分析同一性别内的角色。在线歌词有可用模型时自动对齐。"
               onChange={(event) => setSingerMode(event.target.value as typeof singerMode)}>
               <MenuItem value="gender">自动区分男声 / 女声</MenuItem>
               <MenuItem value="voices">区分同类多名演唱者 · 实验</MenuItem>
@@ -534,7 +546,7 @@ function Create({
                 <AutoAwesomeRounded />
               )
             }
-            disabled={!!busy || (!resolved && !upload)}
+            disabled={!!busy || (!resolved && !upload) || (lyrics === "online" && !lyricsSong.trim())}
             onClick={() =>
               void run("create", async () => {
                 const job = await post<Job>("/jobs", {
@@ -543,6 +555,8 @@ function Create({
                   mode: settings.default_mode === "none" ? "none" : "all",
                   key,
                   lyrics_source: lyrics,
+                  ...(resolved ? { resolved_title: resolved.title.slice(0, 200) } : {}),
+                  ...(lyrics === "online" ? { lyrics_song: lyricsSong.trim(), lyrics_artist: lyricsArtist.trim() } : {}),
                   language,
                   model,
                   singer_mode: singerMode,
@@ -552,6 +566,8 @@ function Create({
                 setResolved(undefined);
                 setUpload(undefined);
                 setText("");
+                setLyricsSong("");
+                setLyricsArtist("");
               })
             }
           >

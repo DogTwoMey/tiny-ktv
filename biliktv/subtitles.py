@@ -252,11 +252,15 @@ def aligned_words(cue, source_words):
 
 def annotate(text, language):
     """Generate editable dictionary readings for Japanese kanji groups."""
-    if language != "ja":
+    if language != "ja" and not re.search(r"[\u3040-\u309f]", text):
         return [{"text": text, "ruby": ""}]
     from pykakasi import kakasi
+    items = kakasi().convert(text)
+    for index, item in enumerate(items[:-1]):
+        if item["orig"] == "密" and items[index + 1]["orig"].startswith("やか"):
+            item["hira"] = "ひそ"
     return [{"text": item["orig"], "ruby": item["hira"] if re.search(r"[\u3400-\u9fff々]", item["orig"]) else ""}
-            for item in kakasi().convert(text) if item["orig"]]
+            for item in items if item["orig"]]
 
 
 def replace_lyrics(project, text):

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   Alert,
   Button,
@@ -39,6 +39,7 @@ import {
 import { api, downloadSubtitles, post } from "./api";
 import {
   activeCues,
+  alignmentHighlight,
   cueText,
   editCue,
   formatTime,
@@ -56,7 +57,7 @@ import {
 import type { Asset, Cue, Job, LyricRole, Project, Settings, Word } from "./types";
 import Player from "./Player";
 import { lyricCandidates, normalizeLyricSongTitle, referenceLyrics, visibleLyricLength, wrapLyrics, type LyricCandidate, type LyricSearchResult } from "./lyricSearch";
-import { timelineScrollLeft, timelineTickStep } from "./timelineView";
+import { lyricTimelineRows, timelineFollowScrollLeft, timelineScrollLeft, timelineTickStep } from "./timelineView";
 import { activeEditorJob } from "./jobs";
 import "./lyrics.css";
 import DraftRecovery from "./DraftRecovery";
@@ -122,14 +123,17 @@ export default function Editor({
   const [offset, setOffset] = useState(0.1);
   const [shiftScope, setShiftScope] = useState("selected");
   const [timelineZoom, setTimelineZoom] = useState(initialContext.current.zoom || 1);
+  const [expandedTimelineRoles, setExpandedTimelineRoles] = useState<string[]>([]);
   const file = useRef<HTMLInputElement>(null);
   const timelineScroll = useRef<HTMLDivElement>(null);
+  const timelineFollowPausedUntil = useRef(0);
   const editorGrid = useRef<HTMLFieldSetElement>(null);
   const [previewHeight, setPreviewHeight] = useState(0);
   const undoStack = useRef<Project[]>([]);
   const redoStack = useRef<Project[]>([]);
   const loadedSingerJob = useRef<string | null>(null);
   const cue = project?.cues[selected];
+  const timelineRows = useMemo(() => project ? lyricTimelineRows(project, expandedTimelineRoles) : [], [project, expandedTimelineRoles]);
   const activeJob = activeEditorJob(jobs, asset.id);
   const locked = !!busy || !!activeJob;
   const aligning = busy === "align" || activeJob?.operation === "align";
@@ -143,6 +147,7 @@ export default function Editor({
   const focusTimelineAt = (position: number) => {
     const view = timelineScroll.current;
     if (!view || !project) return;
+    timelineFollowPausedUntil.current = 0;
     view.scrollLeft = timelineScrollLeft(project.duration, position, view.clientWidth, view.scrollWidth);
   };
   const focusTimeline = () => focusTimelineAt(time);
@@ -150,6 +155,11 @@ export default function Editor({
     const frame = window.requestAnimationFrame(focusTimeline);
     return () => window.cancelAnimationFrame(frame);
   }, [timelineZoom, project?.duration, asset.id]);
+  useEffect(() => {
+    const view = timelineScroll.current;
+    if (!view || !project || Date.now() < timelineFollowPausedUntil.current) return;
+    view.scrollLeft = timelineFollowScrollLeft(project.duration, time, view.clientWidth, view.scrollWidth, view.scrollLeft);
+  }, [time, timelineZoom, project?.duration, asset.id]);
 
   useEffect(() => {
     void api<{ families: string[] }>("/fonts").then(result => setFonts(result.families)).catch(() => setFonts([]));
@@ -193,6 +203,7 @@ export default function Editor({
       if (reference?.sources) setSources(reference.sources);
       const defaultSong = normalizeLyricSongTitle(asset.title);
       setSong(current => !current.trim() || current === asset.title || current === defaultSong ? reference?.song || defaultSong : current);
+      if (reference?.artist) setArtist(reference.artist);
       if (value.lyrics_search) {
         setImportOpen(true);
         setSearchResult({ text: "", status: (value.lyrics_search as { status: string }).status,
@@ -458,8 +469,6 @@ export default function Editor({
   const current = activeCues(project.cues, time - settings.lyric_offset);
   const timelineDuration = Math.max(1, project.duration);
   const tickStep = timelineTickStep(timelineDuration, timelineZoom);
-  const timelineRoles = (["male", "female", "duet", "lead"] as LyricRole[])
-    .filter(role => project.cues.some(item => (item.role || "lead") === role));
   const style = project.subtitle_style || {
     mode: "static" as const,
     layout: "ktv" as const,
@@ -572,7 +581,7 @@ export default function Editor({
         }}>{lyricsSearchIssue.status === "error" ? "重试搜索" : "查找歌词"}</Button>
       </Alert>}
       {provisional > 0 && <Alert severity="warning" sx={{ mb: 2 }}>
-        {provisional} 行歌词仍使用占位时间，播放和导出前请运行“音频对齐”并试听核对。
+        {provisional} 行歌词未匹配到可靠音频，已在歌词列表和总览中描边标记；请试听核对并重新对齐这些行。
       </Alert>}
       <fieldset className="editor-grid" disabled={locked} ref={editorGrid}
         style={{ "--editor-preview-height": previewHeight ? `${previewHeight}px` : undefined } as CSSProperties}>
@@ -1076,7 +1085,7 @@ export default function Editor({
             {project.cues.map((item, index) => (filter === "all" || (filter === "uncertain" ? ["时间待打点", "对齐待试听", "逐字待校"].includes(timingWarning(item)) || item.role_source === "auto" && (item.role === "lead" || project.singer_mode === "voices" && !item.singer_id) : (item.role || "lead") === filter)) && (
               <div
                 key={index}
-                className={`cue-row ${index === selected ? "selected" : ""} ${current.includes(item) ? "current" : ""}`}
+                className={`cue-row ${index === selected ? "selected" : ""} ${current.includes(item) ? "current" : ""} ${alignmentHighlight(item) ? `alignment-${alignmentHighlight(item)}` : ""}`}
                 style={{ "--cue-color": singerTimelineColor(item, project) } as CSSProperties}
               >
                 <button className="cue-content" onClick={() => select(index)}>
@@ -1086,7 +1095,7 @@ export default function Editor({
                   </span>
                   <span>{item.role && item.role !== "lead" ? `${singerLabel(item, project)} · ` : ""}{cueText(item)}</span>
                   {item.role_source === "auto" && (item.role === "lead" || project.singer_mode === "voices" && !item.singer_id) && <span className="cue-word-mark">演唱者待辨认</span>}
-                  {timingWarning(item) && <span className="cue-word-mark">{timingWarning(item)}</span>}
+                  {timingWarning(item) && <span className="cue-word-mark">{alignmentHighlight(item) === "unmatched" ? "未匹配音频 · " : ""}{timingWarning(item)}</span>}
                   {item.words?.length ? (
                     <span className="cue-word-mark">{item.word_timing_source === "manual" ? "手工逐词时间" : "逐字时间已就绪"}</span>
                   ) : null}
@@ -1131,26 +1140,38 @@ export default function Editor({
             <Tooltip title="将当前播放位置移到时间轴中央"><IconButton size="small" aria-label="定位当前播放头" onClick={focusTimeline}><MyLocationRounded fontSize="small" /></IconButton></Tooltip>
             </div>
           </div>
-          <div className="lyric-timeline-layout">
-            <div className="lyric-timeline-labels" aria-hidden="true">
+          <div className={`lyric-timeline-layout${timelineRows.some(row => row.childCount) ? " has-singers" : ""}`}>
+            <div className="lyric-timeline-labels">
               <span className="lyric-timeline-label-heading">角色</span>
-              {timelineRoles.map(role => <div key={role} className="lyric-timeline-label">
-                <i style={{ background: project.role_colors?.[role] || roleColors[role] || "#B8CCD4" }} />{roleLabels[role]}
-              </div>)}
+              {timelineRows.map(row => {
+                const sample = project.cues[row.cueIndices[0]];
+                const swatch = row.child ? singerTimelineColor(sample, project)
+                  : project.role_colors?.[row.role] || roleColors[row.role] || "#B8CCD4";
+                const label = <><i style={{ background: swatch }} /><span className="lyric-timeline-label-name">{row.label}</span></>;
+                return row.childCount ? <button key={row.id} type="button" className="lyric-timeline-label lyric-timeline-label-toggle"
+                  aria-label={`${row.label}演唱者总览`} aria-expanded={expandedTimelineRoles.includes(row.role)}
+                  onClick={() => setExpandedTimelineRoles(previous => previous.includes(row.role) ? previous.filter(role => role !== row.role) : [...previous, row.role])}>
+                  {label}<span className="lyric-timeline-label-count">{row.childCount}</span><span className="lyric-timeline-chevron" aria-hidden="true">{expandedTimelineRoles.includes(row.role) ? "▾" : "▸"}</span>
+                </button> : <div key={row.id} className={`lyric-timeline-label${row.child ? " child" : ""}`} title={row.label}>{label}</div>;
+              })}
             </div>
-          <div className="lyric-timeline-scroll" ref={timelineScroll} aria-label="可横向滚动的歌词角色时间总览">
-            <div className="lyric-timeline" style={{ width: `${timelineZoom * 100}%`, height: 34 + Math.max(1, timelineRoles.length) * 42 }}>
-              {timelineRoles.map((role, index) => <div key={role} className="lyric-timeline-lane" style={{ top: 34 + index * 42 }} />)}
+          <div className="lyric-timeline-scroll" ref={timelineScroll} aria-label="可横向滚动的歌词角色时间总览"
+            onWheel={() => { timelineFollowPausedUntil.current = Date.now() + 3000; }}
+            onPointerDown={() => { timelineFollowPausedUntil.current = Date.now() + 3000; }}>
+            <div className="lyric-timeline" style={{ width: `${timelineZoom * 100}%`, height: 34 + Math.max(1, timelineRows.length) * 42 }}>
+              {timelineRows.map((row, index) => <div key={row.id} className="lyric-timeline-lane" style={{ top: 34 + index * 42 }} />)}
               {Array.from({ length: Math.floor(timelineDuration / tickStep) + 1 }, (_, index) => index * tickStep).map(tick =>
                 <div key={tick} className="lyric-timeline-tick" style={{ left: `${tick / timelineDuration * 100}%` }}><span>{formatTime(tick)}</span></div>)}
-              {project.cues.map((item, index) => <Tooltip key={index} arrow title={`${singerLabel(item, project)} · ${formatTime(item.start)} — ${formatTime(item.end)} · ${cueText(item)}`}>
-                <button className={`lyric-timeline-segment${current.includes(item) ? " playing" : ""}`}
-                  aria-label={`第 ${index + 1} 行 ${singerLabel(item, project)} ${cueText(item)}`}
+              {timelineRows.flatMap((row, lane) => row.cueIndices.map(index => {
+                const item = project.cues[index];
+                return <Tooltip key={`${row.id}-${index}`} arrow title={`${alignmentHighlight(item) === "unmatched" ? "未匹配音频 · " : alignmentHighlight(item) === "uncertain" ? "对齐待试听 · " : ""}${singerLabel(item, project)} · ${formatTime(item.start)} — ${formatTime(item.end)} · ${cueText(item)}`}>
+                <button className={`lyric-timeline-segment${current.includes(item) ? " playing" : ""}${alignmentHighlight(item) ? ` alignment-${alignmentHighlight(item)}` : ""}`}
+                  aria-label={`${alignmentHighlight(item) === "unmatched" ? "未匹配音频 · " : ""}${row.label} · 第 ${index + 1} 行 ${singerLabel(item, project)} ${cueText(item)}`}
                   aria-pressed={index === selected} onClick={() => select(index)}
-                  style={{ left: `${item.start / timelineDuration * 100}%`, width: `${(item.end - item.start) / timelineDuration * 100}%`, top: 40 + timelineRoles.indexOf(item.role || "lead") * 42, "--cue-color": singerTimelineColor(item, project) } as CSSProperties}>
+                  style={{ left: `${item.start / timelineDuration * 100}%`, width: `${(item.end - item.start) / timelineDuration * 100}%`, top: 40 + lane * 42, "--cue-color": singerTimelineColor(item, project) } as CSSProperties}>
                   <span className="lyric-timeline-segment-text">{cueText(item)}</span>
                 </button>
-              </Tooltip>)}
+              </Tooltip>;}))}
               <div className="lyric-timeline-cursor" style={{ left: `${time / timelineDuration * 100}%` }} />
             </div>
           </div>

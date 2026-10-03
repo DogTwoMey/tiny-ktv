@@ -10,7 +10,7 @@ React + Material UI 客户端运行于电脑、平板和手机的现代浏览器
 
 ## 启动与安装
 
-Windows 10/11 x64 与 macOS 14+ Apple Silicon 可使用各自的 **core-worker 核心便携包**：完整解压后，Windows 运行 `start.cmd`，macOS 在包目录运行 `sh start.sh`。包内附带 Python 3.12、核心 Python 依赖、FFmpeg、界面和 .NET 桥接组件；模型与 AI 处理依赖单独准备。详见 [工作室手册](STUDIO.md)。
+Windows 10/11 x64 与 macOS 14+ Apple Silicon 可使用各自的 **runtime-worker 完整运行包**：完整解压后，Windows 运行 `start.cmd`，macOS 在包目录运行 `sh start.sh`。包内附带 Python 3.12、核心与 AI Python 依赖、FFmpeg、界面和 .NET 桥接组件；模型权重通过模型管理界面另行准备。详见 [工作室手册](STUDIO.md)。
 
 源码全新安装需要 Git、uv、.NET 10 SDK 和 Node.js 22.12+。Windows 运行 `setup.ps1`，随后双击 `start.cmd`；macOS / Linux 运行 `sh setup.sh`、`sh start.sh`。这些 setup 入口安装完整 AI 环境。
 

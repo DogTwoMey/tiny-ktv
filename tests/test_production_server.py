@@ -2,6 +2,7 @@
 import io
 import json
 import shutil
+import time
 import zipfile
 
 import av
@@ -41,10 +42,19 @@ def studio_client(tmp_path):
 
 def finish(studio, response):
     assert response.status_code == 202, response.text
-    studio.executor.submit(lambda: None).result(timeout=30)
-    result = studio.get("job", response.json()["id"])
+    result = wait_job(studio, response.json()["id"], 30)
     assert result["status"] in ("completed", "review"), result
     return studio.get("asset", result["asset_id"])
+
+
+def wait_job(studio, identifier, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = studio.get("job", identifier)
+        if job["status"] not in ("queued", "running"):
+            return job
+        time.sleep(.01)
+    raise AssertionError(f"Job {identifier} did not finish within {timeout}s")
 
 
 def test_scoped_output_clock_media_rebinding_and_revocation(studio_client, monkeypatch):
@@ -146,8 +156,7 @@ def test_bundle_traversal_is_rejected_without_partial_library_asset(studio_clien
         archive.writestr("project.json", json.dumps(project))
         archive.writestr("../outside.wav", b"private")
     response = client.post("/api/assets/import", json={"path": str(attack)})
-    studio.executor.submit(lambda: None).result(timeout=10)
-    assert studio.get("job", response.json()["id"])["status"] == "failed"
+    assert wait_job(studio, response.json()["id"])["status"] == "failed"
     assert len(studio.records("asset")) == 1
     assert not (studio.output / "outside.wav").exists()
     assert not list(studio.output.glob(".import-*"))
@@ -159,7 +168,7 @@ def test_retry_uses_durable_validated_descriptor_and_waveform_is_bounded(studio_
         raise ValueError("Synthetic processing failure")
     job = studio.submit("Retry mix", fail, recipe={"operation": "preview_mix", "asset_id": identifier,
                                                   "mix": {"quality": "standard"}, "start": 0})
-    studio.executor.submit(lambda: None).result(timeout=10)
+    wait_job(studio, job["id"])
     assert studio.get("job", job["id"])["retryable"]
     result = finish(studio, client.post(f"/api/jobs/{job['id']}/retry"))
     assert result["kind"] == "audio"

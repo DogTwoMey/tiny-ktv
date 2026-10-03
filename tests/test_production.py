@@ -197,7 +197,7 @@ def test_studio_production_retimes_duet_lyrics_and_twelve_second_media_once(tmp_
         asset = studio.register(path)
         job = studio.produce(asset["id"], {"format": "video", "burn_subtitles": True,
                                            "mix": {"key": 4, "tempo": .75, "sample_rate": 48000}})
-        studio.executor.submit(lambda: None).result(timeout=60)
+        studio.futures[job["id"]][0].result(timeout=60)
         final = studio.get("job", job["id"])
         assert final["status"] == "completed", final
         output = studio.get("asset", final["asset_id"])["path"]

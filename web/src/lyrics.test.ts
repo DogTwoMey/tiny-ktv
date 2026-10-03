@@ -12,6 +12,7 @@ import {
   replaceCue,
   singerTimelineColor,
   timingWarning,
+  alignmentHighlight,
   alignedReferenceCues,
   lyricCoverage,
   lyricHighlightColor,
@@ -140,5 +141,8 @@ describe("lyric playback and edits", () => {
   it("distinguishes provisional line timing from missing character alignment", () => {
     expect(timingWarning({ ...cue, alignment: { estimated: true } })).toBe("时间待打点");
     expect(timingWarning({ ...cue, words: undefined, alignment: { word_detail: "unavailable" } })).toBe("逐字待校");
+    expect(alignmentHighlight({ ...cue, alignment: { estimated: true, uncertain: true } })).toBe("unmatched");
+    expect(alignmentHighlight({ ...cue, alignment: { uncertain: true } })).toBe("uncertain");
+    expect(alignmentHighlight(cue)).toBe("");
   });
 });

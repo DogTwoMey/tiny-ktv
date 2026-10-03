@@ -136,6 +136,12 @@ export function timingWarning(cue: Cue) {
     : alignment?.word_detail === "unavailable" ? "逐字待校" : !cue.words?.length ? "行级时间" : "";
 }
 
+// Expose one acoustic review state to the lyric list and overview.
+export function alignmentHighlight(cue: Cue): "unmatched" | "uncertain" | "" {
+  const alignment = cue.alignment as { estimated?: boolean; uncertain?: boolean } | undefined;
+  return alignment?.estimated ? "unmatched" : alignment?.uncertain ? "uncertain" : "";
+}
+
 // Reorder a changed singer cue without changing other rows or losing selection.
 export function replaceCue(project: Project, index: number, updated: Cue) {
   const cues = project.cues.map((cue, i) => i === index ? updated : cue).sort((a, b) => a.start - b.start);

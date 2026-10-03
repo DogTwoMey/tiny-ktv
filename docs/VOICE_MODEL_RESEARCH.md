@@ -105,7 +105,11 @@ USEF 又完成一次固定 300 步的参考对齐适配：只更新 `att` 的 82
 
 USEF 的末个 GridNet 分离块与输出层随后完成 1200 步适配，共更新 2,596,559 参数，244 项其他状态逐位冻结。按原规则选中第 1200 步，七／六源 SI-SDRi 为 **−0.224／+0.989 dB**，改善数 **0/7、4/6**；四个检查点共 256 条输出和 768 项评分已独立复核。提瓦特独唱重建改善，但七源输出仍高度相似，未达到分轨门槛。另对训练池中的固定全员混音比较原始和终点权重，作为训练内诊断；它不改变验证选择，也不证明独立泛化。[分离模块适配与试听](D:/bili-ktv/.work/multisong-voices/usef-separator-adaptation/README.md)。
 
-新纳入 **QuarkAudio-UniSE**：官方提供 WavLM 条件特征、Llama 自回归预测和 BiCodec 解码的参考音频提取实现。四个必要权重及配置共 14 个文件、约 3.18 GB，均已固定版本并完成大小／SHA-256 校验。本机 Transformers 4.57.6 与其私有接口不匹配，已在独立目录准备 4.48.3 等依赖，原始 LLM 的微型 CPU 前向、生成及缓存一致性测试通过；主环境包版本保持不变。另以受限加载器和虚拟张量检查主权重的 343 项 `dnn` 状态结构，尚未核验完整架构匹配或运行真实音频。[资产、兼容性与检查证据](D:/bili-ktv/.work/multisong-voices/candidate-refresh/README.md)。它是语音训练的生成式模型，尚无本项目歌声分离成绩；原曲音高、时序和内容保真仍须实测。
+**QuarkAudio-UniSE** 于 2026-09-29 完成真实 CUDA 推理：固定版本的 WavLM、Llama 自回归模型和 BiCodec 使用隔离 Transformers 4.48.3 环境运行，主模型 343 项状态完整匹配，编解码器的确定性缓存量和整数计数器兼容处理另行记录。两曲共完成 6 条独唱／双声部控制、13 条全角色混合输出和 2 条独唱编解码对照，均为两秒验证素材。七／六角色平均 SI-SDRi 为 **−34.005／−47.058 dB**，改善目标为 **0/7、0/6**；未达到当前波形保真要求。生成式编解码本身也改变波形，不能用此分数单独推断身份、音高或歌词正确率；尚未通过听感验收，也未据此更换默认模型。[实测、复现命令与逐角色试听](D:/bili-ktv/.work/multisong-voices/quark-inference/README.md)；[固定资产与依赖准备记录](D:/bili-ktv/.work/multisong-voices/candidate-refresh/README.md)。
+
+补充的 [同源声纹与音高诊断](D:/bili-ktv/.work/multisong-voices/quark-inference/diagnostics-01/README.md) 复用 Quark 与 USEF 输出，统一带宽并加入干净查询、原混音和编解码对照。Quark 七／六角色的 pYIN 音高轨迹一致率为 24.34%／12.88%；独唱与编解码控制保留更多声线和旋律信息，不能仅以原始 SI-SDR 解释全部失真。CAM++／ERes2NetV2 对《布虎记》干净查询均仅命中 3/6，当前短参考声纹诊断不足以单独验收身份。两秒人工混合的数值诊断尚不能证明整曲歌词、角色内容或重叠演唱正确。
+
+Quark 的 [嘉明连续上下文控制](D:/bili-ktv/.work/multisong-voices/quark-inference/context-02/README.md) 又比较了同一两秒查询的循环、静音补齐和自然五秒上下文。六条 CUDA 输出的前缀评分没有跨指标一致改善，尚无依据将补齐方式调整推广为七角色分离优化。实验同时记录了 BiCodec 五秒输入直接重建为 4.98 秒的帧长度约束，保留实际输出长度。
 
 ## MedleyVox 复现与许可
 

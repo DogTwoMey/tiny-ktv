@@ -4,7 +4,7 @@
 
 ## 选择运行包
 
-普通用户优先选对应系统和架构的 `core-worker` 核心便携包：Windows x64 或 macOS Apple Silicon。包内包含 Python、核心依赖、FFmpeg、界面和桥接；模型权重及 AI 环境按用途另行准备。`source-worker` 面向有 uv / Python 环境的用户，`install-core` 与 `install-ai` 的区别见[工作室手册](../STUDIO.md#核心与-ai-依赖)。完整 Windows 分离运行包沿用 `build-release.ps1` 流程，具体内容以该包清单为准。
+普通用户选对应系统的 `runtime-worker` 完整运行包：Windows x64 或 macOS 14+ Apple Silicon。包内包含 Python、Web / 音频核心依赖、分离 / 识别 / 对齐运行库、FFmpeg、界面和自包含 .NET 桥接；模型权重通过设置主动准备。研究和声识别器沿用独立模型环境，见[模型分发](MODEL_DISTRIBUTION.md)。Android 来宾应用使用同一个 APK 连接两种主机，使用方式见[Android 手册](../android/README.md)。
 
 下载前核对版本、目标架构、稳定 / 预览标识和对应验证记录。使用归档旁的 SHA-256 校验文件；分卷包必须下载同一次发布的全部分卷并使用随包 `Extract-BiliKTV.ps1`。脚本拒绝已有目标目录，缺分卷或摘要不符时保留旧安装，重新取得正确文件。SHA-256 用于完整性检查，发布者身份另由签名及可信分发渠道证明。
 
