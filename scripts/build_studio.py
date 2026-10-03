@@ -4,6 +4,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
+import io
 import os
 from pathlib import Path
 import platform
@@ -14,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import tarfile
+from urllib.request import Request, urlopen
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,6 +222,39 @@ def add_core_runtime(bundle, python, site, rid, *, full_runtime=False):
     (bundle / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
+def add_mac_samplerate(bundle):
+    digest = "3c6892acfead8a6b32ede92a5f1eb1d4a4dc8a75e6c295b469875d50ec05e019"
+    with urlopen("https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/libsamplerate:pull", timeout=60) as response:
+        token = json.load(response)["token"]
+    request = Request("https://ghcr.io/v2/homebrew/core/libsamplerate/blobs/sha256:" + digest,
+                      headers={"Authorization": "Bearer " + token})
+    with urlopen(request, timeout=120) as response:
+        bottle = response.read()
+    if hashlib.sha256(bottle).hexdigest() != digest:
+        raise ValueError("macOS libsamplerate checksum mismatch")
+    with tarfile.open(fileobj=io.BytesIO(bottle), mode="r:gz") as archive:
+        library = archive.extractfile("libsamplerate/0.2.2/lib/libsamplerate.0.2.2.dylib").read()
+        license_text = archive.extractfile("libsamplerate/0.2.2/COPYING").read()
+    if library[:8] != bytes.fromhex("cffaedfe0c000001"):
+        raise ValueError("macOS libsamplerate must be ARM64")
+    package = Path(bundle) / "runtime/python/lib/python3.12/site-packages/samplerate"
+    (package / "_samplerate_data/libsamplerate.dylib").write_bytes(library)
+    loader = package / "lowlevel.py"
+    original = loader.read_text(encoding="utf-8")
+    needle = "lib_filename = _find_library('samplerate')"
+    if needle not in original:
+        raise ValueError("Unexpected samplerate loader")
+    loader.write_text(original.replace(needle, "lib_filename = _os.path.join(_os.path.dirname(__file__), '_samplerate_data', 'libsamplerate.dylib')"), encoding="utf-8")
+    license_path = Path(bundle) / "licenses/libsamplerate/COPYING"
+    license_path.parent.mkdir(parents=True, exist_ok=True)
+    license_path.write_bytes(license_text)
+    manifest_path = Path(bundle) / "bundle.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["native_dependencies"] = {"libsamplerate": {"version": "0.2.2", "bottle_sha256": digest,
+        "library_sha256": hashlib.sha256(library).hexdigest(), "architecture": "arm64"}}
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
 def build(rid, output_dir, root=ROOT, *, core_runtime=False, full_runtime=False):
     """Build fresh assets and publish one ZIP without replacing existing outputs."""
     root, output = Path(root).resolve(), Path(output_dir).resolve()
@@ -275,6 +311,8 @@ def build(rid, output_dir, root=ROOT, *, core_runtime=False, full_runtime=False)
                            cwd=root, env=environment, check=True)
             add_core_runtime(bundle, managed / CORE_PYTHONS[rid], site, rid, full_runtime=full_runtime)
             if full_runtime:
+                if rid == "osx-arm64":
+                    add_mac_samplerate(bundle)
                 runtime = bundle / "runtime/python"
                 if rid == "win-x64":
                     copy_file(root / "packaging/requirements.lock", bundle / "release-requirements.lock")

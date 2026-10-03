@@ -16,12 +16,15 @@ def main():
     import onnxruntime as ort
     import onnx
     import soundfile as sf
+    import samplerate
     from biliktv.runtime import Bridge, ffmpeg_path
 
     for name in ("fastapi", "uvicorn", "av", "librosa", "diffq", "audio_separator.separator",
                  "whisper", "stable_whisper", "transformers", "pykakasi", "keyring"):
         module = importlib.import_module(name)
         assert Path(module.__file__).resolve().is_relative_to(ROOT), (name, module.__file__)
+    assert Path(samplerate.lowlevel.lib_filename).resolve().is_relative_to(ROOT)
+    assert samplerate.resample(np.zeros(64, dtype=np.float32), .5).shape == (32,)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     tensor = torch.arange(8, dtype=torch.float32, device=device).reshape(1, -1)
     assert torch.equal(tensor * 2, tensor + tensor)
@@ -49,7 +52,7 @@ def main():
         bridge.close()
     assert not (ROOT / ".models").exists()
     result = {"ok": True, "device": device, "torch": torch.__version__, "torchaudio": torchaudio.__version__,
-              "onnxruntime": ort.__version__, "models_included": False}
+              "onnxruntime": ort.__version__, "models_included": False, "samplerate_resample": True}
     (ROOT / "runtime-verification.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result))
 
