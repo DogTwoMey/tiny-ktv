@@ -4,6 +4,7 @@ import { api, downloadUrl, mediaUrl, post } from "./api";
 import type { Asset, Job, Project, Settings, StudioState } from "./types";
 import Player from "./Player";
 import DraftRecovery from "./DraftRecovery";
+import type { Preflight } from "./capabilities";
 import { draftKey, draftMatches, readLocal, songContext, writeLocal, type EditActions, type LocalDraft } from "./workspace";
 
 interface Mix {
@@ -17,9 +18,9 @@ interface ProductionInfo {
   mix_defaults: Mix; quality: { rubberband: boolean }; can_separate: boolean;
   inference?: { device: string; stages?: { model: string; backend: string }[] };
 }
-interface Props { asset: Asset; settings: Settings; onJob: (job: Job) => void; onDirty: (dirty: boolean) => void; onBack: () => void; jobs: Job[]; onActions?: (actions: EditActions) => void }
+interface Props { asset: Asset; settings: Settings; onJob: (job: Job) => void; onDirty: (dirty: boolean) => void; onBack: () => void; jobs: Job[]; onActions?: (actions: EditActions) => void; preflight?: Preflight }
 
-export default function Production({ asset, settings, onJob, onDirty, onBack, jobs, onActions }: Props) {
+export default function Production({ asset, settings, onJob, onDirty, onBack, jobs, onActions, preflight }: Props) {
   const [project, setProject] = useState<Project>();
   const [info, setInfo] = useState<ProductionInfo>();
   const [mix, setMix] = useState<Mix>();
@@ -138,7 +139,7 @@ export default function Production({ asset, settings, onJob, onDirty, onBack, jo
     {dirty.current && <Typography role="status">{draftStored ? "未提交 · 已存本机草稿" : "未保存 · 本机草稿暂不可用"}</Typography>}
     {!Object.keys(mix.gains).length && <Alert severity="info">请启用至少一条音轨，再保存或导出混音。</Alert>}
     {activeJob && <Alert severity="info">{activeJob.stage} · 可在任务面板查看进度与取消。</Alert>}
-    {outputJob && <Alert severity={outputJob.status === "failed" ? "error" : "info"} sx={{ mb: 2 }}>{outputJob.error || outputJob.stage}{outputJob.status === "completed" && outputJob.asset_id && <Button component="a" href={downloadUrl(outputJob.asset_id)} download>下载本次输出</Button>}</Alert>}
+    {outputJob && <Alert severity={outputJob.status === "failed" ? "error" : "info"} sx={{ mb: 2 }}>{outputJob.error || outputJob.stage}{outputJob.status === "completed" && outputJob.asset_id && <Button component="a" href={downloadUrl(outputJob.asset_id)} download>{exportJob ? "下载本次输出" : "下载最近输出"}</Button>}</Alert>}
     {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>{error}</Alert>}
     {message && <Alert severity="success" sx={{ mb: 2 }}>{message}</Alert>}
     <fieldset disabled={!!busy} className="production-grid">
@@ -148,12 +149,12 @@ export default function Production({ asset, settings, onJob, onDirty, onBack, jo
           <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1, my: 2 }}>{presets.map((preset) => <Button key={preset.label} size="small" disabled={Object.keys(preset.gains).some((id) => !available.has(id))} onClick={() => update({ gains: preset.gains as Record<string, number> })}>{preset.label}</Button>)}</Stack>
           <Typography variant="body2" color="text.secondary">上方音轨混音台直接调整当前配方。轨道增益、静音、独奏与角色音量用于保存和导出；播放器总音量属于监听控制。原曲音轨实时试听，半音与速度处理由下方试听生成。</Typography>
           {!!(Object.keys(mix.singer_gains || {}).length || mix.singer_solo?.length) && <Alert severity="info" sx={{ mt: 2 }} action={<Button size="small" onClick={() => update({ singer_gains: {}, singer_solo: [] })}>重置角色音量</Button>}>配方已包含角色片段音量与独奏设置，将按歌词时间应用于男女声轨。</Alert>}
-          <Stack direction="row" sx={{ gap: 1, mt: 2, alignItems: "center" }}><Button variant="contained" disabled={!!previewJob || !Object.keys(mix.gains).length} onClick={() => void run("preview", async () => { previewVersion.current = mixVersion.current; const job = await post<Job>(`/assets/${asset.id}/preview-mix`, { revision: project.revision, mix: currentMix(), start: Math.min(time, project.duration - .1) }); setPreviewJob(job.id); setPreviewAsset(""); onJob(job); })}>{previewJob ? "正在制作试听…" : `从 ${time.toFixed(1)} 秒试听原曲 20 秒`}</Button></Stack>
+          <Stack direction="row" sx={{ gap: 1, mt: 2, alignItems: "center" }}><Button variant="contained" disabled={!!previewJob || !Object.keys(mix.gains).length} onClick={() => void run("preview", async () => { if (preflight && !await preflight([{ id: "produce" }])) return; previewVersion.current = mixVersion.current; const job = await post<Job>(`/assets/${asset.id}/preview-mix`, { revision: project.revision, mix: currentMix(), start: Math.min(time, project.duration - .1) }); setPreviewJob(job.id); setPreviewAsset(""); onJob(job); })}>{previewJob ? "正在制作试听…" : `从 ${time.toFixed(1)} 秒试听原曲 20 秒`}</Button></Stack>
           {previewAsset && <audio className="mix-preview-audio" aria-label={`处理后试听 · ${mix.key} 半音 · ${mix.tempo} 倍速`} controls src={mediaUrl(previewAsset)} />}
         </div>
         <details className="panel production-panel"><summary>分离模型与外部声部</summary>
           <Typography variant="body2" sx={{ my: 2 }}>增强模式使用更多重叠和去噪，耗时更长。分离结果需要试听；合唱与相近音色可能串音。重新分离保留原工程媒体。</Typography>
-          <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}><TextField select label="提取声部" size="small" value={mode} onChange={(e) => setMode(e.target.value)}><MenuItem value="all">伴奏与人声</MenuItem><MenuItem value="male">男声、女声 · 默认保留女声</MenuItem><MenuItem value="female">男声、女声 · 默认保留男声</MenuItem></TextField><TextField select label="分离质量" size="small" value={quality} onChange={(e) => setQuality(e.target.value)}><MenuItem value="standard">标准</MenuItem><MenuItem value="quality">增强</MenuItem></TextField><Button disabled={!info.can_separate} onClick={() => void run("separate", async () => { if (dirty.current) await save(); onJob(await post<Job>(`/assets/${asset.id}/separate`, { mode, quality })); setMessage("分离已加入任务，完成后在草稿安全时原地更新音轨。"); })}>重新分离</Button></Stack>
+          <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}><TextField select label="提取声部" size="small" value={mode} onChange={(e) => setMode(e.target.value)}><MenuItem value="all">伴奏与人声</MenuItem><MenuItem value="male">男声、女声 · 默认保留女声</MenuItem><MenuItem value="female">男声、女声 · 默认保留男声</MenuItem></TextField><TextField select label="分离质量" size="small" value={quality} onChange={(e) => setQuality(e.target.value)}><MenuItem value="standard">标准</MenuItem><MenuItem value="quality">增强</MenuItem></TextField><Button disabled={!info.can_separate} onClick={() => void run("separate", async () => { if (preflight && !await preflight([{ id: "separate", model_id: mode === "all" ? "vocal" : "gender" }])) return; if (dirty.current) await save(); onJob(await post<Job>(`/assets/${asset.id}/separate`, { mode, quality })); setMessage("分离已加入任务，完成后在草稿安全时原地更新音轨。"); })}>重新分离</Button></Stack>
           {!info.can_separate && <Typography variant="body2" sx={{ mt: 1 }}>这个工程没有保存原始音轨。可以重新导入源素材制作，或添加已有声部。</Typography>}
           {info.inference && <Typography variant="caption">最近处理设备：{info.inference.device} · {info.inference.stages?.map((stage) => stage.backend).join(" / ")}</Typography>}
           <Stack direction="row" sx={{ gap: 1, mt: 3, alignItems: "center" }}><TextField select size="small" label="外部声部" value={stemName} onChange={(e) => setStemName(e.target.value)}>{[["harmony", "和声"], ["drums", "鼓"], ["bass", "贝司"], ["guitar", "吉他"], ["keys", "键盘"], ["other", "其他乐器"]].map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}</TextField><Button onClick={() => file.current?.click()}>导入音轨</Button></Stack>
@@ -176,7 +177,7 @@ export default function Production({ asset, settings, onJob, onDirty, onBack, jo
       </div><TextField sx={{ mt: 2 }} fullWidth multiline minRows={3} label="段落标记（秒数 名称）" placeholder="0 前奏\n32.5 副歌" value={markers} onChange={(e) => { setMarkers(e.target.value); markDirty(true); }} /><Button size="small" onClick={() => { setMarkers(`${markers}${markers ? "\n" : ""}${time.toFixed(2)} 新段落`); markDirty(true); }}>在播放位置添加段落</Button><Typography variant="caption" component="p" color="text.secondary">歌曲结构使用已保存的拍点与小节重音，人工校正需先确认应用。固定 BPM 使用上方设置。DAW 包独立导出节拍轨，并保留原曲与变速后的拍点、小节秒数。</Typography></div>
       <div className="panel production-panel"><Typography variant="h6">输出资源</Typography><TextField select fullWidth sx={{ my: 2 }} label="用途" value={format} onChange={(e) => setFormat(e.target.value)}><MenuItem value="video">KTV / 投屏 MP4</MenuItem><MenuItem value="audio">无损混音 WAV · 24 bit</MenuItem><MenuItem value="stems">DAW 分轨包 · WAV / 标记 / 配方</MenuItem><MenuItem value="project">完整可携带工程 ZIP</MenuItem></TextField>
         {format === "video" && <FormControlLabel label="烧录当前歌词" control={<Checkbox checked={burn} onChange={(_, checked) => setBurn(checked)} />} />}
-        <Button variant="contained" fullWidth disabled={!!activeJob || format !== "project" && !Object.keys(mix.gains).length} onClick={() => void run("export", async () => { const snapshot = currentMix(); const saved = await save(); const job = await post<Job>(`/assets/${asset.id}/produce`, { revision: saved.revision, format, mix: snapshot, burn_subtitles: format === "video" && burn }); setExportJob(job.id); onJob(job); setMessage("已保存有效配方，输出完成后可在这里下载。"); })}>保存并导出</Button>
+        <Button variant="contained" fullWidth disabled={!!activeJob || format !== "project" && !Object.keys(mix.gains).length} onClick={() => void run("export", async () => { if (preflight && !await preflight([{ id: format === "project" ? "export" : "produce" }])) return; const snapshot = currentMix(); const saved = await save(); const job = await post<Job>(`/assets/${asset.id}/produce`, { revision: saved.revision, format, mix: snapshot, burn_subtitles: format === "video" && burn }); setExportJob(job.id); onJob(job); setMessage("已保存有效配方，输出完成后可在这里下载。"); })}>保存并导出</Button>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>DAW 包的各轨具有相同起点、长度与采样率，附带配方说明。请在宿主中从零秒导入；原始分轨与导出配方均保留。</Typography>
       </div></div>
     </fieldset>

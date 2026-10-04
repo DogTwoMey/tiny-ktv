@@ -64,6 +64,8 @@ import {
 import PartyStage from "./PartyStage";
 import { newRequestId, type SingingQueue } from "./party";
 import { visibleJobs } from "./jobs";
+import RuntimePanel from "./RuntimePanel";
+import { blockerLabels, operationBlockers, type Blocker, type Operation, type OperationRequest, type Preflight } from "./capabilities";
 const Editor = lazy(() => import("./Editor"));
 const Settings = lazy(() => import("./Settings"));
 const Production = lazy(() => import("./Production"));
@@ -241,6 +243,7 @@ function Create({
   jobs,
   openAsset,
   refresh,
+  preflight,
 }: {
   settings: Preferences;
   capabilities: StudioState["capabilities"];
@@ -248,6 +251,7 @@ function Create({
   jobs: Job[];
   openAsset: (id: string) => void;
   refresh: () => Promise<void>;
+  preflight: Preflight;
 }) {
   const [text, setText] = useState("");
   const [resolved, setResolved] = useState<Resolved>();
@@ -537,6 +541,10 @@ function Create({
             disabled={!!busy || (!resolved && !upload)}
             onClick={() =>
               void run("create", async () => {
+                const requirements: OperationRequest[] = [];
+                if (settings.default_mode !== "none" || lyrics === "transcribe") requirements.push({ id: "separate", model_id: singerMode === "off" ? "vocal" : "gender" });
+                if (lyrics === "transcribe") requirements.push({ id: "transcribe", model_id: model });
+                if (!await preflight(requirements)) return;
                 const job = await post<Job>("/jobs", {
                   link: resolved?.link || "",
                   page,
@@ -824,6 +832,15 @@ export default function App() {
   });
   const [currentId, setCurrentId] = useState("");
   const [notice, setNotice] = useState("");
+  const [preparation, setPreparation] = useState<{ requests: OperationRequest[]; blockers: Blocker[] }>();
+  const preflight: Preflight = async requests => {
+    if (!requests.length) return true;
+    const capabilities = await api<{ operations?: Operation[] }>("/capabilities");
+    const blockers = operationBlockers(capabilities.operations, requests);
+    if (!blockers.length) return true;
+    setPreparation({ requests, blockers });
+    return false;
+  };
   const systemDark = useMediaQuery("(prefers-color-scheme: dark)");
   const dark =
     state.settings.theme === "system"
@@ -1137,7 +1154,7 @@ export default function App() {
                 </div>
               }
             >
-              {ready && <div hidden={page !== "create" || !!editing}><Create settings={state.settings} capabilities={state.capabilities} onJob={onJob} jobs={state.jobs} openAsset={openAsset} refresh={refresh} /></div>}
+              {ready && <div hidden={page !== "create" || !!editing}><Create settings={state.settings} capabilities={state.capabilities} onJob={onJob} jobs={state.jobs} openAsset={openAsset} refresh={refresh} preflight={preflight} /></div>}
               {ready && (editing || page === "harmony" && harmonyId || page === "stage" && currentId) && <div className="panel song-workspace-header">
                 <Typography variant="h6">{(editing || state.library.find(item => item.id === (page === "harmony" ? harmonyId : currentId)))?.title}</Typography>
                 <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
@@ -1152,12 +1169,12 @@ export default function App() {
               {!ready ? <div className="loading"><CircularProgress /><Typography color="text.secondary">正在连接你的音乐工作室…</Typography></div>
                 : editing ? <div>
                   {workTab === "practice" ? <Practice key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onJob={onJob} onEdit={() => go("library", editing, "lyrics")} />
-                    : workTab === "lyrics" ? <Editor key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onBack={() => go("library")} onDirty={setDirty} onJob={onJob} onActions={onActions} />
-                    : <Production key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onJob={onJob} onDirty={setDirty} onActions={onActions} onBack={() => go("library")} />}
+                    : workTab === "lyrics" ? <Editor key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onBack={() => go("library")} onDirty={setDirty} onJob={onJob} onActions={onActions} preflight={preflight} />
+                    : <Production key={editing.id} asset={editing} settings={state.settings} jobs={state.jobs} onJob={onJob} onDirty={setDirty} onActions={onActions} onBack={() => go("library")} preflight={preflight} />}
                 </div> : page === "create" ? null : page === "library" ? <>
                   {parseRoute(readLocal("biliktv-last-workspace"))?.assetId && <Button sx={{ mb: 2 }} onClick={() => { const saved = parseRoute(readLocal("biliktv-last-workspace")); if (saved) navigate(() => applyRoute(saved)); }}>继续上次歌曲</Button>}
                   <Library assets={state.library} onEdit={asset => go("library", asset)} onProduce={asset => go("library", asset, "mix")} onHarmony={asset => go("harmony", asset)} onPlay={play} onQueue={addQueue} onCreate={() => go("create")} refresh={refresh} />
-                </> : page === "stage" ? null : page === "harmony" ? <Harmony key={harmonyId || "all"} assets={state.library} initialAssetId={harmonyId || currentId} jobs={state.jobs} onJob={onJob} onDirty={setDirty} onActions={onActions} onAsset={id => { const asset = state.library.find(item => item.id === id); if (asset) go("harmony", asset); }} onSettings={() => go("settings")} onCreate={() => go("create")} /> : <>
+                </> : page === "stage" ? null : page === "harmony" ? <Harmony key={harmonyId || "all"} assets={state.library} initialAssetId={harmonyId || currentId} jobs={state.jobs} onJob={onJob} onDirty={setDirty} onActions={onActions} onAsset={id => { const asset = state.library.find(item => item.id === id); if (asset) go("harmony", asset); }} onSettings={model => { void preflight([{ id: "harmony", model_id: model }]).catch(cause => setNotice((cause as Error).message)); }} preflight={preflight} onCreate={() => go("create")} /> : <>
                   {returnRoute.current && <Button sx={{ mb: 2 }} onClick={() => { if (returnRoute.current) navigate(() => applyRoute(returnRoute.current!)); }}>返回歌曲工作区</Button>}
                   <Settings settings={state.settings} onSave={settings => setState(previous => ({ ...previous, settings }))} />
                 </>}
@@ -1174,6 +1191,14 @@ export default function App() {
             </footer>
           </main>
         </div>
+        <Dialog open={!!preparation} onClose={() => setPreparation(undefined)} fullWidth maxWidth="lg" aria-labelledby="operation-preparation-title">
+          <DialogTitle id="operation-preparation-title">准备当前任务</DialogTitle>
+          <DialogContent>
+            <Alert severity="info" sx={{ mb: 2 }}>{preparation?.blockers.map((blocker, index) => <div key={index}>{blockerLabels[blocker.code] || blockerLabels.unavailable}</div>)}</Alert>
+            {preparation && <RuntimePanel preferredModel={preparation.requests.find(request => ["transcribe", "align"].includes(request.id))?.model_id || state.settings.model} focusModel={preparation.blockers.find(blocker => blocker.model_id)?.model_id || preparation.requests.find(request => request.model_id)?.model_id} />}
+          </DialogContent>
+          <DialogActions><Button variant="contained" onClick={() => setPreparation(undefined)}>返回原任务</Button></DialogActions>
+        </Dialog>
         <nav className="mobile-nav" aria-label="移动端导航">
           {navigation.map((item) => (
             <button

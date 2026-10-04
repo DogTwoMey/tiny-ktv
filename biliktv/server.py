@@ -388,8 +388,16 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     @app.get("/api/capabilities")
     def capabilities():
         """Describe installed model files without starting GPU inference."""
+        from .model_registry import operation_status
+        from .runtime import ffmpeg_path
+        from shutil import which
         dependencies = studio.ai_dependencies()
-        return {**model_downloads.snapshot(),
+        snapshot = model_downloads.snapshot()
+        try:
+            media_ready = which(ffmpeg_path()) is not None
+        except (ImportError, OSError, RuntimeError):
+            media_ready = False
+        return {**snapshot, 'operations': operation_status(snapshot['models'], dependencies, media_ready),
                 "compute_policy": "gpu_first", "packaged": PACKAGED, "dependencies": dependencies,
                 "output": {"stage": True, "obs_browser": True, "dlna": bool(cast_url)},
                 "export": ["video", "audio", "stems", "project"]}

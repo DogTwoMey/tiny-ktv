@@ -44,6 +44,29 @@ def test_metadata_retains_unknowns_and_pinned_weight_provenance():
     assert medleyvox['offline_tested'] is None and medleyvox['quality_status'] == 'pending'
 
 
+def test_operation_readiness_combines_environment_and_selected_weights():
+    models = [
+        {'id': 'vocal', 'installed': True, 'verified': False, 'runtime_status': 'integrated'},
+        {'id': 'turbo', 'installed': True, 'verified': True, 'runtime_status': 'integrated'},
+        {'id': 'spectral', 'group': 'harmony', 'runtime_ready': True, 'runtime_status': 'integrated'},
+        {'id': 'structured', 'group': 'harmony', 'runtime_ready': False, 'runtime_status': 'integrated'},
+    ]
+    operations = {(item['id'], item.get('model_id')): item for item in model_registry.operation_status(
+        models, {'separation': False, 'transcription': True, 'alignment': False}, True)}
+    assert operations['export', None]['available'] is True
+    assert operations['produce', None]['available'] is True
+    assert operations['transcribe', 'turbo']['available'] is True
+    assert operations['align', 'turbo']['blockers'] == [{'code': 'missing_dependency', 'dependency': 'alignment'}]
+    assert operations['separate', 'vocal']['blockers'] == [
+        {'code': 'missing_dependency', 'dependency': 'separation'},
+        {'code': 'unverified_weights', 'model_id': 'vocal'}]
+    assert operations['harmony', 'spectral']['available'] is True
+    assert operations['harmony', 'structured']['available'] is False
+    unknown = model_registry.operation_status([{'id': 'unknown', 'group': 'harmony', 'runtime_status': 'integrated'}], {}, False)
+    assert unknown[-1]['available'] is None
+    assert unknown[1]['blockers'] == [{'code': 'missing_media_runtime'}]
+
+
 def test_singer_identity_readiness_uses_shared_catalog_cache(tmp_path, monkeypatch):
     root = tmp_path / 'models/singer-identity'
     checkpoint = root / 'byol/model.ts'

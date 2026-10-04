@@ -157,8 +157,8 @@ class Studio:
 
     def require_ai(self, *kinds):
         """Explain the optional AI installation before queueing an unavailable job."""
-        available = self.ai_dependencies()
-        if any(not available[kind] for kind in kinds):
+        from .model_registry import dependency_blockers
+        if dependency_blockers(self.ai_dependencies(), kinds):
             raise ValueError("当前核心安装尚未包含所需 AI 组件；请在工作室主机运行 install-ai 安装完整环境")
 
     def register(self, path, title=None, **metadata):

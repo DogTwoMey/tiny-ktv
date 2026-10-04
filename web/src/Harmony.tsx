@@ -13,6 +13,7 @@ import { cueText, singerLabel } from "./lyrics";
 import type { Asset, Cue, Job, Project } from "./types";
 import Waveform from "./Waveform";
 import DraftRecovery from "./DraftRecovery";
+import type { Preflight } from "./capabilities";
 import { adoptChord, editChord, extensions, harmonyDifferences } from "./harmonyEditing";
 import { draftKey, draftMatches, readLocal, rememberSong, songContext, writeLocal, type EditActions, type LocalDraft } from "./workspace";
 
@@ -26,7 +27,7 @@ interface Result {
   job_id?: string;
   models?: Record<string, { label: string; ready: boolean; order?: number; capabilities?: string[] }>;
 }
-interface Props { assets: Asset[]; initialAssetId?: string; jobs: Job[]; onJob: (job: Job) => void; onDirty: (dirty: boolean) => void; onCreate: () => void; onActions?: (actions: EditActions) => void; onAsset?: (id: string) => void; onSettings?: () => void }
+interface Props { assets: Asset[]; initialAssetId?: string; jobs: Job[]; onJob: (job: Job) => void; onDirty: (dirty: boolean) => void; onCreate: () => void; onActions?: (actions: EditActions) => void; onAsset?: (id: string) => void; onSettings?: (model: string) => void; preflight?: Preflight }
 const qualities = [["maj", "大三和弦"], ["min", "小三和弦"], ["7", "属七和弦"], ["maj7", "大七和弦"], ["min7", "小七和弦"], ["dim", "减三和弦"], ["sus2", "挂二和弦"], ["sus4", "挂四和弦"], ["other", "模型扩展和弦"], ["N", "未确定 / 无和弦"]];
 
 function LyricLine({ cue, time }: { cue: Cue; time: number }) {
@@ -126,7 +127,7 @@ function Chroma({ analysis, time, onSeek, concealed }: { analysis: SongHarmony; 
   </div>;
 }
 
-export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, onCreate, onActions, onAsset, onSettings }: Props) {
+export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, onCreate, onActions, onAsset, onSettings, preflight }: Props) {
   const songs = assets.filter((asset) => asset.kind !== "bundle");
   const [assetId, setAssetId] = useState(initialAssetId || songs[0]?.id || "");
   const initialContext = useRef(songContext(initialAssetId || songs[0]?.id || ""));
@@ -385,7 +386,7 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
     if (model === "structured" && invalidMeter) { setError("拍号变化点须按时间递增且位于歌曲内。"); return; }
     setConfirmAnalysis(false); setBusy(true); setError(""); setMessage("");
     const request = generation.current;
-    try { const value = await post<Job>(`/assets/${assetId}/harmony/analyze`, { source, model, ...(model === "structured" ? { meter_sections: meterSections } : {}) }); onJob(value); if (request === generation.current) { setJobId(value.id); markDirty(false); } }
+    try { if (preflight && !await preflight([{ id: "harmony", model_id: model }])) return; const value = await post<Job>(`/assets/${assetId}/harmony/analyze`, { source, model, ...(model === "structured" ? { meter_sections: meterSections } : {}) }); onJob(value); if (request === generation.current) { setJobId(value.id); markDirty(false); } }
     catch (cause) { if (request === generation.current) setError((cause as Error).message); } finally { if (request === generation.current) setBusy(false); }
   };
 
@@ -414,7 +415,7 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
         } catch (cause) { if (request === generation.current) setError((cause as Error).message); }
         finally { if (request === generation.current) setBusy(false); }
       }} sx={{ minWidth: 190 }}>{modelIds.filter((id) => result.analyses?.[id]).map((id) => <MenuItem key={id} value={id}>{modelLabels[id]}{result.analyses[id].source_changed ? " · 音源已变" : ""}</MenuItem>)}</TextField>}
-      <Button variant="contained" disabled={!asset || pending || !result || result.models?.[model]?.ready === false} onClick={() => { if (analysis) setConfirmAnalysis(true); else void analyzeSong(); }}>{analysis ? "重新分析歌曲" : "分析歌曲"}</Button>
+      <Button variant="contained" disabled={!asset || pending || !result} onClick={() => { if (analysis) setConfirmAnalysis(true); else void analyzeSong(); }}>{analysis ? "重新分析歌曲" : "分析歌曲"}</Button>
     </div>
     {model === "structured" && <Stack className="panel" sx={{ p: 2, mb: 2, gap: 1.5 }}>
       <Typography variant="subtitle1">分段拍号（可选）</Typography>
@@ -432,7 +433,7 @@ export default function Harmony({ assets, initialAssetId, jobs, onJob, onDirty, 
       <DialogContent><DialogContentText>将更新 {modelLabels[model]} 的分析结果及手工校正。确认开始分析吗？</DialogContentText></DialogContent>
       <DialogActions><Button onClick={() => setConfirmAnalysis(false)}>取消</Button><Button variant="contained" disabled={pending} onClick={() => void analyzeSong()}>开始分析</Button></DialogActions>
     </Dialog>
-    {result?.models?.[model]?.ready === false && <Alert severity="info" sx={{ my: 1 }}>所选模型需要先准备官方源码、权重和运行依赖。{onSettings && <Button onClick={onSettings}>打开模型设置</Button>}路径与步骤见 <a href="https://github.com/DogTwoMey/bili-ktv/blob/main/docs/SONG_HARMONY.md" target="_blank" rel="noreferrer">歌曲和声文档</a>。</Alert>}
+    {result?.models?.[model]?.ready === false && <Alert severity="info" sx={{ my: 1 }}>所选模型需要先准备官方源码、权重和运行依赖。{onSettings && <Button onClick={() => onSettings(model)}>准备所选模型</Button>}路径与步骤见 <a href="https://github.com/DogTwoMey/bili-ktv/blob/main/docs/SONG_HARMONY.md" target="_blank" rel="noreferrer">歌曲和声文档</a>。</Alert>}
     {!songs.length && <Alert severity="info">先在创作页上传音频、视频或制作链接歌曲，再回到这里分析。</Alert>}
     {recovery && <DraftRecovery draft={recovery} matches={draftMatches(recovery, result?.revision || "", fingerprint, result?.current_model || undefined)} onDiscard={() => { writeLocal(localKey, undefined); undo.current = []; redo.current = []; writeLocal(`${localKey}:history`, undefined); setRecovery(undefined); }} onRestore={() => {
       if (!analysis) return;

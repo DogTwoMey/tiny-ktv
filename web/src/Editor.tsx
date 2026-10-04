@@ -60,6 +60,7 @@ import { timelineScrollLeft, timelineTickStep } from "./timelineView";
 import { activeEditorJob } from "./jobs";
 import "./lyrics.css";
 import DraftRecovery from "./DraftRecovery";
+import type { Preflight } from "./capabilities";
 import { draftKey, draftMatches, projectEdits, readLocal, rememberSong, songContext, writeLocal, type EditActions, type LocalDraft } from "./workspace";
 
 interface Props {
@@ -70,6 +71,7 @@ interface Props {
   onDirty: (dirty: boolean) => void;
   onJob: (job: Job) => void;
   onActions?: (actions: EditActions) => void;
+  preflight?: Preflight;
 }
 
 export default function Editor({
@@ -80,6 +82,7 @@ export default function Editor({
   onDirty,
   onJob,
   onActions,
+  preflight,
 }: Props) {
   const [project, setProject] = useState<Project | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -600,12 +603,15 @@ export default function Editor({
                 disabled={locked || !project.cues.length}
                 onClick={() =>
                   void action("align", async () => {
+                    const generator = project.generator as { model?: string } | undefined;
+                    const model = typeof project.transcription_model === "string" ? project.transcription_model : generator?.model || "turbo";
+                    if (preflight && !await preflight([{ id: "align", model_id: model }])) return;
                     const { value: saved, index } = await save();
                     const options = alignScope === "current" ? { indices: [index] } : alignScope === "role" ? { role: saved.cues[index]?.role || "lead" } : alignScope === "uncertain" ? { indices: saved.cues.flatMap((item, i) => ["时间待打点", "对齐待试听", "逐字待校"].includes(timingWarning(item)) ? [i] : []) } : {};
                     if ("indices" in options && !options.indices?.length) throw new Error("当前范围没有待对齐歌词。");
                     onJob(await post<Job>(`/assets/${asset.id}/align`, options));
                     setMessage(
-                      "音频对齐已加入任务，完成后点击“重新加载”查看。",
+                      "音频对齐已加入任务；完成后会在草稿安全时更新，新的编辑会保留。",
                     );
                   })
                 }

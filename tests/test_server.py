@@ -32,6 +32,25 @@ def test_auth_origin_host_and_settings_roundtrip(client):
     assert client.post("/api/jobs", json={"link": "https://evil.example/movie"}).status_code == 400
 
 
+def test_capabilities_describes_tasks_without_loading_or_downloading_models(client, monkeypatch):
+    monkeypatch.setattr(client.app.state.studio, 'ai_dependencies', lambda: {'separation': False, 'transcription': False, 'alignment': False})
+    response = client.get('/api/capabilities')
+    assert response.status_code == 200
+    value = response.json()
+    assert value['active'] is None
+    assert value['export'] == ['video', 'audio', 'stems', 'project']
+    operations = {(item['id'], item.get('model_id')): item for item in value['operations']}
+    assert operations['export', None]['available'] is True
+    assert operations['harmony', 'spectral']['available'] is True
+    assert operations['separate', 'vocal']['available'] is False
+    monkeypatch.setattr('biliktv.runtime.ffmpeg_path', lambda: 'biliktv-missing-media-runtime-test.exe')
+    unavailable = client.get('/api/capabilities').json()['operations']
+    assert next(item for item in unavailable if item['id'] == 'produce')['blockers'] == [{'code': 'missing_media_runtime'}]
+    assert next(item for item in unavailable if item['id'] == 'export')['available'] is True
+    assert not client.app.state.studio.records('job')
+    assert client.get('/api/capabilities', headers={'Authorization': ''}).status_code == 401
+
+
 def wait_job(client, identifier):
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:

@@ -96,7 +96,7 @@ const candidates: Candidate[] = [
   { id: "basic-pitch", label: "Basic Pitch", description: "单独声部的旋律 / MIDI 音符提取候选", url: "https://github.com/spotify/basic-pitch" },
 ];
 
-export default function RuntimePanel({ preferredModel = "turbo" }: { preferredModel?: string }) {
+export default function RuntimePanel({ preferredModel = "turbo", focusModel }: { preferredModel?: string; focusModel?: string }) {
   const [data, setData] = useState<Capabilities>();
   const [selection, setSelection] = useState<Record<string, string>>({ lyrics: preferredModel });
   const [error, setError] = useState("");
@@ -150,11 +150,11 @@ export default function RuntimePanel({ preferredModel = "turbo" }: { preferredMo
         <Chip label={Object.values(data.dependencies).every(Boolean) ? "基础 AI 依赖已安装" : "核心媒体环境"} variant="outlined" />
         <Chip label="CUDA 可用时优先 GPU" variant="outlined" />
       </Stack>
-      <div className="model-list">{groups.map((group) => {
+      <div className="model-list">{[...groups].sort((a, b) => Number(b.models.includes(focusModel || "") || data.models.some(model => model.id === focusModel && model.group === b.id)) - Number(a.models.includes(focusModel || "") || data.models.some(model => model.id === focusModel && model.group === a.id))).map((group) => {
         const options = data.models.filter((model) => group.models.includes(model.id) || model.group === group.id).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
         const candidateOptions = group.candidates.flatMap((id) => candidates.filter((candidate) => candidate.id === id));
         const active = options.find((model) => model.status === "running" || model.id === data.active);
-        const requested = selection[group.id] || group.defaultModel;
+        const requested = selection[group.id] || (options.some(option => option.id === focusModel) ? focusModel : undefined) || group.defaultModel;
         const selectedId = active?.id || [...options, ...candidateOptions, ...(group.current ? [group.current] : [])].find((option) => option.id === requested)?.id || options[0]?.id || group.current?.id || candidateOptions[0]?.id;
         const model = options.find((option) => option.id === selectedId);
         const candidate = candidateOptions.find((option) => option.id === selectedId);

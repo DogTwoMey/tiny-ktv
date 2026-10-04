@@ -30,6 +30,46 @@ STRUCTURED_COMPONENTS = (
 )
 
 
+def dependency_blockers(dependencies, kinds):
+    return [{'code': 'missing_dependency', 'dependency': kind}
+            for kind in kinds if not dependencies.get(kind, False)]
+
+
+def operation_status(models, dependencies, media_ready):
+    operations = [
+        {'id': 'export', 'available': True, 'blockers': []},
+        {'id': 'produce', 'available': media_ready,
+         'blockers': [] if media_ready else [{'code': 'missing_media_runtime'}]},
+    ]
+    for model in models:
+        identifier = model['id']
+        kinds = []
+        if identifier in ('vocal', 'gender'):
+            names, kinds = ['separate'], ['separation']
+        elif identifier in ('small', 'turbo', 'large-v3'):
+            names = ['transcribe', 'align']
+        elif model.get('group') == 'harmony':
+            names = ['harmony']
+        else:
+            continue
+        for name in names:
+            required = ['transcription' if name == 'transcribe' else 'alignment'] if name in ('transcribe', 'align') else kinds
+            blockers = dependency_blockers(dependencies, required)
+            if model.get('runtime_status') != 'integrated':
+                blockers.append({'code': 'not_integrated', 'model_id': identifier})
+            if model.get('installed') is False:
+                blockers.append({'code': 'missing_weights', 'model_id': identifier})
+            elif model.get('installed') is True and not model.get('verified'):
+                blockers.append({'code': 'unverified_weights', 'model_id': identifier})
+            if model.get('runtime_ready') is False:
+                blockers.append({'code': 'missing_model_runtime', 'model_id': identifier})
+            known = model.get('installed') is not None or model.get('runtime_ready') is True
+            operations.append({'id': name, 'model_id': identifier,
+                               'available': False if blockers else True if known else None,
+                               'blockers': blockers})
+    return operations
+
+
 def metadata(identifier, spec):
     source = SOURCES.get(identifier)
     licenses = {}
