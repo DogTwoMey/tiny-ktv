@@ -1,5 +1,6 @@
 import base64
 import io
+import socket
 import xml.etree.ElementTree as ET
 from urllib.parse import urlencode
 
@@ -92,6 +93,33 @@ def test_authentication_fault_does_not_register_device(monkeypatch):
     assert controller._devices == {}
 
 
+def test_room_state_keeps_the_authenticated_connection_after_cache_expiry(tmp_path, monkeypatch):
+    clock = [100.0]
+    actions = []
+    monkeypatch.setattr(casting.time, 'monotonic', lambda: clock[0])
+
+    def action(_self, _device, name, _arguments, **_kwargs):
+        actions.append(name)
+        return {'CurrentTransportState': 'PLAYING'} if name == 'GetTransportInfo' else {}
+
+    monkeypatch.setattr(casting.CastController, '_action', action)
+    token = 'test-access-token-' + 'a' * 32
+    app = create_app(tmp_path, token=token, public_url='http://192.168.1.10:8930')
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000),
+                    headers={'Authorization': 'Bearer ' + token}) as client:
+        device = client.post('/api/cast/connect', json={'text': LINK}).json()
+        clock[0] += casting._CACHE_SECONDS + 1
+        for command in ('state', 'pause', 'play', 'stop', 'state'):
+            result = client.post('/api/cast/control', json={'device_id': device['id'], 'action': command})
+            assert result.status_code == 200, result.text
+        assert result.json()['CurrentTransportState'] == 'PLAYING'
+        video = tmp_path / 'cast.mp4'
+        video.write_bytes(b'video' * 100)
+        asset = app.state.studio.register(video)
+        assert client.post('/api/cast', json={'device_id': device['id'], 'asset_id': asset['id']}).status_code == 200
+    assert actions.count('SetAuthorization') == 1
+
+
 def test_empty_and_ambiguous_images_require_clear_room_code():
     blank = io.BytesIO()
     Image.new('RGB', (400, 400), 'white').save(blank, format='PNG')
@@ -105,3 +133,21 @@ def test_empty_and_ambiguous_images_require_clear_room_code():
     canvas.save(output, format='PNG')
     with pytest.raises(casting.CastError, match='多个'):
         casting.read_cast_qr(output.getvalue())
+
+
+def test_discovery_keeps_the_authenticated_room_without_ssdp_response(monkeypatch):
+    class Datagram:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def setsockopt(self, *args): pass
+        def bind(self, *args): pass
+        def settimeout(self, *args): pass
+        def sendto(self, *args): pass
+        def recvfrom(self, *args): raise socket.timeout
+
+    monkeypatch.setattr(casting.socket, 'socket', lambda *args: Datagram())
+    monkeypatch.setattr(casting.CastController, '_action', lambda *args, **kwargs: {})
+    controller = casting.CastController()
+    device = controller.connect(LINK)
+    assert controller.discover() == [device]
+    assert controller.device_address(device['id']) == '192.168.1.23'

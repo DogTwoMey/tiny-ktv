@@ -245,6 +245,7 @@ class CastController:
                 'service_type': 'urn:schemas-upnp-org:service:ConnectionManager:1'}
         device = {'id': hashlib.sha256(origin.encode()).hexdigest()[:24],
                   'name': target['name'], 'address': address, 'model': 'DolphinStar',
+                  'paired': True,
                   'control_url': origin + '/_urn:schemas-upnp-org:service:AVTransport_control',
                   'service_type': 'urn:schemas-upnp-org:service:AVTransport:1'}
         with self._lock:
@@ -267,7 +268,8 @@ class CastController:
         request = ('M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n'
                    'MAN: "ssdp:discover"\r\nMX: 1\r\nST: ' + _RENDERER + '\r\n\r\n').encode('ascii')
         with self._lock:
-            devices, seen = {}, set()
+            devices = {key: device for key, device in self._devices.items() if device.get('paired')}
+            seen = set()
             deadline = time.monotonic() + timeout
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
@@ -344,12 +346,11 @@ class CastController:
     def _public(device: dict) -> dict:
         return {key: device[key] for key in ('id', 'name', 'address', 'model')}
 
-    # Require a recently discovered renderer before any control request.
     def _device(self, device_id: str) -> dict:
         if not isinstance(device_id, str):
             raise CastError('Invalid renderer ID')
         device = self._devices.get(device_id)
-        if device is None or device['expires'] < time.monotonic():
+        if device is None or (not device.get('paired') and device['expires'] < time.monotonic()):
             raise CastError('Renderer is unavailable; discover devices again')
         return device
 
