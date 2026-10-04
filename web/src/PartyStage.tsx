@@ -71,7 +71,7 @@ export default function PartyStage({ assets, queue, onQueue, settings, goLibrary
       {current?.status === "preparing" && <Alert severity="info">正在生成本次演唱的升降调与伴唱配方，可在任务面板查看进度。</Alert>}
       {current?.status === "current" && playable && (source?.kind !== "project" || project) && <Player key={current.id} asset={playable} project={project} settings={settings} initialTime={0} initialRate={current.rate} autoPlay={!suspended && autoPlayId === current.id} suspended={suspended} keyboardEnabled={keyboardEnabled} onClock={value => { clock.current = value; }} onEnded={() => void end("finish", settings.auto_play_next)} />}
       {current && <Stack direction="row" spacing={1} sx={{ my: 2 }}><Button disabled={busy} onClick={() => void end("finish")}>标记完唱</Button><Button disabled={busy} onClick={() => void end("skip", settings.auto_play_next)}>跳过当前</Button></Stack>}
-      <CastPanel asset={playable} />
+      <CastPanel asset={current?.status === "current" ? playable : undefined} assets={assets} />
       <section className="panel" style={{ padding: 20, marginTop: 20 }}><Typography variant="h6">手机点歌</Typography>
         <Typography variant="body2" sx={{ my: 1 }}>手机与主机需在同一可达网络。使用主机的局域网连接地址打开工作室后创建加入链接。</Typography>
         <Button disabled={busy} onClick={async () => { setBusy(true); setError(""); try { const session = await post<PartySession>("/party/sessions"); setJoining(session); setSessions(s => [...s, session]); } catch (cause) { setError((cause as Error).message); } finally { setBusy(false); } }}>创建来宾会话</Button>

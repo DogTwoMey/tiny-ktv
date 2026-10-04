@@ -387,3 +387,4 @@ uvicorn==0.53.0
     #   bili-ktv (pyproject.toml)
 wrapt==2.4.1
     # via deprecated
+zxing-cpp==3.1.1

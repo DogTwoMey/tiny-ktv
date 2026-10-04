@@ -23,6 +23,7 @@ from typing import Annotated, Literal
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 
 from .preferences import JobRequest, Preferences
@@ -250,7 +251,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
                 supplied = supplied or request.query_params.get("token", "")
             if not secrets.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
                 return JSONResponse({"detail": "请使用主机提供的连接链接或访问令牌"}, status_code=401)
-        if path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH") and path != "/api/uploads":
+        if path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH") and path not in ("/api/uploads", "/api/cast/qr"):
             try:
                 length = int(request.headers.get("content-length", "0"))
             except ValueError:
@@ -258,6 +259,14 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
             if length < 0 or length > 2_000_000 or request.headers.get("transfer-encoding"):
                 return JSONResponse({"detail": "请求内容过大"}, status_code=413)
         response = await call_next(request)
+        if path.startswith("/api/cast/media/"):
+            with ticket_lock:
+                record = tickets.get(path.rsplit("/", 1)[-1])
+                if record and request.method == "GET":
+                    record["media_http_status"] = response.status_code
+                    record["media_client_address"] = request.client.host
+                    if response.status_code in (200, 206):
+                        record["media_requested"] = True
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
@@ -778,6 +787,22 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
             raise ValueError("请填写歌名，歌名与歌手合计不超过 300 字")
         return search_reference(load_config(), song, artist, version=value.version)
 
+    @app.post("/api/cast/qr")
+    async def cast_qr(request: Request):
+        from .casting import MAX_QR_UPLOAD, read_cast_qr
+        content = bytearray()
+        async for chunk in request.stream():
+            if len(content) + len(chunk) > MAX_QR_UPLOAD:
+                raise HTTPException(413, "二维码图片最多 10 MB")
+            content.extend(chunk)
+        return await run_in_threadpool(read_cast_qr, bytes(content))
+
+    @app.post("/api/cast/connect")
+    def connect_cast(value: TextInput):
+        if not cast_url:
+            raise ValueError("请在运行 BiliKTV 的主机上以局域网模式启动服务，再连接包厢")
+        return caster.connect(value.text)
+
     @app.get("/api/cast/devices")
     def devices():
         if not cast_url:
@@ -801,7 +826,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
                     tickets.pop(key)
             if len(tickets) >= 100:
                 raise ValueError("投屏会话数量已达上限，请稍后再试")
-            tickets[ticket] = {"asset_id": identifier, "expires": time.time() + 6 * 3600, "address": address}
+            tickets[ticket] = {"asset_id": identifier, "device_id": value.device_id, "expires": time.time() + 6 * 3600, "address": address}
         try:
             return caster.cast(value.device_id, cast_url + "/api/cast/media/" + ticket, asset["title"])
         except Exception:
@@ -811,7 +836,16 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
 
     @app.post("/api/cast/control")
     def control(value: ControlInput):
-        return caster.control(value.device_id, value.action)
+        result = caster.control(value.device_id, value.action)
+        if value.action == "state":
+            with ticket_lock:
+                record = next((item for item in reversed(list(tickets.values()))
+                               if item.get("device_id") == value.device_id and item["expires"] > time.time()), None)
+                result.update(media_requested=bool(record and record.get("media_requested")),
+                              media_http_status=record.get("media_http_status") if record else None,
+                              media_client_address=record.get("media_client_address") if record else None,
+                              asset_id=record.get("asset_id") if record else None)
+        return result
 
     @app.api_route("/api/cast/media/{ticket}", methods=["GET", "HEAD"])
     def cast_media(ticket: str, request: Request):

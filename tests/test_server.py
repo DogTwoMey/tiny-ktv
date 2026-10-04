@@ -100,6 +100,24 @@ def test_expiring_dlna_media_ticket_has_no_api_authority(client, tmp_path):
     assert client.get("/api/state", headers={"Authorization": "Bearer scopedticket"}).status_code == 401
 
 
+def test_cast_state_requires_a_successful_video_get_even_if_renderer_reports_playing(client, tmp_path, monkeypatch):
+    video = tmp_path / "cast.mp4"
+    video.write_bytes(b"video" * 100)
+    asset = client.app.state.studio.register(video)
+    client.app.state.tickets["scopedticket"] = {"asset_id": asset["id"], "device_id": "room", "expires": time.time() + 60, "address": "127.0.0.1"}
+    monkeypatch.setattr(client.app.state.caster, "control", lambda *args: {"CurrentTransportState": "PLAYING"})
+    query = lambda: client.post("/api/cast/control", json={"device_id": "room", "action": "state"}).json()
+    assert query()["media_requested"] is False
+    assert client.head("/api/cast/media/scopedticket", headers={"Authorization": ""}).status_code == 200
+    assert query()["media_requested"] is False
+    assert client.get("/api/cast/media/scopedticket", headers={"Authorization": "", "Range": "bytes=9999-"}).status_code == 416
+    assert query()["media_http_status"] == 416
+    assert query()["media_requested"] is False
+    assert client.get("/api/cast/media/scopedticket", headers={"Authorization": "", "Range": "bytes=0-9"}).status_code == 206
+    assert query()["media_requested"] is True
+    assert query()["media_http_status"] == 206
+
+
 @pytest.mark.parametrize("url", ["http://127.0.0.1:8930", "http://169.254.169.254", "https://192.168.1.2",
                                    "http://user@192.168.1.2", "http://example.com", "http://10.1.1.1/private"])
 def test_public_origin_rejects_unsafe_configuration(url):

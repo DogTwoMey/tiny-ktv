@@ -4,8 +4,11 @@ Protocol: https://www.upnp.org/specs/av/UPnP-av-AVTransport-v3-Service.pdf
 Discovery: https://www.upnp.org/specs/arch/UPnP-arch-DeviceArchitecture-v1.1.pdf
 """
 
+import base64
+import binascii
 import hashlib
 import http.client
+import io
 import ipaddress
 import math
 import re
@@ -13,7 +16,7 @@ import socket
 import threading
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 
 _RENDERER = 'urn:schemas-upnp-org:device:MediaRenderer:1'
@@ -23,10 +26,85 @@ _MAX_XML = 128 * 1024
 _MAX_DEVICES = 16
 _MAX_RESPONSES = 128
 _CACHE_SECONDS = 300
+MAX_QR_UPLOAD = 10 * 1024 * 1024
 
 
 class CastError(ValueError):
     """A renderer or casting request could not be used safely."""
+
+
+# region QR pairing
+
+def parse_cast_link(text: str) -> dict:
+    if (not isinstance(text, str) or not text.strip() or len(text) > 4096
+            or any(ord(char) < 32 for char in text) or '\\' in text):
+        raise CastError('请提供完整的包厢二维码链接')
+    link = text.strip()
+    for _ in range(2):
+        try:
+            parsed = urlsplit(link)
+            port = parsed.port
+            query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=16)
+        except ValueError as exc:
+            raise CastError('包厢二维码链接无效') from exc
+        if (parsed.scheme not in ('http', 'https') or parsed.username is not None
+                or parsed.password is not None or parsed.fragment or port not in (None, 80, 443)
+                or any(len(values) != 1 for values in query.values())):
+            raise CastError('包厢二维码链接无效')
+        if parsed.hostname == 'wx.chunk.cn' and parsed.path == '/projection/login':
+            try:
+                link = base64.b64decode(query['projection_url'][0], validate=True).decode('utf-8')
+            except (KeyError, ValueError, binascii.Error, UnicodeError) as exc:
+                raise CastError('纯 K 二维码缺少有效投屏地址，请重新扫码') from exc
+            continue
+        if parsed.hostname == 'conn.dolphinstar.cn' and parsed.path == '/Remote':
+            receiver = query.get('url', [''])[0]
+            target = _private_url(receiver)
+            if target.path not in ('', '/') or target.query:
+                raise CastError('二维码接收地址必须是局域网 HTTP 来源')
+            token = query.get('token', [''])[0]
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', token):
+                raise CastError('二维码缺少有效认证令牌，请使用包厢当前二维码')
+            name = query.get('name', [''])[0]
+            name = ''.join(char for char in name if ord(char) >= 32)[:128]
+            return {'origin': target._replace(path='').geturl(), 'address': target.hostname,
+                    'name': name or target.hostname, 'token': token}
+        break
+    raise CastError('请上传或粘贴纯 K / 海豚星空的包厢投屏二维码')
+
+
+def read_cast_qr(data: bytes) -> dict:
+    if not data or len(data) > MAX_QR_UPLOAD:
+        raise CastError('二维码图片须为 10 MB 以内的 PNG、JPEG 或 WebP')
+    import zxingcpp
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format not in ('PNG', 'JPEG', 'WEBP') or image.width * image.height > 50_000_000:
+                raise CastError('请选择 PNG、JPEG 或 WebP 图片，像素不超过 5000 万')
+            image = ImageOps.exif_transpose(image)
+            image.thumbnail((4096, 4096))
+            codes = zxingcpp.read_barcodes(image.convert('RGB'), formats=zxingcpp.BarcodeFormat.QRCode)
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        if isinstance(exc, CastError):
+            raise
+        raise CastError('无法读取图片，请选择 PNG、JPEG 或 WebP 截图或照片') from exc
+    links = set()
+    for code in codes:
+        try:
+            parse_cast_link(code.text)
+        except CastError:
+            continue
+        links.add(code.text)
+    if len(links) != 1:
+        raise CastError('图片中有多个包厢二维码，请裁剪后重试' if links else
+                        '未识别到包厢投屏二维码，请上传清晰图片或粘贴扫码链接')
+    text = links.pop()
+    target = parse_cast_link(text)
+    return {'text': text, 'name': target['name'], 'address': target['address']}
+
+# endregion
 
 
 # Accept literal LAN IPv4 addresses without DNS or metadata-address ambiguity.
@@ -159,6 +237,29 @@ class CastController:
         self._devices = {}
         self._lock = threading.RLock()
 
+    def connect(self, text: str) -> dict:
+        target = parse_cast_link(text)
+        origin, address = target['origin'], target['address']
+        auth = {'address': address,
+                'control_url': origin + '/_urn:schemas-upnp-org:service:ConnectionManager_control',
+                'service_type': 'urn:schemas-upnp-org:service:ConnectionManager:1'}
+        device = {'id': hashlib.sha256(origin.encode()).hexdigest()[:24],
+                  'name': target['name'], 'address': address, 'model': 'DolphinStar',
+                  'control_url': origin + '/_urn:schemas-upnp-org:service:AVTransport_control',
+                  'service_type': 'urn:schemas-upnp-org:service:AVTransport:1'}
+        with self._lock:
+            if len(self._devices) >= _MAX_DEVICES and device['id'] not in self._devices:
+                raise CastError('接收设备数量已达上限，请重新搜索设备')
+            try:
+                # NOTE: http://conn.dolphinstar.cn/pages/tele/simple/dest/app.min.js defines token authorization without InstanceID.
+                self._action(auth, 'SetAuthorization', {'Token': target['token'], 'Enable': '1'}, instance_id=False)
+                self._action(device, 'GetTransportInfo', {})
+            except CastError as exc:
+                raise CastError('包厢连接失败，请确认运行 BiliKTV 的主机已接入包厢 Wi-Fi，并使用当前二维码重试') from exc
+            device['expires'] = time.monotonic() + _CACHE_SECONDS
+            self._devices[device['id']] = device
+            return self._public(device)
+
     # Return a fresh, bounded list of renderers with opaque selection IDs.
     def discover(self, timeout: float = 2.0) -> list[dict]:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0.1 <= timeout <= 5:
@@ -258,11 +359,11 @@ class CastController:
             return self._device(device_id)['address']
 
     # Send a SOAP action and propagate protocol faults without HTTP redirects.
-    def _action(self, device: dict, name: str, arguments: dict) -> dict:
+    def _action(self, device: dict, name: str, arguments: dict, *, instance_id=True) -> dict:
         envelope = ET.Element(f'{{{_SOAP}}}Envelope', {f'{{{_SOAP}}}encodingStyle': 'http://schemas.xmlsoap.org/soap/encoding/'})
         body = ET.SubElement(envelope, f'{{{_SOAP}}}Body')
         action = ET.SubElement(body, f"{{{device['service_type']}}}{name}")
-        for key, value in {'InstanceID': '0', **arguments}.items():
+        for key, value in {**({'InstanceID': '0'} if instance_id else {}), **arguments}.items():
             ET.SubElement(action, key).text = str(value)
         status, payload = _request(
             device['control_url'], device['address'], method='POST',

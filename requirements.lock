@@ -79,3 +79,4 @@ huggingface-hub==0.36.2
 safetensors==0.8.0
 tokenizers==0.22.2
 torchaudio @ https://download-r2.pytorch.org/whl/cu130/torchaudio-2.11.0%2Bcu130-cp312-cp312-win_amd64.whl#sha256=f74949f9ace1e4a6cf9468bdb3211b9cfa0af6ea348125471ac71c8621d6c77d
+zxing-cpp==3.1.1

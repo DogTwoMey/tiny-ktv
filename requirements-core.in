@@ -8,3 +8,4 @@ pykakasi
 qrcode
 requests
 soundfile
+zxing-cpp==3.1.1
