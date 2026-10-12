@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 
@@ -6,7 +7,7 @@ from packaging.markers import default_environment
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
-from scripts.build_studio import DOCS, LOCKS, add_core_runtime, assemble, build, native_rid
+from scripts.build_studio import DOCS, LOCKS, add_core_runtime, add_mac_samplerate, assemble, build, native_rid
 
 
 def write(root, name, text="fixture"):
@@ -17,14 +18,17 @@ def write(root, name, text="fixture"):
 
 
 def source_tree(root):
+    write(root, "scripts/build_android.py")
+    write(root, "android/AndroidManifest.xml")
+    write(root, "docs/assets/workspace.jpg")
     for name in (*DOCS, *LOCKS.values(), "requirements-web.lock", "requirements-core.lock", "scripts/build_studio.py"):
         write(root, name)
     write(root, "pyproject.toml", '[project]\nversion = "0.5.0"\n')
-    write(root, "start.cmd", '@echo off\ntaskkill /T /F\npythonw.exe -m biliktv.server\n')
+    write(root, "start.cmd", '@echo off\nif exist ".venv\\Scripts\\python.exe" taskkill /T /F\n".venv\\Scripts\\pythonw.exe" -m biliktv.server\n')
     write(root, "biliktv/server.py", "CURRENT_WORKING_SOURCE = True\n")
     for name in ("index.html", "assets/app.js", "assets/app.css", "manifest.webmanifest"):
         write(root, "web/dist/" + name)
-    for name in ("package.json", "index.html", "vite.config.ts", "tsconfig.json", "src/main.tsx", "public/icon.svg"):
+    for name in ("package.json", "index.html", "guest.html", "vite.config.ts", "tsconfig.json", "src/main.tsx", "public/icon.svg"):
         write(root, "web/" + name)
     write(root, "web/package-lock.json", json.dumps({"packages": {"": {}, "node_modules/react": {}}}))
     write(root, "web/node_modules/react/LICENSE", "React license")
@@ -62,6 +66,10 @@ def test_bundle_allowlist_keeps_working_source_and_excludes_private_state(tmp_pa
     assert (destination / "licenses/web/react/LICENSE").read_text() == "React license"
     assert (destination / "licenses/nuget/component/1.0/LICENSE.txt").read_text() == "NuGet license"
     assert (destination / "vendor/downkyicore/DownKyi.Core/Source.cs").is_file()
+    assert (destination / "android/AndroidManifest.xml").is_file()
+    assert (destination / "scripts/build_android.py").is_file()
+    assert (destination / "web/guest.html").is_file()
+    assert (destination / "docs/assets/workspace.jpg").is_file()
     assert json.loads((destination / "bundle.json").read_text())["kind"] == "source-worker"
     extension = "cmd" if rid == "win-x64" else "sh"
     installer = (destination / f"install.{extension}").read_text()
@@ -87,8 +95,17 @@ def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypat
     assert archive.read_text() == "existing"
 
 
+def test_mac_samplerate_rejects_unverified_library(tmp_path, monkeypatch):
+    responses = iter([b'{"token":"fixture"}', b"invalid archive"])
+    monkeypatch.setattr("scripts.build_studio.urlopen", lambda *_a, **_k: io.BytesIO(next(responses)))
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        add_mac_samplerate(tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("rid", ("win-x64", "osx-arm64"))
-def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid):
+@pytest.mark.parametrize("full_runtime", (False, True))
+def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid, full_runtime):
     source, bridge, bundle = (tmp_path / name for name in ("source", "bridge", "bundle"))
     source_tree(source)
     write(bridge, "BiliKtv.Bridge.exe" if rid == "win-x64" else "BiliKtv.Bridge")
@@ -111,11 +128,16 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid):
     write(site, "fastapi/__init__.py")
     write(site, f"imageio_ffmpeg/binaries/{ffmpeg}", "FFMPEG")
     write(site, "bin/uvicorn.exe", "WINDOWS_WRAPPER")
+    if full_runtime:
+        for name in ("torch", "torchaudio", "audio_separator", "whisper", "stable_whisper", "transformers"):
+            write(site, name + "/__init__.py")
 
-    add_core_runtime(bundle, python, site, rid)
+    add_core_runtime(bundle, python, site, rid, full_runtime=full_runtime)
 
     manifest = json.loads((bundle / "bundle.json").read_text())
-    assert manifest["kind"] == "core-worker"
+    assert manifest["kind"] == ("runtime-worker" if full_runtime else "core-worker")
+    assert manifest["ai_dependencies_included"] is full_runtime
+    assert manifest["dependency_lock"] == (LOCKS[rid] if full_runtime else "requirements-core.lock")
     assert manifest["core_dependencies_included"] is True
     assert manifest["models_included"] is False
     assert (bundle / site_path / "fastapi/__init__.py").is_file()
@@ -126,6 +148,8 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid):
         assert (bundle / "runtime/python/python.exe").read_text() == "WINDOWS_RUNTIME"
         assert not (bundle / "runtime/python/Scripts").exists()
         assert "runtime\\python\\python.exe" in (bundle / "start.cmd").read_text()
+        assert "runtime\\python\\pythonw.exe" in (bundle / "start.cmd").read_text()
+        assert ".venv" not in (bundle / "start.cmd").read_text()
     else:
         assert (bundle / "runtime/python/bin/python3.12").read_text() == "ARM64_RUNTIME"
         assert "exec runtime/python/bin/python3.12 -m biliktv.server" in (bundle / "start.sh").read_text()

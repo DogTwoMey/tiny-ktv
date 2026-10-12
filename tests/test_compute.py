@@ -4,6 +4,39 @@ import torch
 from biliktv.separate import select_device, verify_model_device
 
 
+def test_selected_role_model_runs_both_stages_for_accompaniment(tmp_path, monkeypatch):
+    import json
+    import numpy as np
+    import soundfile as sf
+    import biliktv.separate as worker
+    source = tmp_path / "source.wav"
+    sf.write(source, np.zeros((100, 2)), 44100, subtype="FLOAT")
+    for name in (worker.VOCAL_MODEL, worker.GENDER_MODEL):
+        (tmp_path / name).write_bytes(b"model")
+    loaded = []
+    prepared = []
+
+    class Separator:
+        def load_model(self, model_filename):
+            loaded.append(model_filename)
+
+        def separate(self, audio, custom_output_names):
+            for name in custom_output_names.values():
+                sf.write(tmp_path / f"{name}.wav", np.zeros((100, 2)), 44100, subtype="FLOAT")
+
+    monkeypatch.setattr(worker, "prepare_models", lambda mode: prepared.append(mode) or tmp_path)
+    monkeypatch.setattr(worker, "select_device", lambda: (SimpleNamespace(type="cpu"), None))
+    monkeypatch.setattr(worker, "create_separator", lambda *_: Separator())
+    monkeypatch.setattr(worker, "verify_model_device", lambda *_: "CPUExecutionProvider")
+    worker.separate(source, tmp_path, "all", model_id="gender")
+    assert prepared == ["roles"]
+    assert loaded == [worker.VOCAL_MODEL, worker.GENDER_MODEL]
+    receipt = json.loads((tmp_path / "inference.json").read_text())
+    assert receipt["model_id"] == "gender" and len(receipt["stages"]) == 2
+    assert (tmp_path / "male.wav").is_file() and (tmp_path / "female.wav").is_file()
+    assert sf.info(tmp_path / "processed.wav").frames == 100
+
+
 def test_gpu_first_and_unavailable_cpu(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     assert select_device()[0].type == 'cpu'

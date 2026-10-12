@@ -25,12 +25,18 @@ class JobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     link: str = Field(default="", max_length=16384)
+    resolved_title: str | None = Field(default=None, max_length=200)
     upload_id: str | None = Field(default=None, min_length=1, max_length=128)
     page: int = Field(default=1, ge=1, le=10000)
     mode: Literal["all", "none", "male", "female"] = "all"
     key: int = Field(default=0, ge=-12, le=12)
     separation_quality: Literal["standard", "quality"] = "standard"
+    separation_model: Literal["vocal", "gender"] | None = None
     lyrics_source: Literal["online", "transcribe", "import", "none"] = "online"
+    lyrics_song: str = Field(default="", max_length=200)
+    lyrics_artist: str = Field(default="", max_length=100)
+    lyrics_text: str = Field(default="", max_length=10000)
+    lyrics_format: Literal["txt", "lrc"] | None = None
     language: Literal["auto", "zh", "ja", "en", "ko", "fr", "es", "de", "ru", "it", "pt", "th"] = "auto"
     model: Literal["turbo", "small", "large-v3"] = "turbo"
     singer_mode: Literal["off", "gender", "voices"] = "gender"

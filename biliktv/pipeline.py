@@ -83,7 +83,7 @@ def render(video, audio, output, key, runner, subtitles=None, compatible=False, 
         part.unlink(missing_ok=True)
 
 
-def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, local_video=None, subtitle_options=None, compatible=False, source_provider=None, keep_project=False, separation_quality="standard"):
+def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, local_video=None, subtitle_options=None, compatible=False, source_provider=None, keep_project=False, separation_quality="standard", separation_model=None):
     runner = runner or Runner()
     pitch_filter(key)
     if mode not in MODES:
@@ -116,15 +116,21 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
         wav = work / "source.wav"
         runner.ffmpeg("-i", audio, "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_f32le", wav)
         processed = wav
+        singer_mode = (subtitle_options or {}).get("singer_mode", "gender")
         if mode != "none" or (subtitle_options and subtitle_options.get("source", "transcribe") == "transcribe"):
             from .model_catalog import CATALOG, model_path
-            identify = (subtitle_options and subtitle_options.get("source") == "transcribe"
-                        and subtitle_options.get("singer_mode", "gender") != "off")
-            separation_mode = mode if mode in ("male", "female") else "roles" if identify else mode if mode != "none" else "all"
-            files = CATALOG["gender" if separation_mode in ("male", "female", "roles") else "vocal"]["files"]
+            identify = separation_model != "vocal" and singer_mode != "off" and bool(subtitle_options) and (
+                subtitle_options.get("source") == "transcribe" or mode != "none")
+            separation_mode = mode if mode in ("male", "female") else "roles" if identify or separation_model == "gender" else mode if mode != "none" else "all"
+            from .separate import separation_model as resolve_model
+            selected_model = resolve_model(separation_mode, separation_model)
+            files = CATALOG[selected_model]["files"]
             missing = any(not model_path(name).is_file() or model_path(name).stat().st_size != size for name, _, size, _ in files)
+            if missing and separation_mode == "roles" and subtitle_options and subtitle_options.get("source") == "online":
+                raise ValueError("男女声分离模型尚未缓存，请先在本地模型中准备")
             progress("正在准备人声分离模型…" if missing else "正在本地分离人声…")
-            runner.run(separator_command(wav, work, separation_mode, separation_quality), env=media_environment())
+            command = separator_command(wav, work, separation_mode, separation_quality, separation_model) if separation_model else separator_command(wav, work, separation_mode, separation_quality)
+            runner.run(command, env=media_environment())
             processed = work / "processed.wav" if mode != "none" else wav
             if not processed.exists():
                 raise RuntimeError("分离器未生成所需音轨")
@@ -147,11 +153,10 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
             for cue in result["cues"]:
                 cue["end"] = min(cue["end"], duration)
             result["cues"] = [cue for cue in result["cues"] if cue["start"] < cue["end"]]
-            singer_mode = (subtitle_options or {}).get("singer_mode", "gender")
-            if subtitle_options and subtitle_options.get("source") == "transcribe" and singer_mode != "off" and result["cues"]:
+            if subtitle_options and subtitle_options.get("source") == "transcribe" and singer_mode != "off" and separation_model != "vocal" and result["cues"]:
                 from .singers import identify_singers
-                progress("识别歌词中的男声与女声…" if singer_mode == "gender" else "识别演唱者并聚类音色…")
-                result = identify_singers(result, work / "male.wav", work / "female.wav", singer_mode)
+                progress("识别歌词中的男声与女声…")
+                result = identify_singers(result, work / "male.wav", work / "female.wav", "gender")
                 runner.check()
             folder = output_dir / (safe_name(title) + "_project_" + uuid.uuid4().hex[:8])
             folder.mkdir()
@@ -177,7 +182,8 @@ def make_ktv(bridge, link, page, mode, key, output_dir, progress, runner=None, l
                 result.update(version=1, title=title, duration=duration, key=key,
                               video="video" + Path(video).suffix, audio="audio.wav", reference=None,
                               stems=stems, separation_mode=mode, separation_quality=separation_quality,
-                              transcription_model=(subtitle_options or {}).get("model", "turbo"), singer_mode=singer_mode)
+                              transcription_model=(subtitle_options or {}).get("model", "turbo"),
+                              singer_mode="gender" if singer_mode == "voices" else singer_mode)
                 path = folder / "subtitles.json"
                 save_project(path, result)
                 progress("制作工程已保存，可调整混音、歌词并导出素材")

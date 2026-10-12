@@ -189,15 +189,6 @@ export default function Settings({
               <MenuItem value="none">仅保留原声 · 无本地分离</MenuItem>
             </TextField>
             <TextField
-              type="number"
-              label="默认升降调（半音）"
-              value={draft.default_key}
-              slotProps={{ htmlInput: { min: -12, max: 12 } }}
-              onChange={(event) =>
-                update("default_key", Number(event.target.value))
-              }
-            />
-            <TextField
               select
               label="歌词收集方式"
               value={draft.lyrics_source}

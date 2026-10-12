@@ -70,11 +70,17 @@ def test_real_local_video_to_playable_ktv_and_http_ranges(client, tmp_path):
     assert response.status_code == 201, response.text
     upload = response.json()
     assert upload["title"] == "练唱"
+    settings = client.get("/api/state").json()["settings"]
+    assert client.put("/api/settings", json={**settings, "default_key": -2}).status_code == 200
     response = client.post("/api/jobs", json={"upload_id": upload["id"], "mode": "none", "key": 1,
                                                "lyrics_source": "none"})
     assert response.status_code == 202, response.text
     job = wait_job(client, response.json()["id"])
     assert job["status"] == "completed", job
+    project = client.get(f"/api/assets/{job['asset_id']}/project").json()
+    assert project["key"] == 0
+    assert client.get(f"/api/assets/{job['asset_id']}/production").json()["mix_defaults"]["key"] == 0
+    assert client.app.state.studio.get("recipe", job["id"])["request"]["key"] == 0
     url = "/api/assets/" + job["asset_id"] + "/media"
     response = client.get(url, headers={"Range": "bytes=0-99"})
     assert response.status_code == 206
@@ -88,6 +94,32 @@ def test_real_local_video_to_playable_ktv_and_http_ranges(client, tmp_path):
     state = client.get("/api/state").json()
     assert "path" not in state["library"][0]
     assert client.post("/api/cast", json={"asset_id": job["asset_id"], "device_id": "x"}).status_code == 400
+
+
+def test_generate_retry_uses_original_pitch(client, tmp_path, monkeypatch):
+    studio = client.app.state.studio
+    studio.put("upload", {"id": "retry-source", "title": "retry source", "path": str(tmp_path / "source.mp4")})
+    studio.put("job", {"id": "old-generate", "status": "failed"})
+    studio.put("recipe", {"id": "old-generate", "operation": "generate",
+                          "request": {"upload_id": "retry-source", "mode": "none", "lyrics_source": "none", "key": -5}})
+    captured = {}
+
+    def make_ktv(_bridge, _link, _page, _mode, key, *_args, **_kwargs):
+        captured["pipeline_key"] = key
+        return tmp_path / "source.mp4"
+
+    def submit(_title, action, *, recipe):
+        captured["recipe"] = recipe
+        action(Runner(), lambda _stage: None, "retried-generate")
+        return {"id": "retried-generate"}
+
+    monkeypatch.setattr("biliktv.studio.make_ktv", make_ktv)
+    monkeypatch.setattr(studio, "register", lambda *_args, **_kwargs: {"id": "retry-asset", "kind": "video"})
+    monkeypatch.setattr(studio, "submit", submit)
+    response = client.post("/api/jobs/old-generate/retry")
+    assert response.status_code == 202, response.text
+    assert captured["pipeline_key"] == 0
+    assert captured["recipe"]["request"]["key"] == 0
 
 
 def test_project_import_path_escape_and_remote_import_rejected(client, tmp_path):

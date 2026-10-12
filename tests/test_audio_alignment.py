@@ -61,6 +61,26 @@ def test_alignment_uses_audio_boundaries_and_preserves_reference_lines():
         apply_alignment(data, segments)
 
 
+@pytest.mark.parametrize("trusted,probability,matched,collapsed", [
+    (False, .293, False, False), (True, .293, True, False), (True, .05, False, False), (True, .293, False, True)])
+def test_trusted_master_retains_lower_confidence_acoustic_boundaries(trusted, probability, matched, collapsed):
+    text = "输赢都潋滟"
+    data = reference_project(project(), text)
+    data["reference"] = {"text": text, "sources": [], "reviewed": trusted}
+    segment = {"text": text, "start": 5, "end": 7, "words": [
+        {"word": char, "start": 5 + i * .4, "end": 5 + (i + 1) * .4, "probability": probability}
+        for i, char in enumerate(text)]}
+    if collapsed:
+        for word in segment["words"][2:]:
+            word["end"] = word["start"]
+    cue = apply_alignment(data, [segment])["cues"][0]
+    assert bool(cue["alignment"].get("estimated")) is not matched
+    assert cue["alignment"]["uncertain"] and not cue["reviewed"]
+    if matched:
+        assert (cue["start"], cue["end"]) == (5, 7)
+        assert len(cue["words"]) == 5
+
+
 def test_partial_alignment_preserves_lyrics_and_valid_anchors():
     from biliktv.subtitles import cue_text, cue_warning, validate
     data = reference_project(project(), "晨光\n照着远方\n春风\n归来\n晨光")
@@ -218,3 +238,184 @@ def test_alignment_regions_split_around_untouched_lyrics_and_support_overlap():
     assert alignment_regions(data, role="female")[0]["indices"] == [1]
     for indices in ([], [-1], [True], [10]):
         with pytest.raises(ValueError): alignment_regions(data, indices)
+
+
+def test_adjacent_auto_aligned_roles_share_one_gap_boundary():
+    from biliktv.alignment import alignment_regions
+
+    data = reference_project(project(), "春风\n归来")
+    data["cues"][0].update(start=2, end=4, role="duet")
+    data["cues"][1].update(start=5, end=7, role="female")
+    regions = {region["role"]: region for region in alignment_regions(data)}
+
+    assert regions["duet"]["end"] == 4.5
+    assert regions["female"]["start"] == 4.5
+
+
+def test_adjacent_role_alignment_can_fill_both_regions_without_overlap(tmp_path, monkeypatch):
+    from biliktv import alignment
+    from biliktv.subtitles import validate
+
+    data = reference_project(project(), "春风\n归来")
+    data["cues"][0].update(start=2, end=4, role="duet")
+    data["cues"][1].update(start=5, end=7, role="female")
+    data["stems"] = {"vocals": "vocals.wav"}
+    (tmp_path / "vocals.wav").touch()
+
+    class Runner:
+        def check(self): pass
+        def ffmpeg(self, *args): args[-1].touch()
+
+    def fill_region(draft, *_args, **_kwargs):
+        draft["cues"][0].update(start=0, end=draft["duration"])
+        return draft
+
+    monkeypatch.setattr(alignment, "_align_region", fill_region)
+    result = alignment.align_project(data, tmp_path, Runner())
+    validate(result)
+    assert [(cue["start"], cue["end"]) for cue in result["cues"]] == [(0, 4.5), (4.5, 15)]
+
+
+@pytest.mark.parametrize("retry_fails", [False, True])
+def test_missing_lines_retry_between_reliable_anchors(monkeypatch, retry_fails):
+    import sys
+    import numpy as np
+    from types import SimpleNamespace
+    from biliktv import alignment
+    from biliktv.subtitles import cue_text
+
+    data = reference_project(project(), "晨光\n只说给你呢\n你可还记得\n归来")
+    segments = [{"text": cue_text(cue), "start": start, "end": end, "words": []}
+                for cue, (start, end) in zip(data["cues"], [(1, 3), (3, 3), (3, 3), (11, 13)])]
+    before = copy.deepcopy(segments)
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_audio=lambda _: np.zeros(15 * 16000)))
+    calls = []
+
+    def align(clip, text, **options):
+        calls.append(text)
+        assert len(clip) == 8 * 16000
+        assert options["token_step"] == 100
+        if retry_fails:
+            return None
+        assert text == "只说给你呢\n你可还记得"
+        return SimpleNamespace(to_dict=lambda: {"segments": [
+            {"text": "只说给你呢", "start": 4, "end": 5, "words": [
+                {"word": "只说给你呢", "start": 4, "end": 5, "probability": .8}]},
+            {"text": "你可还记得", "start": 5.5, "end": 7, "words": [
+                {"word": "你可还记得", "start": 5.5, "end": 7, "probability": .9}]}]})
+
+    repaired, count = alignment.repair_missing_segments(SimpleNamespace(align=align), "source.wav", data, segments)
+    result = apply_alignment(data, repaired)
+    assert count == (0 if retry_fails else 2)
+    assert bool(result["cues"][1]["alignment"].get("estimated")) == retry_fails
+    if not retry_fails:
+        assert [(cue["start"], cue["end"]) for cue in result["cues"][1:3]] == [(7, 8), (8.5, 10)]
+    assert repaired[0] == before[0] and repaired[-1] == before[-1]
+    assert segments == before
+
+
+def test_missing_line_character_retry_keeps_collapsed_words_flagged(monkeypatch):
+    import sys
+    import numpy as np
+    from types import SimpleNamespace
+    from biliktv import alignment
+
+    data = reference_project(project(), "晨光\n虎虎生威\n归来")
+    segments = [{"text": text, "start": start, "end": end, "words": []}
+                for text, start, end in [("晨光", 1, 3), ("虎虎生威", 3, 3), ("归来", 7, 9)]]
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_audio=lambda _: np.zeros(15 * 16000)))
+    calls = []
+
+    def align(clip, text, **options):
+        calls.append(text)
+        if len(calls) == 1:
+            return None
+        assert text == "虎\n虎\n生\n威"
+        return SimpleNamespace(to_dict=lambda: {"segments": [
+            {"start": start, "end": end, "words": [
+                {"word": char, "start": start, "end": end, "probability": .8}]}
+            for char, start, end in [("虎", .5, 1), ("虎", 1, 1), ("生", 1, 1), ("威", 1.5, 2)]]})
+
+    repaired, count = alignment.repair_missing_segments(SimpleNamespace(align=align), "source.wav", data, segments)
+    cue = apply_alignment(data, repaired)["cues"][1]
+    assert count == 1 and len(calls) == 2
+    assert (cue["start"], cue["end"]) == (3.5, 5)
+    assert cue["alignment"]["uncertain"] and not cue["alignment"].get("estimated")
+    assert "words" not in cue
+
+
+def test_missing_line_retry_propagates_gpu_failure(monkeypatch):
+    import sys
+    import numpy as np
+    from types import SimpleNamespace
+    from biliktv import alignment
+
+    data = reference_project(project(), "晨光")
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_audio=lambda _: np.zeros(15 * 16000)))
+
+    def align(*args, **options):
+        raise RuntimeError("CUDA out of memory")
+
+    with pytest.raises(RuntimeError, match="CUDA"):
+        alignment.repair_missing_segments(SimpleNamespace(align=align), "source.wav", data,
+                                          [{"text": "晨光", "start": 0, "end": 0, "words": []}])
+
+
+def test_trusted_retry_realigns_neighbor_that_clipped_the_missing_phrase(monkeypatch):
+    import sys
+    import numpy as np
+    from types import SimpleNamespace
+    from biliktv import alignment
+
+    data = reference_project(project(), "晨光\n春风\n归来\n晚风")
+    data["reference"] = {"text": "晨光\n春风\n归来\n晚风", "sources": [], "reviewed": True}
+    segments = [{"text": text, "start": start, "end": end, "words": []}
+                for text, start, end in [("晨光", 1, 3), ("春风", 3, 3), ("归来", 7, 9), ("晚风", 12, 14)]]
+    before = copy.deepcopy(segments)
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_audio=lambda _: np.zeros(15 * 16000)))
+    calls = []
+
+    def align(clip, text, **options):
+        calls.append(text)
+        if text in ("春风", "春\n风"):
+            return None
+        assert text == "晨光\n春风\n归来\n晚风" and len(clip) == 15 * 16000
+        return SimpleNamespace(to_dict=lambda: {"segments": [
+            {"text": text, "start": start, "end": end, "words": []}
+            for text, start, end in [("晨光", 1, 3), ("春风", 8, 10), ("归来", 10.5, 12), ("晚风", 12.5, 14.5)]]})
+
+    repaired, count = alignment.repair_missing_segments(SimpleNamespace(align=align), "source.wav", data, segments)
+    assert count == 1 and len(calls) == 3
+    assert (repaired[1]["start"], repaired[1]["end"]) == (8, 10)
+    assert repaired[2]["start"] == 10.5
+    assert segments == before
+
+
+@pytest.mark.parametrize("boundary", ["auto", "manual", "selected"])
+def test_full_trusted_retry_uses_context_across_automatic_role_boundaries(tmp_path, monkeypatch, boundary):
+    from types import SimpleNamespace
+    from biliktv import alignment
+
+    data = reference_project(project(), "晨光\n春风\n归来")
+    data["reference"] = {"text": "晨光\n春风\n归来", "sources": [], "reviewed": True}
+    for cue, (start, end) in zip(data["cues"], [(1, 3), (3, 7), (7, 9)]):
+        cue.update(start=start, end=end)
+    for index in (0, 2):
+        data["cues"][index].update(role="female", role_source="auto")
+    if boundary == "manual":
+        data["cues"][0]["role_source"] = "manual"
+    data["cues"][1]["alignment"] = {"estimated": True, "uncertain": True, "probability": 0}
+    data["stems"] = {"vocals": "vocals.wav"}
+    (tmp_path / "vocals.wav").touch()
+    calls = []
+
+    def align_region(draft, folder, runner, progress, *, source, separated):
+        calls.append([cue["tokens"][0]["text"] for cue in draft["cues"]])
+        assert separated
+        return draft
+
+    monkeypatch.setattr(alignment, "_align_region", align_region)
+    runner = SimpleNamespace(check=lambda: None, ffmpeg=lambda *args: args[-1].touch())
+    alignment.align_project(data, tmp_path, runner, indices=[1] if boundary == "selected" else None)
+    assert calls == ([["晨光", "春风", "归来"]] if boundary == "auto" else
+                     [["春风"]] if boundary == "selected" else [["春风"], ["晨光"], ["归来"]])

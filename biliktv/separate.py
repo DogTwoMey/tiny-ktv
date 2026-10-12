@@ -96,15 +96,23 @@ def create_separator(work, models, device, quality="standard"):
     return separator
 
 
-def separate(source, work, mode, quality="standard"):
+def separation_model(mode, model_id=None):
+    expected = "gender" if mode in ("male", "female", "roles") else "vocal"
+    if model_id is not None and model_id not in ({"vocal", "gender"} if mode == "all" else {expected}):
+        raise ValueError("所选模型未接入该声部分离方式")
+    return model_id or expected
+
+
+def separate(source, work, mode, quality="standard", model_id=None):
     import numpy as np
     import soundfile as sf
     if mode not in ("all", "male", "female", "roles") or quality not in ("standard", "quality"):
         raise ValueError("未知分离模式或质量设置")
-    models = prepare_models(mode)
+    selected_model = separation_model(mode, model_id)
+    models = prepare_models("roles" if selected_model == "gender" else mode)
     device, fallback = select_device()
     source_info = sf.info(source)
-    receipt = {"device": device.type, "fallback_reason": fallback, "quality": quality,
+    receipt = {"device": device.type, "fallback_reason": fallback, "quality": quality, "model_id": selected_model,
                "source": {"sample_rate": source_info.samplerate, "frames": source_info.frames,
                           "channels": source_info.channels}, "output_encoding": source_info.subtype,
                "parameters": {"mdx_overlap": .5 if quality == "quality" else .25,
@@ -127,11 +135,11 @@ def separate(source, work, mode, quality="standard"):
 
     run_model(VOCAL_MODEL, source, {"Instrumental": "instrumental", "Vocals": "vocals"})
     instrumental = work / "instrumental.wav"
-    if mode == "all":
+    if mode == "all" and selected_model == "vocal":
         shutil.copy2(instrumental, work / "processed.wav")
         return
     run_model(GENDER_MODEL, work / "vocals.wav", {"Male": "male", "Female": "female"})
-    if mode == "roles":
+    if mode in ("roles", "all"):
         shutil.copy2(instrumental, work / "processed.wav")
         return
     keep = work / ("female.wav" if mode == "male" else "male.wav")
@@ -152,4 +160,4 @@ def separate(source, work, mode, quality="standard"):
 
 
 if __name__ == "__main__":
-    separate(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "standard")
+    separate(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "standard", sys.argv[5] if len(sys.argv) > 5 else None)

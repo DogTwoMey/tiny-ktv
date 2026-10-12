@@ -1,6 +1,25 @@
 """Source providers keep platform resolution outside the media pipeline."""
+import re
+
 from .links import parse_share, resolve_short_link
 from .runtime import Bridge
+
+
+def lyric_query(title, description=""):
+    """Suggest editable song and singer names from public video metadata."""
+    def field(labels):
+        match = re.search(rf"(?im)^\s*(?:{labels})\s*[:：]\s*([^\r\n]+)", description)
+        return match.group(1).strip().strip("《》「」『』 ") if match else ""
+
+    song = field(r"歌名|曲名|歌曲名称|歌曲|song|title")
+    artist = field(r"演唱|歌手|主唱|原唱|vocals?|artist")
+    if not song:
+        song = re.sub(r"^(?:[【\[][^】\]]+[】\]]\s*)+", "", title).strip()
+        song = re.split(r"\s*[【\[（(]", song, maxsplit=1)[0].strip() or title.strip()
+    if not artist:
+        match = re.match(r"^\s*[【\[](.+?)(?:原创|翻唱|演唱|cover)[】\]]", title, re.I)
+        artist = match.group(1).strip() if match else ""
+    return {"song": song[:200], "artist": artist[:100]}
 
 
 class BilibiliSource:
@@ -16,6 +35,7 @@ class BilibiliSource:
         link = parse_share(text, resolve_short_link)
         result = self.bridge.call("resolve", id=link.id)
         return {"provider": self.id, "link": link.url, "title": result["title"], "selected_page": link.page,
+                **lyric_query(result["title"], result.get("description", "")),
                 "pages": [{"page": p["page"], "part": p["title"]} for p in result["pages"]]}
 
     def close(self):

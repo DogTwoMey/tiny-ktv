@@ -34,6 +34,24 @@ def test_optional_word_timing_roundtrip_keeps_version_one(tmp_path):
     assert "\\kf" not in (tmp_path / "static.ass").read_text(encoding="utf-8-sig")
 
 
+def test_manual_timing_blocks_roundtrip_shift_and_invalidation(tmp_path):
+    data = project()
+    cue = data["cues"][0]
+    cue["timing_blocks"] = [{"text": "未来へ", "start": .9, "end": 2.9}]
+    cue["word_timing_source"] = "manual"
+    save_project(tmp_path / "blocks.json", data)
+    restored = load_project(tmp_path / "blocks.json")
+    assert restored == data
+    shifted = shift_cues(restored, [0], .25)
+    assert shifted["cues"][0]["timing_blocks"] == [{"text": "未来へ", "start": 1.15, "end": 3.15}]
+    cue["tokens"][0]["text"] = "過去"
+    invalidate_word_timing(cue, restored["cues"][0])
+    assert "timing_blocks" not in cue and "words" not in cue
+    restored["cues"][0]["timing_blocks"][0]["end"] = 5
+    with pytest.raises(ValueError, match="逐字时间"):
+        validate(restored)
+
+
 @pytest.mark.parametrize("words", [[], None, [{"text": "", "start": 1, "end": 2}],
     [{"text": "別の歌詞", "start": 1, "end": 2}],
     [{"text": "未来へ", "start": float("nan"), "end": 2}],

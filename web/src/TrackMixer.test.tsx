@@ -27,6 +27,7 @@ it("starts singer controls collapsed under their gender with accessible expansio
   const parent = { ...child, id: "female", label: "女声", children: [child, { ...child, id: "singer:female-2", label: "角色乙" }] };
   const html = renderToStaticMarkup(<TrackMixer tracks={[parent]} time={0} duration={10} onSeek={() => {}} onToggleMute={() => {}} onToggleSolo={() => {}} onGainChange={() => {}} />);
   expect(html).toContain('aria-label="女声角色片段" aria-expanded="false"');
+  expect(html).toMatch(/aria-label="女声角色片段"[^>]*><span class="track-mixer-swatch"/);
   expect(html).toMatch(/class="track-mixer-children" id="[^"]+" hidden=""/);
   expect(html).toContain('aria-label="角色甲静音"');
   expect(html).toContain('aria-label="角色乙音量"');

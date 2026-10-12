@@ -12,9 +12,15 @@ import {
   replaceCue,
   singerTimelineColor,
   timingWarning,
+  alignmentHighlight,
   alignedReferenceCues,
   lyricCoverage,
   lyricHighlightColor,
+  lyricCharacters,
+  wordsFromTimingBlocks,
+  adjustTimingBlock,
+  reflowCues,
+  cueText,
 } from "./lyrics";
 import type { Cue, Project } from "./types";
 
@@ -29,6 +35,77 @@ const cue: Cue = {
   reviewed: true,
 };
 describe("lyric playback and edits", () => {
+  it("reflows existing lyrics without losing acoustic gaps, ruby, roles or text", () => {
+    const row: Cue = { start: .5, end: 4, tokens: [{ text: "你", ruby: "nǐ" }, { text: "好世界", ruby: "" }],
+      words: [{ text: "你好", start: 1, end: 2 }, { text: "世界", start: 2.5, end: 3.5 }],
+      timing_blocks: [{ text: "你好世界", start: .5, end: 4 }], role: "female", singer_id: "female-2", reviewed: true };
+    const project: Project = { version: 1, title: "Reflow", language: "zh", video: "v", audio: "a", duration: 8,
+      key: 0, cues: [row], reference: { text: "你好世界", reviewed: true } };
+    const split = reflowCues(project, "{你|nǐ}好\n世界");
+    expect(split.cues.map(cue => [cueText(cue), cue.start, cue.end])).toEqual([["你好", .5, 2], ["世界", 2.5, 4]]);
+    expect(split.cues.flatMap(cue => cue.words || [])).toEqual(row.words);
+    expect(split.cues.flatMap(cue => cue.timing_blocks || [])).toEqual([
+      { text: "你好", start: .5, end: 2 }, { text: "世界", start: 2.5, end: 4 }]);
+    expect(split.cues.every(cue => cue.role === "female" && cue.singer_id === "female-2" && !cue.reviewed)).toBe(true);
+    expect(split.cues[0].tokens[0].ruby).toBe("nǐ");
+    expect(split.reference).toBe(project.reference);
+    expect(reflowCues(split, "{你|nǐ}好世界").cues[0].words).toEqual(row.words);
+    const insideGroup = reflowCues(project, "{你|nǐ}\n好 世界");
+    expect(insideGroup.cues[1].words).toEqual([{ text: "好 ", start: 1.5, end: 2 }, { text: "世界", start: 2.5, end: 3.5 }]);
+    expect(reflowCues(project, "{你|nǐ}好世界").cues[0]).toBe(row);
+    const provisional = reflowCues({ ...project, cues: [{ ...row, words: undefined, timing_blocks: undefined }] }, "你好\n世界");
+    expect(provisional.cues.map(cue => [cue.start, cue.end])).toEqual([[.5, 2.25], [2.25, 4]]);
+    expect(provisional.cues.every(cue => cue.alignment?.estimated)).toBe(true);
+    const unicode = { ...row, tokens: [{ text: "𠮷你好", ruby: "" }], timing_blocks: undefined,
+      words: [{ text: "𠮷你好", start: 1, end: 4 }] };
+    expect(reflowCues({ ...project, cues: [unicode] }, "𠮷\n你好").cues[0].words).toEqual([{ text: "𠮷", start: 1, end: 2 }]);
+    expect(() => reflowCues(project, "你好世")).toThrow("原有歌词");
+    expect(() => reflowCues({ ...split, cues: [split.cues[0], { ...split.cues[1], singer_id: "female-1" }] }, "你好世界"))
+      .toThrow("演唱者");
+    expect(project.cues[0]).toBe(row);
+    expect(row.words![0].end).toBe(2);
+  });
+  it("creates uniform character times within each colored block while retaining punctuation", () => {
+    const blocks = [{ text: "“只说 ", start: 1, end: 2 }, { text: "给你呢。”", start: 2.5, end: 5.5 }];
+    expect(lyricCharacters("“只说 给你呢。”")).toEqual(["“只", "说 ", "给", "你", "呢。”"]);
+    const words = wordsFromTimingBlocks("“只说 给你呢。”", 1, 6, blocks);
+    expect(words).toEqual([{ text: "“只", start: 1, end: 1.5 }, { text: "说 ", start: 1.5, end: 2 },
+      { text: "给", start: 2.5, end: 3.5 }, { text: "你", start: 3.5, end: 4.5 }, { text: "呢。”", start: 4.5, end: 5.5 }]);
+    expect(() => wordsFromTimingBlocks("只说给你呢", 1, 6, blocks)).toThrow("一致");
+    expect(() => wordsFromTimingBlocks("你好", 1, 6, [{ text: "你好", start: 1, end: 1.001 }])).toThrow("逐词");
+  });
+  it("resizes block edges independently while retaining gaps and neighboring times", () => {
+    const blocks = [{ text: "只说", start: 1, end: 2 }, { text: "给你", start: 2, end: 3 }, { text: "呢", start: 3, end: 4 }];
+    const trimmedStart = adjustTimingBlock(blocks, 1, 2.25, 3, 1, 4, "start");
+    const trimmedBoth = adjustTimingBlock(trimmedStart, 1, 2.25, 2.75, 1, 4, "end");
+    expect(trimmedBoth.map(block => [block.start, block.end])).toEqual([[1, 2], [2.25, 2.75], [3, 4]]);
+    expect(trimmedBoth[0]).toBe(blocks[0]);
+    expect(trimmedBoth[2]).toBe(blocks[2]);
+    expect(wordsFromTimingBlocks("只说给你呢", 1, 4, trimmedBoth)).toHaveLength(5);
+    expect(blocks[0].end).toBe(2);
+  });
+  it("clamps every edge at neighbors, cue bounds and the minimum character duration", () => {
+    const blocks = [{ text: "只说", start: 1.2, end: 2 }, { text: "给你", start: 2.2, end: 2.8 }, { text: "呢", start: 3, end: 3.8 }];
+    expect(adjustTimingBlock(blocks, 1, 0, 2.8, 1, 4, "start")[1]).toEqual({ ...blocks[1], start: 2 });
+    expect(adjustTimingBlock(blocks, 1, 2.2, 9, 1, 4, "end")[1]).toEqual({ ...blocks[1], end: 3 });
+    expect(adjustTimingBlock(blocks, 0, -1, 2, 1, 4, "start")[0].start).toBe(1);
+    expect(adjustTimingBlock(blocks, 2, 3, 9, 1, 4, "end")[2].end).toBe(4);
+    expect(adjustTimingBlock(blocks, 1, 9, 2.8, 1, 4, "start")[1].start).toBeCloseTo(2.79);
+    expect(adjustTimingBlock(blocks, 1, 2.2, 0, 1, 4, "end")[1].end).toBeCloseTo(2.21);
+    const precise = [{ text: "只", start: 1, end: 2.0004 }, { text: "说", start: 2.2, end: 2.8 }, { text: "呢", start: 3.0006, end: 4 }];
+    expect(adjustTimingBlock(precise, 1, 0, 2.8, 1, 4, "start")[1].start).toBe(2.0004);
+    expect(adjustTimingBlock(precise, 1, 2.2, 9, 1, 4, "end")[1].end).toBe(3.0006);
+    const short = [{ text: "呢", start: 1.1, end: 1.11 }];
+    expect(wordsFromTimingBlocks("呢", 1.1, 1.11, adjustTimingBlock(short, 0, 0, 1.11, 1.1, 1.11, "start"))).toHaveLength(1);
+    expect(() => adjustTimingBlock(blocks, 1, NaN, 2.8, 1, 4, "start")).toThrow("有效秒数");
+  });
+  it("preserves block grouping when shifting time and clears it after lyric edits", () => {
+    const row = { ...cue, timing_blocks: [{ text: "你好", start: 1, end: 3 }] };
+    const project: Project = { version: 1, title: "Blocks", language: "zh", video: "v", audio: "a", duration: 8, key: 0, cues: [row] };
+    expect(shiftCues(project, [0], .25).cues[0].timing_blocks).toEqual([{ text: "你好", start: 1.25, end: 3.25 }]);
+    expect(editCue(row, "您好", 1, 3).timing_blocks).toBeUndefined();
+    expect(editCue(row, "{你|ni}好", 1, 3).timing_blocks).toEqual(row.timing_blocks);
+  });
   it("exposes only aligned lines from a lyric reference", () => {
     const aligned = { ...cue, alignment: { uncertain: false, probability: .95 } };
     const estimated = { ...cue, start: 3, end: 5, alignment: { uncertain: true, probability: .2, estimated: true } };
@@ -140,5 +217,8 @@ describe("lyric playback and edits", () => {
   it("distinguishes provisional line timing from missing character alignment", () => {
     expect(timingWarning({ ...cue, alignment: { estimated: true } })).toBe("时间待打点");
     expect(timingWarning({ ...cue, words: undefined, alignment: { word_detail: "unavailable" } })).toBe("逐字待校");
+    expect(alignmentHighlight({ ...cue, alignment: { estimated: true, uncertain: true } })).toBe("unmatched");
+    expect(alignmentHighlight({ ...cue, alignment: { uncertain: true } })).toBe("uncertain");
+    expect(alignmentHighlight(cue)).toBe("");
   });
 });

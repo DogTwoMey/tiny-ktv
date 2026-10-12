@@ -6,14 +6,14 @@ import type { PlaybackClock } from "./output";
 
 interface Ticket { ticket: string; url: string; expires: number; overlay: boolean }
 
-export default function OutputControls({ asset, clock }: { asset: Asset; clock: RefObject<PlaybackClock> }) {
+export default function OutputControls({ asset, clock }: { asset?: Asset; clock: RefObject<PlaybackClock> }) {
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const assetId = useRef(asset.id);
+  const assetId = useRef(asset?.id);
   const liveTickets = useRef<Ticket[]>([]);
   liveTickets.current = tickets;
-  assetId.current = asset.id;
+  if (asset) assetId.current = asset.id;
   useEffect(() => {
     const revoke = () => {
       for (const ticket of liveTickets.current)
@@ -30,7 +30,7 @@ export default function OutputControls({ asset, clock }: { asset: Asset; clock: 
       inFlight = true;
       try {
         await Promise.all(tickets.map((ticket) => api(`/output/${ticket.ticket}`, {
-          method: "PUT", body: JSON.stringify({ ...clock.current, asset_id: assetId.current }),
+          method: "PUT", body: JSON.stringify({ ...clock.current, ...(assetId.current ? { asset_id: assetId.current } : {}) }),
         })));
         if (active) setError("");
       } catch (cause) { if (active) setError((cause as Error).message); }
@@ -39,18 +39,22 @@ export default function OutputControls({ asset, clock }: { asset: Asset; clock: 
     if (tickets.length) void send();
     const timer = setInterval(() => { if (tickets.length) void send(); }, 1000);
     return () => { active = false; clearInterval(timer); };
-  }, [tickets, clock, asset.id]);
+  }, [tickets, clock, asset?.id]);
   const create = async (overlay: boolean) => {
+    if (!asset) return;
+    const popup = overlay ? null : window.open("about:blank", "_blank");
+    if (popup) popup.opener = null;
     setBusy(true); setError("");
     try {
       const ticket = await post<Omit<Ticket, "overlay">>("/output", { asset_id: asset.id, ...clock.current, overlay });
       setTickets((current) => [...current, { ...ticket, overlay }]);
-    } catch (cause) { setError((cause as Error).message); }
+      if (popup) popup.location.replace(ticket.url);
+    } catch (cause) { popup?.close(); setError((cause as Error).message); }
     finally { setBusy(false); }
   };
   return <details className="output-controls"><summary>投影、第二屏与直播输出</summary>
     <Typography variant="body2" color="text.secondary" sx={{ my: 1 }}>保持本页播放，新窗口跟随歌曲与歌词。OBS 浏览器源建议设置 1920 × 1080。</Typography>
-    <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", mb: 1 }}><Button disabled={busy || tickets.some((item) => !item.overlay)} onClick={() => void create(false)}>创建舞台画面</Button><Button disabled={busy || tickets.some((item) => item.overlay)} onClick={() => void create(true)}>创建透明歌词源</Button></Stack>
+    <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", mb: 1 }}><Button disabled={!asset || busy || tickets.some((item) => !item.overlay)} onClick={() => void create(false)}>创建并打开舞台画面</Button><Button disabled={!asset || busy || tickets.some((item) => item.overlay)} onClick={() => void create(true)}>创建透明歌词源</Button></Stack>
     {tickets.map((ticket) => <Stack key={ticket.ticket} spacing={1} sx={{ my: 2 }}>
       <TextField size="small" label={ticket.overlay ? "OBS 透明歌词地址" : "舞台显示地址"} value={ticket.url} slotProps={{ input: { readOnly: true } }} />
       <Stack direction="row" spacing={1}><Button component="a" href={ticket.url} target="_blank" rel="noreferrer">打开画面</Button><Button onClick={async () => {

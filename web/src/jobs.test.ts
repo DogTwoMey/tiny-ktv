@@ -1,6 +1,21 @@
 import { expect, it } from "vitest";
-import { activeEditorJob, visibleJobs } from "./jobs";
-import type { Job } from "./types";
+import { activeEditorJob, visibleJobs, libraryProjects, projectAsset, processingJobs, jobDestination } from "./jobs";
+import type { Asset, Job } from "./types";
+
+it("groups outputs by project ID and keeps same-title projects separate", () => {
+  const project: Asset = { id: "one", kind: "project", title: "Song", created_at: 1 };
+  const other: Asset = { ...project, id: "two" };
+  const output: Asset = { ...project, id: "output", kind: "video", project_id: "one" };
+  const standalone: Asset = { ...output, id: "standalone", project_id: "standalone" };
+  const assets = [output, other, project, standalone];
+  expect(libraryProjects(assets)).toEqual([other, project, standalone]);
+  expect(projectAsset(output, assets)).toBe(project);
+  const job: Job = { id: "job", title: "Song", project_id: "one", asset_id: "output", operation: "export", created_at: 1, status: "running", stage: "" };
+  expect(activeEditorJob([job], "one")).toBe(job);
+  expect(activeEditorJob([job], "two")).toBeUndefined();
+  expect(jobDestination(job, assets)?.route).toEqual({ page: "library", assetId: "one", tab: "mix" });
+  expect(processingJobs([job, { ...job, id: "done", status: "completed" }, { ...job, id: "failed", status: "failed" }, { ...job, id: "harmony", operation: "harmony" }])).toEqual([job]);
+});
 
 it("keeps the running job and all queued jobs beyond the history limit", () => {
   const history: Job[] = Array.from({ length: 15 }, (_, index) => ({

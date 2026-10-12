@@ -1,8 +1,9 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [react()],
+  publicDir: mode === "android" ? false : "public",
   server: {
     proxy: {
       "/api": {
@@ -13,5 +14,11 @@ export default defineConfig({
       },
     },
   },
-  build: { target: "es2022" },
-});
+  build: {
+    target: "es2022",
+    ...(mode === "android" ? {
+      outDir: "dist-android",
+      rolldownOptions: { input: "guest.html" },
+    } : {}),
+  },
+}));

@@ -53,7 +53,7 @@ export default function TrackMixer({ tracks, time, duration, onSeek, onToggleMut
         <div className="track-mixer-identity">
           {hasChildren ? <button type="button" className="track-mixer-expand" aria-label={`${track.label}角色片段`} aria-expanded={isExpanded} aria-controls={`${groupId}-${track.id}`}
             onClick={() => setExpanded(previous => previous.includes(track.id) ? previous.filter(id => id !== track.id) : [...previous, track.id])}>
-            <span aria-hidden="true">{isExpanded ? "▾" : "▸"}</span><span className="track-mixer-swatch" aria-hidden="true" /><span className="track-mixer-name">{track.label}</span><span className="track-mixer-count">{track.children!.length}</span>
+            <span className="track-mixer-swatch" aria-hidden="true" /><span className="track-mixer-name">{track.label}</span><span className="track-mixer-count">{track.children!.length}</span><span className="track-mixer-chevron" aria-hidden="true">{isExpanded ? "▾" : "▸"}</span>
           </button> : <><span className="track-mixer-swatch" aria-hidden="true" /><span className="track-mixer-name" title={track.label}>{track.label}</span></>}
           {!track.available && <span className="track-mixer-unavailable">{track.unavailableReason || "未生成"}</span>}
         </div>

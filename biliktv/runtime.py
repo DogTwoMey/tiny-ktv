@@ -37,8 +37,8 @@ def media_environment():
     return env
 
 
-def separator_command(source, work, mode, quality="standard"):
-    args = [str(source), str(work), mode] + ([quality] if quality != "standard" else [])
+def separator_command(source, work, mode, quality="standard", model_id=None):
+    args = [str(source), str(work), mode] + ([quality] if quality != "standard" or model_id else []) + ([model_id] if model_id else [])
     if PACKAGED:
         return [str(ROOT / "runtime/python/python.exe"), "-I", "-B", "-X", "utf8",
                 str(ROOT / "runtime/app/bootstrap.py"), "separate", *args]

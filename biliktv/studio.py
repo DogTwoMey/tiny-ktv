@@ -57,7 +57,7 @@ class Studio:
         self.lock = threading.RLock()
         self._close_lock = threading.Lock()
         self._closed = self._closing = False
-        self.db = self.executor = None
+        self.db = self.executor = self.media_executor = None
         self.runners = {}
         self.futures = {}
         self.bridges = {}
@@ -69,8 +69,9 @@ class Studio:
             self.uploads.mkdir(exist_ok=True)
             self.db = sqlite3.connect(self.root / "studio.sqlite3", check_same_thread=False)
             self.db.execute("CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, data TEXT, PRIMARY KEY(kind,id))")
-            # NOTE: One worker owns the GPU; requests remain responsive while inference runs.
-            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ktv-media")
+            # NOTE: Model jobs share one GPU lane; independent media jobs use a bounded lane.
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ktv-model")
+            self.media_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ktv-media")
             for job in self.records("job"):
                 if job["status"] in ("queued", "running"):
                     job.update(status="failed", stage="处理服务已重启，请重新提交任务", error="任务中断")
@@ -116,7 +117,16 @@ class Studio:
         assets = self.records("asset")
         titles = {asset["id"]: asset["title"] for asset in assets}
         jobs = self.records("job")
+        by_id = {asset["id"]: asset for asset in assets}
         for job in jobs:
+            source = by_id.get(job.get("source_asset_id"))
+            output = by_id.get(job.get("asset_id"))
+            if source and output and source["kind"] == "project" and source["id"] != output["id"]:
+                output.setdefault("source_asset_id", source["id"])
+        for asset in assets:
+            asset["project_id"] = self.project_id(asset["id"], by_id)
+        for job in jobs:
+            job.setdefault("project_id", self.project_id(job.get("source_asset_id") or job.get("asset_id"), by_id) if job.get("source_asset_id") or job.get("asset_id") else job["id"])
             if job.get("operation") == "generate" and job["status"] == "completed":
                 job["title"] = titles.get(job.get("asset_id"), job["title"])[:200]
         library = []
@@ -128,15 +138,23 @@ class Studio:
                     project = load_project(asset["path"])
                     playable = Path(asset["path"]).parent / project.get("preview", "preview.mp4")
                     public["readiness"] = ["可编辑"] + (["可播放"] if playable.is_file() else ["媒体不可用"])
+                    segments = ((project.get("harmony") or {}).get("analysis") or {}).get("segments", [])
+                    public["todo"] = {
+                        "import": int(not project["cues"]),
+                        "align": sum(bool((cue.get("alignment") or {}).get("estimated")) for cue in project["cues"]),
+                        "lyrics-review": sum(not cue.get("reviewed") for cue in project["cues"]),
+                        "harmony-review": sum(not segment.get("reviewed") for segment in segments),
+                    }
                     if not project["cues"]:
                         public["readiness"].append("待添加歌词")
                     elif any(cue.get("alignment", {}).get("estimated") for cue in project["cues"]):
                         public["readiness"].append("待对齐")
                     if any(not cue.get("reviewed") for cue in project["cues"]) or any(not segment.get("reviewed") for segment in ((project.get("harmony") or {}).get("analysis") or {}).get("segments", [])):
                         public["readiness"].append("待复核")
-                    outputs = [item for item in assets if item.get("source_asset_id") == asset["id"] and item.get("source_revision")]
+                    outputs = [item for item in assets if item.get("project_id") == asset["id"] and item.get("source_revision")]
                     if outputs and outputs[0]["source_revision"] != hashlib.sha256(Path(asset["path"]).read_bytes()).hexdigest():
                         public["readiness"].append("输出过期")
+                        public["todo"]["output"] = 1
                 except (ValueError, OSError):
                     public["readiness"] = ["工程不可用"]
             elif Path(asset["path"]).is_file():
@@ -184,9 +202,66 @@ class Studio:
     def asset_busy(self, identifier):
         """Share the project lease across historical library aliases of one file."""
         with self.lock:
+            project_id = self.project_id(identifier)
             path = os.path.normcase(str(Path(self.get("asset", identifier)["path"]).resolve()))
-            return any(os.path.normcase(str(Path(self.get("asset", active)["path"]).resolve())) == path
+            return any(self.project_id(active) == project_id or os.path.normcase(str(Path(self.get("asset", active)["path"]).resolve())) == path
                        for active in self.busy_assets)
+
+    def project_id(self, identifier, assets=None):
+        if assets is None:
+            assets = {asset["id"]: asset for asset in self.records("asset")}
+            for job in self.records("job"):
+                source = assets.get(job.get("source_asset_id"))
+                output = assets.get(job.get("asset_id"))
+                if source and output and source["kind"] == "project" and source["id"] != output["id"]:
+                    output.setdefault("source_asset_id", source["id"])
+        seen = set()
+        while identifier in assets and identifier not in seen:
+            seen.add(identifier)
+            asset = assets[identifier]
+            if asset["kind"] == "project":
+                return identifier
+            parent = asset.get("project_id") or asset.get("source_asset_id")
+            if parent not in assets:
+                break
+            identifier = parent
+        return identifier
+
+    def open_workspace(self, identifier):
+        with self.lock:
+            asset = self.get("asset", identifier)
+            root = self.get("asset", self.project_id(identifier))
+            if root["kind"] == "project":
+                return {"asset": {key: value for key, value in root.items() if key != "path"}}
+            if asset["kind"] != "video":
+                raise ValueError("请导入可编辑工程或视频素材")
+            sidecar = Path(asset["path"]).parent / "subtitles.json"
+            if sidecar.is_file():
+                try:
+                    value = load_project(sidecar)
+                    related = {value["video"], value.get("preview", "preview.mp4"), "ktv.mp4"}
+                    if Path(asset["path"]).name in related:
+                        project = self.register(sidecar)
+                        self.put("asset", {**asset, "project_id": project["id"]})
+                        return {"asset": {key: value for key, value in project.items() if key != "path"}}
+                except (ValueError, OSError):
+                    pass
+
+            def action(runner, progress, job_id):
+                path = make_ktv(None, None, 1, "none", 0, self.output, progress, runner,
+                                local_video=asset["path"], compatible=True, keep_project=True)
+                project = load_project(path)
+                project["title"] = asset["title"]
+                save_project(path, project)
+                self.preview(path, runner)
+                runner.check()
+                with self.lock:
+                    project_asset = self.register(path, id=job_id)
+                    self.put("asset", {**asset, "project_id": project_asset["id"]})
+                return project_asset
+
+            return {"job": self.submit(asset["title"] + " · 准备编辑工程", action, identifier,
+                                       {"operation": "workspace", "asset_id": identifier})}
 
     def check_revision(self, identifier, expected):
         """Reject asynchronous writeback when another editor changed the project."""
@@ -227,7 +302,7 @@ class Studio:
             current = self.project(identifier)
             if edits.get("revision") != current["revision"]:
                 raise Conflict("工程已被其他窗口修改，请重新载入后再保存")
-            return self.save(identifier, {**current, **copy.deepcopy(edits)})
+            return self.save(identifier, {**current, **copy.deepcopy(edits)}, keep_estimated=True)
 
     def save(self, identifier, project, *, keep_estimated=False):
         """Save only the current revision, preserving immutable media references."""
@@ -351,7 +426,8 @@ class Studio:
                 raise Conflict("该工程已有对齐或导出任务")
             identifier = uuid.uuid4().hex
             job = {"id": identifier, "title": title[:200], "status": "queued", "stage": "等待处理",
-                   "created_at": time.time(), "retryable": recipe is not None}
+                   "created_at": time.time(), "retryable": recipe is not None,
+                   "project_id": self.project_id(asset_id) if asset_id and (recipe or {}).get("operation") != "workspace" else identifier}
             if asset_id:
                 job["asset_id"] = asset_id
                 job["source_asset_id"] = asset_id
@@ -379,7 +455,9 @@ class Studio:
                     asset = action(runner, progress, identifier)
                     runner.check()
                     job.update(status="completed", stage="工程已就绪" if asset["kind"] == "project" else "已完成",
-                               asset_id=asset["id"])
+                               asset_id=asset["id"], project_id=self.project_id(asset["id"]))
+                    if job.get("operation") == "generate":
+                        job["title"] = asset["title"][:200]
                 except Cancelled:
                     job.update(status="cancelled", stage="已取消")
                 except (ValueError, Conflict) as error:
@@ -398,17 +476,34 @@ class Studio:
                             bridge.close()
                         self.busy_assets.discard(asset_id)
 
-            self.futures[identifier] = (self.executor.submit(work), asset_id)
+            operation = recipe.get("operation") if recipe else None
+            request = recipe.get("request", {}) if operation == "generate" else {}
+            media_only = operation in ("export", "import", "produce", "preview_mix", "stem", "workspace") or (
+                operation == "harmony" and recipe.get("model", "spectral") == "spectral") or (
+                operation == "generate" and request.get("mode") == "none" and
+                request.get("lyrics_source") not in ("online", "transcribe"))
+            executor = self.media_executor if media_only else self.executor
+            self.futures[identifier] = (executor.submit(work), asset_id)
             return dict(job)
 
     def generate(self, request):
         """Feed registered local media or a canonical Bilibili link into the pipeline."""
         from .links import parse_share, resolve_short_link
+        request = request.model_copy(update={"key": 0})
         if bool(request.link) == bool(request.upload_id):
             raise ValueError("请选择一个链接或一个已上传的视频")
         upload = self.get("upload", request.upload_id) if request.upload_id else None
+        if upload and upload.get("kind") == "project":
+            raise ValueError("工程包请使用工程导入")
+        if request.lyrics_format and (request.lyrics_source != "import" or not request.lyrics_text.strip()):
+            raise ValueError("导入歌词需要选择歌词来源并提供文字")
         link = parse_share(request.link, resolve_short_link) if not upload else None
         if request.mode != "none" or request.lyrics_source == "transcribe":
+            from .separate import separation_model
+            if request.singer_mode == "voices" and request.separation_model == "vocal":
+                raise ValueError("多角色识别需要选择男女声分离模型")
+            if request.separation_model:
+                separation_model(request.mode if request.mode in ("male", "female") else "all", request.separation_model)
             self.require_ai("separation")
         if request.lyrics_source == "transcribe":
             self.require_ai("transcription")
@@ -426,7 +521,8 @@ class Studio:
             path = make_ktv(bridge, link, request.page, request.mode, request.key, self.output, progress,
                             runner, local_video=upload["path"] if upload else None,
                             subtitle_options=options, compatible=True, keep_project=True,
-                            separation_quality=request.separation_quality)
+                            separation_quality=request.separation_quality,
+                            **({"separation_model": request.separation_model} if request.separation_model else {}))
             runner.check()
             if path.suffix == ".json":
                 project = load_project(path)
@@ -441,9 +537,10 @@ class Studio:
                     import re
                     progress("正在搜索歌词…")
                     try:
-                        title = re.sub(r"^(?:[【\[].+?[】\]]\s*)+", "", project["title"]).strip() or project["title"]
+                        title = request.lyrics_song.strip() or re.sub(r"^(?:[【\[].+?[】\]]\s*)+", "", project["title"]).strip() or project["title"]
                         title = re.sub(r"(?<=[^\x00-\x7f])\s+(?=[^\x00-\x7f])", "", title)
-                        found = search_reference(load_config(), title, "", check=runner.check)
+                        artist = request.lyrics_artist.strip()
+                        found = search_reference(load_config(), title, artist, check=runner.check)
                         candidates = found.get("candidates", [])
                         lyric = next((item.get("text", "") for item in candidates if item.get("status") == "lyrics_found"), "")
                         if not lyric and found.get("status") == "lyrics_found" and found.get("sources"):
@@ -458,7 +555,7 @@ class Studio:
                                                for i, line in enumerate(lines)]
                             project["reference"] = {"text": lyric, "sources": found.get("sources", []),
                                                     "status": "lyrics_found", "song": found.get("song", project["title"]),
-                                                    "provider": found.get("provider", "")}
+                                                    "artist": found.get("artist", artist), "provider": found.get("provider", "")}
                             from .alignment import alignment_model_cached, align_project
                             try:
                                 if alignment_model_cached(project) and self.ai_dependencies()["alignment"]:
@@ -472,18 +569,37 @@ class Studio:
                             progress("歌词已找到，可在工程中试听校准时间轴")
                         else:
                             project["lyrics_search"] = {"status": "not_found", "message": "没有找到可用歌词，请查看相关来源或调整歌名后再搜索。"}
-                            project["reference"] = {"text": "", "sources": found.get("sources", []), "status": found.get("status", "not_found")}
+                            project["reference"] = {"text": "", "sources": found.get("sources", []),
+                                                    "status": found.get("status", "not_found"), "song": title, "artist": artist}
                             save_project(path, project)
                     except (RuntimeError, ValueError) as error:
                         runner.check()
                         project = load_project(path)
                         project["lyrics_search"] = {"status": "error", "message": str(error)[:300]}
+                        project["reference"] = {"text": "", "sources": [], "status": "error",
+                                                "song": title, "artist": artist}
                         save_project(path, project)
+                if request.lyrics_source == "import" and request.lyrics_text.strip():
+                    from .subtitles import imported_cues
+                    project["cues"] = imported_cues(request.lyrics_text, project["duration"], project["language"],
+                                                     request.lyrics_format or "txt")
+                    project["reference"] = {"text": request.lyrics_text, "sources": [], "status": "lyrics_found", "reviewed": False}
+                    save_project(path, project)
                 progress("准备练唱预览…")
                 self.preview(path, runner)
-            return self.register(path, upload["title"] if upload else None)
+            asset = self.register(path, upload["title"] if upload else None, id=identifier)
+            if path.suffix == ".json" and request.singer_mode == "voices":
+                project = load_project(path)
+                ready = any(not cue.get("alignment", {}).get("estimated") for cue in project["cues"])
+                stems = project.get("stems", {})
+                if ready and project.get("singer_mode") == "gender" and "male" in stems and "female" in stems:
+                    try:
+                        self.identify_singers(asset["id"], "voices")
+                    except (ValueError, Conflict, RuntimeError) as error:
+                        logging.getLogger(__name__).warning("Could not queue singer analysis: %s", error)
+            return asset
 
-        return self.submit(upload["title"] if upload else link.id, action,
+        return self.submit(upload["title"] if upload else (request.resolved_title or "").strip() or link.id, action,
                            recipe={"operation": "generate", "request": request.model_dump()})
 
     def export(self, identifier):
@@ -497,7 +613,7 @@ class Studio:
             def action(runner, progress, _):
                 progress("烧录歌词并生成 KTV 视频…")
                 result = export_project(path, runner)
-                return self.register(result, project["title"])
+                return self.register(result, project["title"], source_asset_id=identifier, source_revision=project["revision"], project_id=identifier)
 
             return self.submit(project["title"], action, identifier,
                                {"operation": "export", "asset_id": identifier})
@@ -506,7 +622,9 @@ class Studio:
         """Align the saved lyric text and retain a recovery copy before replacement."""
         from .alignment import align_project, alignment_model_cached
         options = options or {}
-        if not isinstance(options, dict) or set(options) - {"indices", "role", "cached_only"} or type(options.get("cached_only", False)) is not bool:
+        if (not isinstance(options, dict) or set(options) - {"indices", "role", "cached_only", "trust_master"}
+                or type(options.get("cached_only", False)) is not bool
+                or options.get("trust_master") is not None and type(options["trust_master"]) is not bool):
             raise ValueError("歌词对齐选项无效")
         with self.lock:
             project = self.project(identifier)
@@ -514,14 +632,24 @@ class Studio:
                 raise ValueError("所选对齐模型尚未完整缓存，请先在本地模型中准备，或使用手动对齐")
             self.require_ai("alignment")
             path = Path(self.get("asset", identifier)["path"])
-            align_options = {key: value for key, value in options.items() if key != "cached_only"}
+            align_options = {key: value for key, value in options.items() if key not in ("cached_only", "trust_master")}
             if options.get("cached_only"):
                 align_options["separate_source"] = False
 
             def action(runner, progress, _):
                 if options.get("cached_only") and not alignment_model_cached(project):
                     raise ValueError("所选对齐模型缓存已改变，请刷新本地模型状态后重试")
-                result = align_project(project, path.parent, runner, progress, **align_options)
+                request = copy.deepcopy(project)
+                if options.get("trust_master") is not None:
+                    request["reference"] = {**(request.get("reference") or {
+                        "text": "\n".join(cue_text(cue) for cue in request["cues"]), "sources": [], "status": "lyrics_found"}),
+                        "reviewed": options["trust_master"]}
+                result = align_project(request, path.parent, runner, progress, **align_options)
+                if options.get("trust_master") is not None:
+                    if "reference" in project:
+                        result["reference"] = copy.deepcopy(project["reference"])
+                    else:
+                        result.pop("reference", None)
                 runner.check()
                 with self.lock:
                     self.check_revision(identifier, project["revision"])
@@ -651,6 +779,11 @@ class Studio:
                 return create_example(self)
             if operation == "export":
                 return self.export(recipe["asset_id"])
+            if operation == "workspace":
+                result = self.open_workspace(recipe["asset_id"])
+                if "job" not in result:
+                    raise Conflict("编辑工程已就绪，请打开工程")
+                return result["job"]
             if operation == "align":
                 return self.align(recipe["asset_id"], recipe.get("options"))
             if operation == "singers":
@@ -658,7 +791,7 @@ class Studio:
             if operation == "produce":
                 return self.produce(recipe["asset_id"], recipe["request"])
             if operation == "separate":
-                return self.separate(recipe["asset_id"], recipe["mode"], recipe.get("quality", "standard"))
+                return self.separate(recipe["asset_id"], recipe["mode"], recipe.get("quality", "standard"), recipe.get("model_id"))
             if operation == "import":
                 return self.import_asset(recipe["path"])
             if operation == "stem":
@@ -1210,9 +1343,11 @@ class Studio:
             return self.submit(project["title"] + " · 混音试听", action, identifier,
                                {"operation": "preview_mix", "asset_id": identifier, "mix": settings.model_dump(), "start": start})
 
-    def separate(self, identifier, mode, quality="standard"):
+    def separate(self, identifier, mode, quality="standard", model_id=None):
         """Reprocess retained source audio and replace project metadata atomically."""
         from .production import separate_project
+        from .separate import separation_model
+        separation_model(mode, model_id)
         if mode not in ("all", "male", "female") or quality not in ("standard", "quality"):
             raise ValueError("分离模式或质量无效")
         with self.lock:
@@ -1221,7 +1356,8 @@ class Studio:
             path = Path(self.get("asset", identifier)["path"])
 
             def action(runner, progress, _):
-                result = separate_project(project, path.parent, mode, runner, progress, quality=quality)
+                options = {"quality": quality, **({"model_id": model_id} if model_id else {})}
+                result = separate_project(project, path.parent, mode, runner, progress, **options)
                 runner.check()
                 progress("准备新伴奏预览…")
                 result["preview"] = "preview-" + uuid.uuid4().hex[:12] + ".mp4"
@@ -1236,7 +1372,7 @@ class Studio:
                 return self.get("asset", identifier)
 
             return self.submit(project["title"] + " · 更新分轨", action, identifier,
-                               {"operation": "separate", "asset_id": identifier, "mode": mode, "quality": quality})
+                               {"operation": "separate", "asset_id": identifier, "mode": mode, "quality": quality, "model_id": model_id})
 
     def attach_stem(self, identifier, upload_id, name):
         """Add an imported band stem on the project's original zero-based timeline."""
@@ -1402,7 +1538,7 @@ class Studio:
             return job
 
     def close(self):
-        """Cancel owned work before releasing the database and single-worker lock."""
+        """Cancel owned work before releasing the database and worker lock."""
         with self._close_lock:
             if self._closed:
                 return
@@ -1417,6 +1553,8 @@ class Studio:
                 try:
                     if self.executor is not None:
                         self.executor.shutdown(wait=True)
+                    if self.media_executor is not None:
+                        self.media_executor.shutdown(wait=True)
                 finally:
                     try:
                         if self.db is not None:

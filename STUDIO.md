@@ -33,7 +33,9 @@ npm --prefix web run build
 
 核心环境支持本地音视频、保留原声、手动歌词与注音、字体、混音、WAV / 视频 / DAW 导出、歌曲和弦解析与听辨、舞台播放。仅安装核心依赖时，在偏好设置中选择“仅保留原声”，创建时可选择“导入自己的歌词”或“暂不添加歌词”。歌曲和声解析复用核心音频依赖，不下载新模型权重；需要自动分离、歌词识别或对齐时再安装 AI 依赖。设置页显示组件状态和各模型占用。
 
-**core-worker 核心便携包**分别面向 Windows 10/11 x64 与 macOS 14+ Apple Silicon，附带 Python 3.12、全部核心 Python 依赖、FFmpeg、已构建界面和独立下载组件。完整解压后，Windows 运行 `start.cmd`，macOS 在包目录运行 `sh start.sh`；不需安装 Python、uv、Node.js 或 .NET SDK。该包提供本地素材、手工歌词、混音、和声分析、DAW 导出和舞台显示；模型与 AI 处理依赖单独准备。macOS 原生运行与设备功能仍需实机验收。
+**runtime-worker 完整运行包**分别面向 Windows 10/11 x64 与 macOS 14+ Apple Silicon，附带 Python 3.12、核心及 AI Python 依赖、FFmpeg、已构建界面和独立下载组件。完整解压后，Windows 运行 `start.cmd`，macOS 在包目录运行 `sh start.sh`；不需安装 Python、uv、Node.js 或 .NET SDK。人声分离、转写与歌词对齐的运行库已随包提供，仅模型权重通过模型管理界面另行下载或导入。Windows CUDA 运算需要可用的 NVIDIA 驱动；Mac 使用包内 CPU 推理环境。
+
+Windows 大包可能分为 `.zip.001`、`.zip.002` 等文件。下载全部分卷及 `Extract-BiliKTV.ps1` 到同一个空目录，运行 `powershell -ExecutionPolicy Bypass -File .\Extract-BiliKTV.ps1`，脚本会校验、拼接及解压；随后运行包内 `start.cmd`。
 
 **source-worker 源码运行包**附带已构建界面与下载组件。安装 uv 和 Python 3.12 后，在包目录选择：
 
@@ -81,6 +83,20 @@ macOS 使用 `requirements-macos.lock`，Linux 使用 `requirements-linux.lock` 
 | Linux x86_64 | `requirements-linux.lock`，CUDA | 目标依赖已解析；驱动、推理、桌面凭据服务仍需实机验收 |
 
 Windows / Linux 在 CUDA 可用时优先使用 GPU；仅 CUDA 不可用时使用 CPU，GPU 推理错误直接报告。macOS 当前使用 CPU。Linux 的账户持久化需要已解锁的 Secret Service。重新解析 macOS 依赖锁时设置 `MACOSX_DEPLOYMENT_TARGET=14.0`。
+
+## 创建与工作台动线
+
+创建页可选择本次“仅保留原声”或“准备伴奏与人声”。歌词方式选择“导入自己的歌词”后，可以粘贴 TXT/LRC 或选择歌词文件；工程初次打开即含输入歌词，TXT 时间仍需校准。本次选择独立于长期偏好，修改偏好只更新尚未手动调整的创建字段。
+
+操作缺少本地组件时，在准备窗口校验或下载所需项，再点击“准备完成并执行原任务”。继续前会检查能力和歌曲版本；取消后保留原页面与填写内容。完整视频链接或 BV 号可在粘贴、失焦时解析，生成仍由用户点击提交。
+
+资源库返回时保留搜索、筛选与歌曲位置。任务行可直接查看歌词、和声或继续混音；卡片上的待办数量可进入相应复核页面。“确认并到下一待复核”记录人工确认并继续，完成后停止；时间校准和模型分歧仍需分别处理。
+
+有效的歌词、和弦时间输入可以直接保存或导出，合并操作保留撤销记录；非法输入会留在当前页。由练习进入修词时，“保存并回到练习”保留原练习参数，返回后暂停待播。混音页可直接准备目标伴唱所需声部；任务期间修改的配方会保留，声部就绪后可选择应用。
+
+“导入工程”可直接选择本机完整 ZIP，上传和导入任务在资源库回显；管理员认证后其他电脑或手机也可使用。主机文件路径位于高级选项。JSON 引用的媒体须在主机可访问，跨机迁移使用完整工程包。
+
+舞台内可搜索点歌，空闲时“点歌并开始”，已有演唱时“加入队列”。本次演唱的伴唱配方使用预设与轨道音量控件。来宾直接选择搜索结果后提交，同一会话刷新保留名字，新会话重新填写。
 
 ## 歌词与角色时间轴
 
@@ -157,7 +173,7 @@ Windows / Linux 在 CUDA 可用时优先使用 GPU；仅 CUDA 不可用时使用
 
 ## 第二屏、投影与 OBS
 
-在“欢唱”播放器中展开“投影、第二屏与直播输出”。创建“舞台画面”可得到只显示播放画面与歌词的接收页，移到第二屏或投影窗口并全屏。创建“透明歌词源”后，将地址填入 OBS 浏览器来源，建议设置 1920 × 1080；直播平台和编码输出由 OBS 配置。
+在欢唱舞台展开“投影、第二屏与直播输出”，点击“创建并打开舞台画面”可直接打开只显示播放画面与歌词的接收页，再移到第二屏或投影窗口并全屏。舞台切换队列歌曲时使用同一输出地址；歌曲准备期间暂停等待，显式停止输出或关闭主控后终止。弹窗被浏览器拦截时可使用“打开画面”链接。创建“透明歌词源”后，将地址填入 OBS 浏览器来源，建议设置 1920 × 1080；直播平台和编码输出由 OBS 配置。
 
 接收页默认静音，舞台页可手工开启声音；现场通常只保留一个音源。输出会跟随控制端的切歌、时间、播放 / 暂停及速度。控制端转到曲库时仍可继续播放，进入工程编辑或和声练习会暂停舞台；返回舞台可继续控制。浏览器休眠、后台节流或网络中断会影响心跳，现场使用时保持主机和控制页面活跃。
 
@@ -209,9 +225,11 @@ DLNA 媒体链接绑定目标设备 IP 与选定资源，最长有效 6 小时�
 
 ## 构建与模块边界
 
-构建机准备 Node.js、.NET 10 SDK、Python 3.12 及递归子模块后，可运行 `python scripts/build_studio.py --rid win-x64 --output-dir dist/studio`。目标也可选 `linux-x64`、`osx-arm64`。脚本从当前源码生成按平台命名的 ZIP、SHA-256 和包内组成大小，拒绝覆盖已有输出。源码运行包附带界面、独立下载组件、依赖锁、源码与许可证；Python 依赖和模型在目标主机安装。GitHub Actions 配置了相应平台构建，具体通过情况以验证记录为准。
+构建机准备 Node.js、.NET 10 SDK、Python 3.12 及递归子模块后，可运行 `python scripts/build_studio.py --rid win-x64 --source-only --output-dir dist/studio` 构建源码运行包。目标也可选 `linux-x64`、`osx-arm64`。脚本从当前源码生成按平台命名的 ZIP、SHA-256 和包内组成大小，拒绝覆盖已有输出。源码运行包附带界面、独立下载组件、依赖锁、源码与许可证；Python 依赖和模型在目标主机安装。Windows 与 Mac 的默认构建包含完整运行依赖，Linux 默认构建源码运行包。GitHub Actions 配置了相应平台构建，具体通过情况以验证记录为准。
 
 构建核心便携包时还需 uv 和 Python 3.12 构建解释器，运行 `python scripts/build_studio.py --rid win-x64 --core-runtime --output-dir dist/studio-core`，或将目标换成 `osx-arm64`。构建脚本下载固定版本的目标平台 Python 运行时，并按 `requirements-core.lock` 安装预编译依赖；ZIP 不含模型。发布前需核对归档内容、目标架构与 SHA-256，并在目标系统验证实际启动与媒体功能。
+
+完整运行包在各自目标系统运行 `python scripts/build_studio.py --rid win-x64 --full-runtime --output-dir dist/runtime`，Mac 将目标换成 `osx-arm64`。构建机需 Node.js、.NET 10 SDK、Python 3.12、uv 及 Windows 原生审计使用的 pefile。构建按平台锁及 Web 锁安装依赖，检查包内原生模块、张量运算、音频解码和下载桥接，并记录 `runtime-verification.json`；Windows 另附 `native-audit.json`。只有这些检查通过才生成归档。模型推理质量和真实设备功能需另行验收。
 
 | 模块 | 职责 |
 | --- | --- |

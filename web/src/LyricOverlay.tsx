@@ -1,6 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { readToken } from "./api";
-import { activeCues, cueText, progress, singerLabel, singerTimelineColor, timedTokens } from "./lyrics";
+import { activeCues, cueText, lyricHighlightColor, progress, singerLabel, timedTokens } from "./lyrics";
 import type { Cue, Project, Settings } from "./types";
 import { chordLabel, type SongHarmony } from "./musicTheory";
 import "./lyrics.css";
@@ -61,8 +61,7 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
   const renderCue = (cue: Cue) => {
     const role = cue.role || "lead";
     const mode = style?.mode || "static";
-    const color = role === "lead" && !project.role_colors?.lead
-      ? style?.color || "#FFD54F" : singerTimelineColor(cue, project);
+    const color = lyricHighlightColor(cue, project);
     const side = cueSide(cue);
     return <div key={`${cue.start}-${role}`} className={`current-lyric singer-${role} lyric-side-${side}`} style={{ "--lyric-color": color } as CSSProperties}>
       {chord && <span className="lyric-chord">{chordLabel(chord)}</span>}

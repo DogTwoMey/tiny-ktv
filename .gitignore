@@ -31,6 +31,7 @@ dist/
 /.local/
 **/lyrics-api.dat
 web/node_modules/
+web/dist-android/
 web/.npm-cache/
 web/playwright-report/
 web/test-results/

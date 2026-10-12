@@ -8,6 +8,7 @@ export function normalizeLyricSongTitle(title: string): string {
 
 export interface LyricSearchResult {
   song?: string;
+  artist?: string;
   text: string;
   status: string;
   sources: { title: string; url: string }[];
@@ -67,7 +68,7 @@ export function wrapLyrics(text: string, limit: number): string {
       for (let i = 0; i < units.length && length + units[i].length <= limit; i++) {
         length += units[i].length;
         cut = i + 1;
-        if (length >= limit * .6 && units[i].breakAfter) boundary = cut;
+        if (length >= limit * .5 && units[i].breakAfter) boundary = cut;
       }
       if (!cut) throw new Error("注音词组超过单句长度，请先手动拆分词组。");
       result.push(units.slice(0, boundary || cut).map(unit => unit.raw).join("").trim());

@@ -1,4 +1,4 @@
-import type { Cue, LyricRole, Project, Token } from "./types";
+import type { Cue, LyricRole, Project, Token, Word } from "./types";
 
 export const roleLabels: Record<LyricRole, string> = { lead: "主唱", male: "男声", female: "女声", duet: "合唱" };
 export const roleColors: Record<LyricRole, string> = { lead: "", male: "#78C8FF", female: "#FF91C3", duet: "#C9A1FF" };
@@ -30,6 +30,53 @@ export function cueText(cue: Cue) {
   return cue.tokens.map((token) => token.text).join("");
 }
 
+export function lyricCharacters(text: string): string[] {
+  const characters: string[] = [];
+  let prefix = "";
+  for (const char of Array.from(text)) {
+    if (/[\s\p{P}]/u.test(char)) {
+      if (characters.length) characters[characters.length - 1] += char;
+      else prefix += char;
+    } else {
+      characters.push(prefix + char);
+      prefix = "";
+    }
+  }
+  return characters;
+}
+
+export function wordsFromTimingBlocks(text: string, start: number, end: number, blocks: Word[]): Word[] {
+  const cue: Cue = { start, end, tokens: [{ text, ruby: "" }], reviewed: false, words: blocks };
+  validateCues([cue], end);
+  const words = blocks.flatMap(block => {
+    const characters = lyricCharacters(block.text);
+    if (!characters.length) throw new Error("每个色块需要包含歌词文字。");
+    return characters.map((text, index) => ({ text,
+      start: index === 0 ? block.start : Math.round((block.start + (block.end - block.start) * index / characters.length) * 1000) / 1000,
+      end: index === characters.length - 1 ? block.end : Math.round((block.start + (block.end - block.start) * (index + 1) / characters.length) * 1000) / 1000,
+    }));
+  });
+  validateCues([{ ...cue, words }], end);
+  return words;
+}
+
+export function adjustTimingBlock(blocks: Word[], index: number, start: number, end: number,
+  lineStart: number, lineEnd: number, edge?: "start" | "end"): Word[] {
+  if (![start, end, lineStart, lineEnd].every(Number.isFinite) || !blocks[index] || !edge && end <= start) throw new Error("色块时间需要是有效秒数。");
+  const selected = blocks[index], previous = blocks[index - 1], next = blocks[index + 1];
+  const minimum = Math.max(.01, lyricCharacters(selected.text).length * .001);
+  const lower = Math.max(lineStart, previous?.end ?? lineStart), upper = Math.min(lineEnd, next?.start ?? lineEnd);
+  const clamp = (value: number, from: number, to: number) => Math.max(from, Math.min(Math.round(value * 1000) / 1000, to));
+  if (upper - lower + 1e-9 < minimum) throw new Error("色块之间没有足够的时间。");
+  if (edge === "start") { start = clamp(start, lower, selected.end - minimum); end = selected.end; }
+  else if (edge === "end") { start = selected.start; end = clamp(end, selected.start + minimum, upper); }
+  else {
+    const duration = Math.max(minimum, Math.min(end - start, upper - lower));
+    start = clamp(start, lower, upper - duration); end = Math.min(upper, start + duration);
+  }
+  return blocks.map((block, i) => i === index ? { ...block, start, end } : block);
+}
+
 export function lyricCoverage(cue: Cue, start: number, end: number) {
   const groups = cue.words?.length ? cue.words : [{ text: cueText(cue), start: cue.start, end: cue.end }];
   const parts: { text: string; covered: boolean }[] = [];
@@ -55,6 +102,85 @@ export function notation(cue: Cue) {
   return cue.tokens
     .map((token) => (token.ruby ? `{${token.text}|${token.ruby}}` : token.text))
     .join("");
+}
+
+export function reflowCues(project: Project, text: string): Project {
+  const compact = (value: string) => value.replace(/\s/gu, "");
+  const length = (value: string) => Array.from(compact(value)).length;
+  let offset = 0;
+  const ranges = project.cues.map(cue => {
+    const start = offset;
+    offset += length(cueText(cue));
+    return { cue, start, end: offset };
+  });
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(parseNotation);
+  const texts = lines.map(tokens => tokens.map(token => token.text).join(""));
+  if (!lines.length || texts.map(compact).join("") !== project.cues.map(cue => compact(cueText(cue))).join(""))
+    throw new Error("重新分句须保留原有歌词文字及顺序；可调整换行、空格和注音。改词请使用单行编辑。");
+  const sliceGroups = (groups: Word[], start: number, end: number) => {
+    let position = 0;
+    return groups.flatMap(group => {
+      const chars = Array.from(compact(group.text));
+      const from = Math.max(0, start - position), to = Math.min(chars.length, end - position);
+      position += chars.length;
+      if (from >= to) return [];
+      const time = (index: number) => index === 0 ? group.start : index === chars.length ? group.end
+        : Math.round((group.start + (group.end - group.start) * index / chars.length) * 1000) / 1000;
+      return [{ text: chars.slice(from, to).join(""), start: time(from), end: time(to) }];
+    });
+  };
+  const restoreSpaces = (groups: Word[], text: string) => {
+    const units = text.match(/\s*\S\s*/gu) || [];
+    let position = 0;
+    return groups.map(group => {
+      const start = position;
+      position += length(group.text);
+      return { ...group, text: units.slice(start, position).join("") };
+    });
+  };
+  offset = 0;
+  let rangeIndex = 0;
+  const cues = lines.map((tokens, index): Cue => {
+    const start = offset;
+    offset += length(texts[index]);
+    while (rangeIndex < ranges.length && ranges[rangeIndex].end <= start) rangeIndex++;
+    let rangeEnd = rangeIndex;
+    while (rangeEnd < ranges.length && ranges[rangeEnd].start < offset) rangeEnd++;
+    const parts = ranges.slice(rangeIndex, rangeEnd);
+    const first = parts[0].cue;
+    if (parts.some(({ cue }) => (cue.role || "lead") !== (first.role || "lead") || cue.singer_id !== first.singer_id))
+      throw new Error("不同角色或演唱者的歌词须保留换行，分别配置句子。");
+    if (parts.length === 1 && start === parts[0].start && offset === parts[0].end && JSON.stringify(tokens) === JSON.stringify(first.tokens))
+      return first;
+    const slices = parts.map(range => {
+      const from = Math.max(0, start - range.start), to = Math.min(range.end, offset) - range.start;
+      const words = sliceGroups(range.cue.words || [{ text: cueText(range.cue), start: range.cue.start, end: range.cue.end }], from, to);
+      return { ...range, words,
+        from: from === 0 ? range.cue.start : words[0].start,
+        to: to === range.end - range.start ? range.cue.end : words.at(-1)!.end,
+        blocks: range.cue.timing_blocks ? sliceGroups(range.cue.timing_blocks, from, to) : undefined };
+    });
+    const cue: Cue = { ...first, tokens, start: slices[0].from, end: slices.at(-1)!.to, reviewed: false };
+    delete cue.alignment;
+    delete cue.words;
+    delete cue.timing_blocks;
+    delete cue.word_timing_source;
+    if (parts.every(part => part.cue.words?.length)) {
+      cue.words = restoreSpaces(slices.flatMap(slice => slice.words), texts[index]);
+      cue.word_timing_source = "manual";
+    } else if (slices.some(slice => slice.cue.alignment?.estimated || !slice.cue.words?.length
+      && (slice.from !== slice.cue.start || slice.to !== slice.cue.end))) {
+      cue.alignment = { uncertain: true, estimated: true, probability: 0, word_detail: "unavailable" };
+    }
+    if (slices.every(slice => slice.blocks)) {
+      cue.timing_blocks = restoreSpaces(slices.flatMap(slice => slice.blocks!), texts[index])
+        .map(block => ({ ...block, start: Math.max(cue.start, block.start), end: Math.min(cue.end, block.end) }));
+    }
+    return cue;
+  }).sort((a, b) => a.start - b.start);
+  validateCues(cues, project.duration);
+  for (const cue of cues) if (cue.timing_blocks) validateCues([{ ...cue, words: cue.timing_blocks }], project.duration);
+  return { ...project, cues };
 }
 
 // Keep the established {漢字|かんじ} notation editable without interpreting markup.
@@ -123,6 +249,7 @@ export function shiftCues(project: Project, indices: number[], seconds: number):
     const move = (time: number) => Math.round((time + seconds) * 1000) / 1000;
     const result: Cue = { ...cue, start: move(cue.start), end: move(cue.end), reviewed: false };
     if (cue.words) result.words = cue.words.map(word => ({ ...word, start: move(word.start), end: move(word.end) }));
+    if (cue.timing_blocks) result.timing_blocks = cue.timing_blocks.map(block => ({ ...block, start: move(block.start), end: move(block.end) }));
     delete result.alignment;
     return result;
   }).sort((a, b) => a.start - b.start);
@@ -134,6 +261,12 @@ export function timingWarning(cue: Cue) {
   const alignment = cue.alignment as { uncertain?: boolean; estimated?: boolean; word_detail?: string } | undefined;
   return alignment?.estimated ? "时间待打点" : alignment?.uncertain ? "对齐待试听"
     : alignment?.word_detail === "unavailable" ? "逐字待校" : !cue.words?.length ? "行级时间" : "";
+}
+
+// Expose one acoustic review state to the lyric list and overview.
+export function alignmentHighlight(cue: Cue): "unmatched" | "uncertain" | "" {
+  const alignment = cue.alignment as { estimated?: boolean; uncertain?: boolean } | undefined;
+  return alignment?.estimated ? "unmatched" : alignment?.uncertain ? "uncertain" : "";
 }
 
 // Reorder a changed singer cue without changing other rows or losing selection.
@@ -197,6 +330,7 @@ export function editCue(
   const result: Cue = { ...cue, tokens, start, end, reviewed: false };
   if (changed) {
     delete result.words;
+    delete result.timing_blocks;
     delete result.word_timing_source;
     delete result.alignment;
   }

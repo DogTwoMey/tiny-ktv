@@ -1,7 +1,8 @@
 export interface OperationRequest { id: string; model_id?: string }
 export interface Blocker { code: string; model_id?: string; dependency?: string }
 export interface Operation extends OperationRequest { available: boolean | null; blockers: Blocker[] }
-export type Preflight = (requests: OperationRequest[]) => Promise<boolean>;
+export interface OperationContext { label: string; assetId?: string; revision?: string; revisionPath?: "project" | "harmony"; isCurrent?: () => boolean }
+export type Preflight = (requests: OperationRequest[], context?: OperationContext) => Promise<boolean>;
 
 export function operationBlockers(operations: Operation[] | undefined, requests: OperationRequest[]): Blocker[] {
   return requests.flatMap(request => {

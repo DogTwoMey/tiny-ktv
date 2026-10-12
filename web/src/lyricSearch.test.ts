@@ -34,6 +34,7 @@ describe("lyric search provider contract", () => {
 });
 
 it("wraps long plain-text lines and protects LRC time tags", () => {
+  expect(wrapLyrics("望墙边春草迭　百无聊赖最轻闲", 12)).toBe("望墙边春草迭\n百无聊赖最轻闲");
   expect(wrapLyrics("春风吹过，花开满城", 6)).toBe("春风吹过，\n花开满城");
   expect(visibleLyricLength("{你好|nǐ hǎo}世界")).toBe(4);
   expect(wrapLyrics("{你好|nǐ hǎo}世界，春风吹过", 6)).toBe("{你好|nǐ hǎo}世界，\n春风吹过");

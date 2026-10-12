@@ -15,9 +15,10 @@ ALIGN_OPTIONS = {"original_split": True, "token_step": 400, "verbose": None, "va
 # NOTE: Bound the extra per-line pass so long songs never trigger another full-song inference.
 CHARACTER_REFINE_LIMIT = 64
 CHARACTER_REFINE_SECONDS = 360
+TRUSTED_LYRIC_PROBABILITY = .15
 
 
-def timing_quality(words):
+def timing_quality(words, minimum_probability=.35):
     """Flag unreliable boundaries and isolated timings for manual listening."""
     words = [w for w in words if any(c.isalnum() for c in w["word"])]
     probability = sum(w.get("probability", 0) for w in words) / max(1, len(words))
@@ -25,7 +26,7 @@ def timing_quality(words):
     typical = median([t for t in lengths if t > 0] or [0])
     gap_limit = max(3, 6 * typical)
     # NOTE: Long sustained notes can also trigger a listening hint.
-    uncertain = (not words or probability < .35 or lengths[0] <= 0 or lengths[-1] <= 0
+    uncertain = (not words or probability < minimum_probability or lengths[0] <= 0 or lengths[-1] <= 0
                  or sum(t <= 0 for t in lengths) / len(words) > .25
                  or max(lengths) > gap_limit
                  or any(b["start"] - a["end"] > gap_limit for a, b in zip(words, words[1:])))
@@ -40,7 +41,7 @@ def character_timing_ready(text, source_words):
                                       for word in source_words)
 
 
-def refine_character_segments(model, source, segments, language):
+def refine_character_segments(model, source, segments, language, minimum_probability=.35):
     """Try short, bounded Chinese character alignment using the loaded model."""
     if language != "zh" or not hasattr(model, "align"):
         return segments, 0
@@ -55,7 +56,7 @@ def refine_character_segments(model, source, segments, language):
         length = end - start
         cue = {"start": start, "end": end, "tokens": [{"text": text, "ruby": ""}]}
         current = segment.get("words", [])
-        if (character_timing_ready(text, current) and not timing_quality(current)["uncertain"]
+        if (character_timing_ready(text, current) and not timing_quality(current, minimum_probability)["uncertain"]
                 and aligned_words(cue, current)):
             continue
         if (not .02 <= length <= 12 or len(units) > 48 or attempted >= CHARACTER_REFINE_LIMIT
@@ -78,7 +79,7 @@ def refine_character_segments(model, source, segments, language):
         words = [{**word, "start": round(float(word["start"]) + start, 3),
                   "end": round(float(word["end"]) + start, 3)}
                  for item in aligned.to_dict().get("segments", []) for word in item.get("words", [])]
-        if (not character_timing_ready(text, words) or timing_quality(words)["uncertain"]
+        if (not character_timing_ready(text, words) or timing_quality(words, minimum_probability)["uncertain"]
                 or not aligned_words(cue, words)):
             continue
         segment["words"] = words
@@ -159,6 +160,8 @@ def reference_project(project, text):
 def apply_alignment(project, segments):
     """Keep every reference line, marking missing timings as provisional."""
     result = copy.deepcopy(project)
+    trusted = (project.get("reference") or {}).get("reviewed") is True
+    minimum_probability = TRUSTED_LYRIC_PROBABILITY if trusted else .35
     if len(segments) != len(result["cues"]):
         raise ValueError("音频与歌词未完整对齐，请核对演唱版本或使用听一遍打点")
     anchors = [(-1, 0.0)]
@@ -171,6 +174,7 @@ def apply_alignment(project, segments):
         start, end = round(start, 3), round(min(end, project["duration"]), 3)
         previous, boundary = anchors[-1]
         cue.pop("words", None)
+        cue.pop("timing_blocks", None)
         cue.pop("word_timing_source", None)
         cue.update(reviewed=False, alignment=timing_quality(segment.get("words", [])))
         if project["language"] == "zh" and not character_timing_ready(cue_text(cue), segment.get("words", [])):
@@ -178,15 +182,18 @@ def apply_alignment(project, segments):
         acoustic = [word for word in segment.get("words", []) if any(char.isalnum() for char in word["word"])]
         characters = sum(char.isalnum() for char in cue_text(cue))
         length = end - start
-        # NOTE: A low-confidence word span must not anchor neighboring lyric lines.
-        credible = (not acoustic or cue["alignment"]["probability"] >= .35)
+        credible = (not acoustic or cue["alignment"]["probability"] >= minimum_probability)
+        if trusted and acoustic:
+            timed_characters = sum(sum(char.isalnum() for char in word["word"]) for word in acoustic
+                                   if word["end"] > word["start"])
+            credible = credible and timed_characters >= characters / 2
         if project["language"] == "zh":
             credible = credible and max(.18, .06 * characters) <= length <= max(10, 1.2 * characters)
         # NOTE: Reserve space for unlocated lines between acoustic anchors.
         if (credible and length >= .02 - 1e-6 and start >= boundary + .02 * (index - previous - 1)
                 and end <= project["duration"] - .02 * (len(segments) - index - 1)):
             cue.update(start=start, end=end)
-            if not cue["alignment"]["uncertain"]:
+            if not cue["alignment"]["uncertain"] or trusted:
                 words = aligned_words(cue, segment.get("words", []))
                 if words and "word_detail" not in cue["alignment"]:
                     cue["words"] = words
@@ -238,6 +245,93 @@ def align_with_retry(model, source, project):
     return best
 
 
+def repair_missing_segments(model, source, project, segments):
+    if not segments or not hasattr(model, "align"):
+        return segments, 0
+    import whisper
+    result = copy.deepcopy(segments)
+    draft = apply_alignment(project, result)
+    trusted = (project.get("reference") or {}).get("reviewed") is True
+    missing = [bool(cue["alignment"].get("estimated")) for cue in draft["cues"]]
+    audio, index, attempted, seconds = None, 0, 0, 0
+    while index < len(result):
+        if not missing[index]:
+            index += 1
+            continue
+        left = index
+        while index < len(result) and missing[index]:
+            index += 1
+        right = index
+        # NOTE: Interpolated times can miss the sung phrase; only acoustic anchors bound the retry.
+        start = draft["cues"][left - 1]["end"] if left else 0
+        end = draft["cues"][right]["start"] if right < len(result) else project["duration"]
+        windows = [(left, right, start, end)]
+        if trusted:
+            context_left, context_right = max(0, left - 1), min(len(result), right + 2)
+            context_start = draft["cues"][context_left - 1]["end"] if context_left else 0
+            context_end = draft["cues"][context_right]["start"] if context_right < len(result) else project["duration"]
+            if context_end - start > 15:
+                windows.append((left, context_right, max(start, context_end - 15), context_end))
+            windows.append((context_left, context_right, context_start, context_end))
+        for first, last, start, end in windows:
+            if all(not cue["alignment"].get("estimated") for cue in apply_alignment(project, result)["cues"][left:right]):
+                break
+            texts = [cue_text(cue) for cue in project["cues"][first:last]]
+            units = [[char for char in text if not char.isspace()] for text in texts]
+            if not .02 <= end - start <= (45 if trusted else 30) or sum(map(len, units)) > 160:
+                continue
+            if audio is None:
+                audio = whisper.load_audio(str(source))
+            clip = audio[max(0, round(start * 16000)):round(end * 16000)]
+            for characters in ((False, True) if project["language"] == "zh" else (False,)):
+                if attempted >= CHARACTER_REFINE_LIMIT or seconds + end - start > CHARACTER_REFINE_SECONDS:
+                    break
+                attempted += 1
+                seconds += end - start
+                text = "\n".join("\n".join(chars) for chars in units) if characters else "\n".join(texts)
+                aligned = model.align(clip, text, language=project["language"],
+                                      **{**ALIGN_OPTIONS, "token_step": 100})
+                if aligned is None:
+                    continue
+                candidates = aligned.to_dict().get("segments", [])
+                if characters:
+                    if len(candidates) != sum(map(len, units)):
+                        continue
+                    grouped, cursor = [], 0
+                    for text, chars in zip(texts, units):
+                        parts = candidates[cursor:cursor + len(chars)]
+                        grouped.append({"text": text, "start": parts[0]["start"], "end": parts[-1]["end"],
+                                        "words": [word for part in parts for word in part.get("words", [])]})
+                        cursor += len(chars)
+                    candidates = grouped
+                if len(candidates) != last - first:
+                    continue
+                candidate = copy.deepcopy(result)
+                for offset, segment in enumerate(candidates, first):
+                    for item in [segment, *segment.get("words", [])]:
+                        item.update(start=round(float(item["start"]) + start, 3),
+                                    end=round(float(item["end"]) + start, 3))
+                    candidate[offset] = segment
+                try:
+                    checked = apply_alignment(project, candidate)
+                except ValueError:
+                    continue
+                current = apply_alignment(project, result)
+                before = [bool(cue["alignment"].get("estimated")) for cue in current["cues"][first:last]]
+                after = [bool(cue["alignment"].get("estimated")) for cue in checked["cues"][first:last]]
+                if trusted and (sum(after) >= sum(before) or any(b and not a for a, b in zip(before, after))):
+                    continue
+                for offset in range(first, last):
+                    if trusted or (current["cues"][offset]["alignment"].get("estimated")
+                                   and not checked["cues"][offset]["alignment"].get("estimated")):
+                        result[offset] = candidate[offset]
+                if all(not cue["alignment"].get("estimated") for cue in apply_alignment(project, result)["cues"][left:right]):
+                    break
+    recovered = sum(missing) - sum(bool(cue["alignment"].get("estimated"))
+                                   for cue in apply_alignment(project, result)["cues"])
+    return result, recovered
+
+
 def align_audio(source, project_path, target):
     """Run Whisper attention alignment in the isolated inference process."""
     import stable_whisper
@@ -253,13 +347,18 @@ def align_audio(source, project_path, target):
     model = stable_whisper.load_model(str(model_path), device=device)
     started = time.perf_counter()
     segments, step = align_with_retry(model, source, project)
+    segments, recovered = repair_missing_segments(model, source, project, segments)
     segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
-    segments, refined = refine_character_segments(model, source, segments, project["language"])
+    minimum_probability = TRUSTED_LYRIC_PROBABILITY if (project.get("reference") or {}).get("reviewed") is True else .35
+    segments, refined = refine_character_segments(model, source, segments, project["language"], minimum_probability)
     result = apply_alignment(project, segments)
     result["alignment"] = {"method": "stable-ts", "version": stable_whisper.__version__, "model": model_name,
                            "model_sha256": digest, "device": device.type, "fallback_reason": fallback,
                            "token_step": step, "q_levels": 100, "k_size": 3,
+                           "trusted_master": (project.get("reference") or {}).get("reviewed") is True,
+                           "minimum_probability": minimum_probability,
                            "tail_repairs": repairs,
+                           "missing_repairs": recovered,
                            "character_refined": refined,
                            "seconds": round(time.perf_counter() - started, 3)}
     save_project(target, result)
@@ -313,8 +412,17 @@ def alignment_regions(project, indices=None, role=None):
         def finish():
             if not run:
                 return
-            before = max((c["end"] for i, c in enumerate(cues) if i < run[0] and conflict(c)), default=0)
-            after = min((c["start"] for i, c in enumerate(cues) if i > run[-1] and conflict(c)), default=project["duration"])
+            preceding = max(((i, c) for i, c in enumerate(cues) if i < run[0] and conflict(c)),
+                            key=lambda item: item[1]["end"], default=None)
+            following = min(((i, c) for i, c in enumerate(cues) if i > run[-1] and conflict(c)),
+                            key=lambda item: item[1]["start"], default=None)
+            before = preceding[1]["end"] if preceding else 0
+            after = following[1]["start"] if following else project["duration"]
+            # NOTE: Two independently aligned conflicting roles must not both consume the original gap.
+            if preceding and preceding[0] in selected:
+                before = (before + cues[run[0]]["start"]) / 2
+            if following and following[0] in selected:
+                after = (cues[run[-1]]["end"] + after) / 2
             start = max(before, cues[run[0]]["start"] - 1.5) if indices is not None else before
             end = min(after, cues[run[-1]]["end"] + 1.5) if indices is not None else after
             regions.append({"indices": list(run), "role": singer, "start": max(0, start), "end": min(project["duration"], end)})
@@ -350,6 +458,13 @@ def align_project(project, folder, runner=None, progress=lambda text: None, *, i
     runner = runner or Runner()
     folder = Path(folder).resolve()
     regions = alignment_regions(project, indices, role)
+    cues = project["cues"]
+    realign_master = (indices is None and role is None and (project.get("reference") or {}).get("reviewed") is True
+                      and any((cue.get("alignment") or {}).get("estimated") for cue in cues)
+                      and all(cue.get("role_source") != "manual" for cue in cues)
+                      and all(b["start"] >= a["end"] for a, b in zip(cues, cues[1:])))
+    if realign_master:
+        regions = [{"indices": list(range(len(cues))), "role": "lead", "start": 0, "end": project["duration"]}]
     result, passes = copy.deepcopy(project), []
     with tempfile.TemporaryDirectory(prefix=".alignment-regions-", dir=folder) as temporary:
         work = Path(temporary)
@@ -366,7 +481,7 @@ def align_project(project, folder, runner=None, progress=lambda text: None, *, i
             draft["cues"] = [copy.deepcopy(project["cues"][i]) for i in region["indices"]]
             for cue in draft["cues"]:
                 cue.update(start=round(cue["start"] - start, 6), end=round(cue["end"] - start, 6))
-                for word in cue.get("words", []):
+                for word in [*cue.get("words", []), *cue.get("timing_blocks", [])]:
                     word.update(start=round(word["start"] - start, 6), end=round(word["end"] - start, 6))
             label = {"male": "男声", "female": "女声", "vocals": "完整人声", "source": "原声"}[source_kind]
             progress(f"对齐 {number + 1}/{len(regions)} · {label} · {start:.1f}–{end:.1f} 秒")

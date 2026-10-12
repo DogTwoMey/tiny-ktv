@@ -385,7 +385,7 @@ def export_daw_bundle(project, folder, target, settings, runner=None):
         part.unlink(missing_ok=True)
 
 
-def separate_project(project, folder, mode, runner=None, progress=lambda text: None, quality="standard"):
+def separate_project(project, folder, mode, runner=None, progress=lambda text: None, quality="standard", model_id=None):
     """Create replacement stems while retaining the previous project revision."""
     runner = runner or Runner()
     if mode not in ("all", "male", "female") or quality not in ("standard", "quality"):
@@ -398,7 +398,8 @@ def separate_project(project, folder, mode, runner=None, progress=lambda text: N
     with tempfile.TemporaryDirectory(prefix=".separation-", dir=folder) as temporary:
         work = Path(temporary)
         progress("正在从保留的原声生成伴奏与人声音轨…")
-        runner.run(separator_command(paths["source"], work, mode, quality), env=media_environment())
+        command = separator_command(paths["source"], work, mode, quality, model_id) if model_id else separator_command(paths["source"], work, mode, quality)
+        runner.run(command, env=media_environment())
         runner.check()
         destination = folder / ("stems-" + uuid.uuid4().hex[:12])
         destination.mkdir()

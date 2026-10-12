@@ -32,6 +32,14 @@ def test_editable_ruby_exports_current_timeline(tmp_path):
     assert text.count("Dialogue:") == 3
 
 
+def test_japanese_readings_follow_lyric_text_in_mixed_language_project():
+    for language in ("ja", "zh"):
+        tokens = annotate("いまは密やかに", language)
+        assert "".join(token["text"] for token in tokens) == "いまは密やかに"
+        assert next(token["ruby"] for token in tokens if "密" in token["text"]) == "ひそ"
+    assert annotate("你好世界", "zh") == [{"text": "你好世界", "ruby": ""}]
+
+
 @pytest.mark.parametrize("start,end", [(float("nan"), 1), (0, float("inf")), (2, 1), (-1, 1), (0, 4), (True, 2)])
 def test_invalid_timing_cannot_overwrite_saved_project(tmp_path, start, end):
     data = project()

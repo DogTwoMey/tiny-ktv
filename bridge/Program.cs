@@ -106,7 +106,7 @@ try
                             ?? throw new InvalidOperationException();
                         if (command.GetProperty("op").GetString() == "resolve")
                         {
-                            result = new { title = video.Title, id = video.Bvid,
+                            result = new { title = video.Title, description = video.Desc, id = video.Bvid,
                                 pages = video.Pages!.Select(p => new { page = p.Page, title = p.Part, duration = p.Duration }) };
                             break;
                         }

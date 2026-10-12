@@ -21,13 +21,15 @@
 
 ## 声线研究模型
 
-以下配置可在设置页查看来源、许可、资产大小与缓存状态，并按功能选择模型。它们的 Web 角色提取推理入口均待接入；“已做实验验证”表示完成过本地实验，七角色完整分离质量仍待验收。QuarkAudio-UniSE 只完成依赖与微型接口检查，整模型推理待验证。详见[提瓦特分离实验](TEYVAT_SEPARATION_EXPERIMENT.md)与[布虎记分离实验](BUHU_SEPARATION_EXPERIMENT.md)。
+以下配置可在设置页查看来源、许可、资产大小与缓存状态，并按功能选择模型。它们的 Web 角色提取推理入口均待接入；“已做实验验证”表示完成过本地实验，七角色完整分离质量仍待验收。QuarkAudio-UniSE 已于 2026-09-29 完成真实 CUDA 推理，其七／六角色短片段波形保真验证未通过。详见[提瓦特分离实验](TEYVAT_SEPARATION_EXPERIMENT.md)、[布虎记分离实验](BUHU_SEPARATION_EXPERIMENT.md)与[Quark 实测](D:/bili-ktv/.work/multisong-voices/quark-inference/README.md)。
 
 | 功能组 | 工程模型 ID |
 | --- | --- |
 | 参考声线提取 | `usef-tfgridnet-wsj0`、`usef-tfgridnet-wham`、`usef-tfgridnet-whamr`、`ps4`、`wesep-ecapa`、`auk-flash`、`quarkaudio-unise` |
 | 多声线分离 | `unmixx`、`medleyvox`、`mossformer2-ss16k`、`sepformer-libri3mix`、`duet-diffusion` |
 | 声纹匹配 | `campplus`、`eres2netv2`、`wespeaker-cnceleb`、`ecapa-tdnn512` |
+
+页面默认选择多声线分离的 **UNMIXX** 与参考声线提取的 **WeSep ECAPA-BSRNN 官方权重**，下拉选项标注“默认”。依据截至 2026-09-24 的两曲实验，UNMIXX 在已完成共同跨句最终测试的匿名分离模型中表现较好；WeSep 在固定参考身份的两曲验证中整体优于已测试的 USEF 公开权重。两类评分条件分别比较，完整角色分轨均未通过验收。手动选择可切换其他模型；这些默认项用于模型管理页面，Web 推理接入状态单独显示。
 
 声纹模型用于角色身份匹配，输出角色音轨还需要分离流程。WeSep 当前准备的是固定归档，后续适配需要解包；Duet 的公开权重下载需要 Google Drive 确认，主动下载暂不可用，页面单独显示原因，已有完整缓存仍可离线打包迁移。各模型的依赖、采样率和参考音频约定由后续推理适配处理，安装基础 AI 依赖不会自动完成研究模型接入。
 

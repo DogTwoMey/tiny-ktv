@@ -87,3 +87,17 @@ it("uses export defaults for projects without a stored lyric style", () => {
   expect(frame).not.toContain("timed-word");
   expect(frame).not.toContain("next-lyric");
 });
+
+it("renders saved Japanese readings during karaoke playback in a mixed-language project", () => {
+  const project: Project = {
+    version: 1, title: "Reading", language: "zh", video: "video.mp4", audio: "audio.wav",
+    duration: 8, key: 0, subtitle_style: { mode: "karaoke", font_size: 48, color: "#FFD54F",
+      bottom: 110, next_line: false, countdown: false },
+    cues: [{ start: 1, end: 3, tokens: [
+      { text: "密", ruby: "ひそ" }, { text: "やかに", ruby: "" },
+    ], words: [{ text: "密やかに", start: 1, end: 3 }], reviewed: false }],
+  };
+  const frame = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={2} />);
+  expect(frame).toContain("<ruby><span");
+  expect(frame).toContain("<rt>ひそ</rt></ruby>");
+});

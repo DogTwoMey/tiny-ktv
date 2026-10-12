@@ -1,5 +1,6 @@
 import copy
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,92 @@ def sample_project():
                       "tokens": [{"text": "春风", "ruby": ""}],
                       "words": [{"text": "春", "start": .8, "end": 1.2},
                                 {"text": "风", "start": 2.4, "end": 3}]}]}
+
+
+def test_output_workspace_and_lease_follow_project_id(workspace):
+    client, studio, identifier, path = workspace
+    output = path.parent / "output.mp4"
+    output.write_bytes(b"output")
+    asset = studio.register(output, "Studio test", source_asset_id=identifier)
+    assert client.post(f"/api/assets/{asset['id']}/workspace").json()["asset"]["id"] == identifier
+    release = threading.Event()
+    job = studio.submit("输出和声", lambda *_: release.wait(5) and asset, asset["id"],
+                        {"operation": "harmony", "asset_id": asset["id"]})
+    try:
+        assert job["project_id"] == identifier
+        with pytest.raises(Conflict):
+            studio.submit("工程混音", lambda *_: asset, identifier)
+        assert studio.asset_busy(identifier)
+        public = next(item for item in studio.state()["library"] if item["id"] == asset["id"])
+        assert public["project_id"] == identifier and "path" not in public
+    finally:
+        release.set()
+        assert wait_job(studio, job["id"])["status"] == "completed"
+    assert not studio.asset_busy(identifier)
+
+
+def test_legacy_output_recovers_project_from_finished_job(workspace):
+    client, studio, identifier, path = workspace
+    output = path.parent / "legacy.mp4"
+    output.write_bytes(b"legacy")
+    asset = studio.register(output)
+    studio.put("job", {"id": "legacy-export", "status": "completed", "title": "Export", "created_at": 1,
+                       "operation": "export", "asset_id": asset["id"], "source_asset_id": identifier})
+    assert studio.project_id(asset["id"]) == identifier
+    assert client.post(f"/api/assets/{asset['id']}/workspace").json()["asset"]["id"] == identifier
+
+
+def test_video_workspace_preparation_preserves_original_and_reuses_id(tmp_path, monkeypatch):
+    from contextlib import closing
+    from biliktv.runtime import Runner
+    runner = Runner()
+    video = tmp_path / "original.mp4"
+    runner.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=10:duration=1",
+                  "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", video)
+    original = video.read_bytes()
+    monkeypatch.setattr("biliktv.pipeline.DATA_ROOT", tmp_path)
+    with closing(Studio(tmp_path / "state")) as studio:
+        asset = studio.register(video, "旧成片")
+        job = studio.open_workspace(asset["id"])["job"]
+        finished = wait_job(studio, job["id"], timeout=20)
+        assert finished["status"] == "completed", finished
+        assert job["project_id"] == finished["project_id"] == finished["asset_id"]
+        assert studio.project(finished["asset_id"])["title"] == "旧成片"
+        assert studio.project(finished["asset_id"])["stems"]["source"]
+        assert studio.open_workspace(asset["id"])["asset"]["id"] == finished["asset_id"]
+        assert studio.get("asset", asset["id"])["kind"] == "video"
+        assert video.read_bytes() == original
+
+
+def test_separation_model_is_validated_and_saved_for_retry(workspace, monkeypatch):
+    from biliktv.separate import separation_model
+    from biliktv.runtime import separator_command
+    client, studio, identifier, _ = workspace
+    assert separation_model("all", "gender") == "gender"
+    assert separator_command("source", "work", "roles", model_id="gender")[-2:] == ["standard", "gender"]
+    assert client.post(f"/api/assets/{identifier}/separate", json={"mode": "male", "model_id": "vocal"}).status_code == 400
+    assert client.post(f"/api/assets/{identifier}/separate", json={"mode": "male", "model_id": "unmixx"}).status_code == 422
+    monkeypatch.setattr(studio, "require_ai", lambda *_: None)
+    release = threading.Event()
+    studio.executor.submit(lambda: release.wait(5))
+    try:
+        result = client.post(f"/api/assets/{identifier}/separate", json={"mode": "male", "model_id": "gender"})
+        assert result.status_code == 202
+        recipe = studio.get("recipe", result.json()["id"])
+        assert recipe["model_id"] == "gender"
+        studio.cancel(result.json()["id"])
+    finally:
+        release.set()
+
+
+def wait_job(studio, identifier, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = studio.get("job", identifier)
+        if job["status"] not in ("queued", "running"):
+            return job
+        time.sleep(.01)
+    raise AssertionError(f"Job {identifier} did not finish within {timeout}s")
 
 
 @pytest.fixture
@@ -56,6 +143,168 @@ def test_queued_asset_job_exposes_identity_and_operation(workspace):
     finally:
         release.set()
         studio.executor.submit(lambda: None).result(timeout=5)
+
+
+def test_independent_media_jobs_run_together_while_model_jobs_remain_serial(tmp_path):
+    studio = Studio(tmp_path)
+    entered = [threading.Event() for _ in range(3)]
+    release = threading.Event()
+
+    def action(index):
+        def run(*_):
+            entered[index].set()
+            assert release.wait(5)
+            return {"kind": "project", "id": str(index)}
+        return run
+
+    try:
+        first = studio.submit("Model", action(0), recipe={"operation": "align"})
+        second = studio.submit("Harmony", action(1), recipe={"operation": "harmony"})
+        third = studio.submit("Export", action(2), recipe={"operation": "export"})
+        assert all(event.wait(2) for event in entered)
+        queued = studio.submit("Next model", lambda *_: {"kind": "project", "id": "next"},
+                               recipe={"operation": "singers"})
+        assert studio.get("job", queued["id"])["status"] == "queued"
+        release.set()
+        studio.executor.submit(lambda: None).result(timeout=5)
+        studio.media_executor.submit(lambda: None).result(timeout=5)
+        for job in (first, second, third, queued):
+            assert wait_job(studio, job["id"])["status"] == "completed"
+    finally:
+        release.set()
+        studio.close()
+
+
+@pytest.mark.parametrize("format,text,estimated", [
+    ("txt", "春风\n秋雨", True),
+    ("lrc", "[offset:100]\n[00:00.50]春风\n[00:02.00]秋雨", False),
+])
+def test_generate_imports_lyrics_before_registration_and_preserves_retry(workspace, monkeypatch, format, text, estimated):
+    from biliktv.preferences import JobRequest
+
+    _, studio, _, path = workspace
+    target = path.parent / f"import-{format}.json"
+    monkeypatch.setattr("biliktv.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    request = JobRequest(link="BV1Yq4y1h77V", mode="none", lyrics_source="import", lyrics_text=text, lyrics_format=format)
+    job = studio.generate(request)
+    finished = wait_job(studio, job["id"])
+    assert finished["status"] == "completed"
+    project = studio.project(finished["asset_id"])
+    assert ["".join(token["text"] for token in cue["tokens"]) for cue in project["cues"]] == ["春风", "秋雨"]
+    assert all(not cue["reviewed"] for cue in project["cues"])
+    assert bool(project["cues"][0].get("alignment", {}).get("estimated")) is estimated
+    assert studio.get("recipe", job["id"])["request"]["lyrics_text"] == text
+    if format == "lrc":
+        assert project["cues"][0]["start"] == .6
+
+
+def test_imported_lyrics_reject_invalid_timing_and_readiness_counts(workspace):
+    from biliktv.subtitles import imported_cues
+
+    client, studio, identifier, path = workspace
+    for text in ("[00:01]甲\n[00:01]乙", "[00:05]超出", "[00:61]无效", "没有时间"):
+        with pytest.raises(ValueError):
+            imported_cues(text, 4, "zh", "lrc")
+    project = sample_project()
+    project["cues"][0].update(reviewed=False, alignment={"estimated": True, "uncertain": True, "probability": 0})
+    save_project(path, project)
+    asset = next(item for item in client.get("/api/state").json()["library"] if item["id"] == identifier)
+    assert asset["todo"] == {"import": 0, "align": 1, "lyrics-review": 1, "harmony-review": 0}
+
+
+def test_generated_job_uses_resolved_title_and_refreshes_to_saved_video_title(workspace, monkeypatch):
+    from biliktv.preferences import JobRequest
+
+    client, studio, _, project_path = workspace
+    path = project_path.parent / "resolved-title.json"
+    project = sample_project()
+    project["title"] = "视频实际标题"
+
+    def make_project(*_args, **_kwargs):
+        save_project(path, project)
+        return path
+
+    monkeypatch.setattr("biliktv.studio.make_ktv", make_project)
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    request = JobRequest(link="BV1Yq4y1h77V", mode="none", lyrics_source="none",
+                         resolved_title="解析后的视频标题")
+    job = studio.generate(request)
+    assert job["title"] == "解析后的视频标题"
+    finished = wait_job(studio, job["id"])
+    assert finished["status"] == "completed"
+    assert finished["title"] == "视频实际标题"
+
+    # Existing finished tasks also show their registered resource title.
+    studio.put("job", {**finished, "title": "BV1Yq4y1h77V"})
+    state_job = next(item for item in client.get("/api/state").json()["jobs"] if item["id"] == job["id"])
+    assert state_job["title"] == "视频实际标题"
+
+
+def test_online_lyrics_uses_assigned_song_and_artist(workspace, monkeypatch):
+    from biliktv.preferences import JobRequest
+
+    _, studio, _, path = workspace
+    studio.put("upload", {"id": "manual-query", "path": str(path.parent / "source.mp4"),
+                          "title": "【活动】很长的视频标题"})
+    target = path.parent / "manual-query.json"
+    monkeypatch.setattr("biliktv.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    monkeypatch.setattr("biliktv.lyrics_api.load_config", lambda: {})
+
+    def search(_config, song, artist, check):
+        assert (song, artist) == ("布虎记", "Vsinger六人")
+        check()
+        return {"status": "not_found", "sources": []}
+
+    monkeypatch.setattr("biliktv.lyrics_api.search_reference", search)
+    job = studio.generate(JobRequest(upload_id="manual-query", mode="none", lyrics_source="online",
+                                     lyrics_song="布虎记", lyrics_artist="Vsinger六人"))
+    studio.executor.submit(lambda: None).result(timeout=5)
+    result = studio.get("job", job["id"])
+    assert result["status"] == "completed"
+    assert studio.project(result["asset_id"])["reference"]["artist"] == "Vsinger六人"
+
+
+def test_voice_analysis_runs_after_gender_project_is_ready(workspace, monkeypatch):
+    from biliktv.preferences import JobRequest
+
+    _, studio, _, path = workspace
+    started, release = threading.Event(), threading.Event()
+    target = path.parent / "voices-created.json"
+    for name in ("male", "female"):
+        (path.parent / f"{name}.wav").write_bytes(b"stem")
+
+    def make_project(*_args, **_kwargs):
+        project = sample_project()
+        project.update(singer_mode="gender", stems={"male": "male.wav", "female": "female.wav"})
+        save_project(target, project)
+        return target
+
+    def analyze(project, _male, _female, mode):
+        assert mode == "voices"
+        assert project["singer_mode"] == "gender"
+        started.set()
+        assert release.wait(timeout=5)
+        return project
+
+    monkeypatch.setattr("biliktv.studio.make_ktv", make_project)
+    monkeypatch.setattr("biliktv.singers.identify_singers", analyze)
+    monkeypatch.setattr(studio, "require_ai", lambda *_: None)
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    try:
+        created = studio.generate(JobRequest(link="BV1Yq4y1h77V", mode="all", lyrics_source="transcribe",
+                                             singer_mode="voices"))
+        finished = wait_job(studio, created["id"])
+        assert finished["status"] == "completed"
+        assert started.wait(timeout=2)
+        singer_job = next(job for job in studio.records("job") if job.get("operation") == "singers"
+                          and job.get("asset_id") == finished["asset_id"])
+        assert singer_job["status"] == "running"
+    finally:
+        release.set()
+    assert wait_job(studio, singer_job["id"])["status"] == "completed"
+    assert studio.project(finished["asset_id"])["singer_mode"] == "voices"
 
 
 def test_project_revision_and_edit_invalidation_are_atomic(workspace):
@@ -165,6 +414,49 @@ def test_online_lyrics_auto_aligns_with_cached_model_without_local_transcription
     assert [(cue["start"], cue["end"]) for cue in created["cues"]] == [(1, 2), (2, 3)]
 
 
+def test_online_voice_analysis_starts_from_aligned_gender_project(workspace, monkeypatch):
+    from biliktv.preferences import JobRequest
+
+    _, studio, _, path = workspace
+    studio.put("upload", {"id": "voice-query", "path": str(path.parent / "source.mp4"), "title": "春风"})
+    target = path.parent / "voice-query.json"
+    for name in ("male", "female"):
+        (path.parent / f"{name}.wav").write_bytes(b"stem")
+
+    def make_project(*_args, **_kwargs):
+        project = sample_project()
+        project.update(singer_mode="gender", stems={"male": "male.wav", "female": "female.wav"})
+        save_project(target, project)
+        return target
+
+    def align(project, _folder, _runner, _progress, **_options):
+        result = copy.deepcopy(project)
+        for cue in result["cues"]:
+            cue.update(start=1, end=2, alignment={"uncertain": False, "probability": .9})
+        return result
+
+    def analyze(project, _male, _female, mode):
+        assert mode == "voices"
+        assert project["singer_mode"] == "gender"
+        assert all(not cue.get("alignment", {}).get("estimated") for cue in project["cues"])
+        return project
+
+    monkeypatch.setattr("biliktv.studio.make_ktv", make_project)
+    monkeypatch.setattr("biliktv.lyrics_api.load_config", lambda: {})
+    monkeypatch.setattr("biliktv.lyrics_api.search_reference", lambda *_args, **_kwargs: {"status": "lyrics_found", "text": "春风", "sources": []})
+    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: True)
+    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr("biliktv.singers.identify_singers", analyze)
+    monkeypatch.setattr(studio, "ai_dependencies", lambda: {"separation": True, "alignment": True})
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    job = studio.generate(JobRequest(upload_id="voice-query", mode="all", lyrics_source="online", singer_mode="voices"))
+    created = wait_job(studio, job["id"])
+    assert created["status"] == "completed"
+    singer_job = next(job for job in studio.records("job") if job.get("operation") == "singers"
+                      and job.get("asset_id") == created["asset_id"])
+    assert wait_job(studio, singer_job["id"])["status"] == "completed"
+
+
 def test_cached_only_alignment_rejects_missing_model_before_queue(workspace, monkeypatch):
     client, studio, identifier, _ = workspace
     monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: False)
@@ -219,6 +511,50 @@ def test_manual_timing_change_clears_provisional_alignment_marker(workspace):
     response = client.put(f"/api/assets/{identifier}/project", json=draft)
     assert response.status_code == 200
     assert "alignment" not in response.json()["cues"][0]
+
+
+def test_resegmented_edits_keep_word_times_and_provisional_markers(workspace):
+    client, _, identifier, _ = workspace
+    endpoint = f"/api/assets/{identifier}"
+    original = client.get(f"{endpoint}/project").json()
+    row = original["cues"][0]
+    cues = [{**row, "start": start, "end": end, "tokens": [{"text": word["text"], "ruby": ""}],
+             "words": [word], "word_timing_source": "manual"}
+            for start, end, word in [(row["start"], row["words"][0]["end"], row["words"][0]),
+                                     (row["words"][1]["start"], row["end"], row["words"][1])]]
+    response = client.put(f"{endpoint}/edits", json={"revision": original["revision"], "cues": cues})
+    assert response.status_code == 200
+    assert [cue["words"][0] for cue in response.json()["cues"]] == row["words"]
+    restored = {**row, "word_timing_source": "manual"}
+    response = client.put(f"{endpoint}/edits", json={"revision": response.json()["revision"], "cues": [restored]})
+    assert response.status_code == 200 and response.json()["cues"][0]["words"] == row["words"]
+    for cue, (start, end) in zip(cues, [(row["start"], 2), (2, row["end"])]):
+        cue.update(start=start, end=end, alignment={"estimated": True, "uncertain": True, "probability": 0})
+        cue.pop("words")
+        cue.pop("word_timing_source")
+    response = client.put(f"{endpoint}/edits", json={"revision": response.json()["revision"], "cues": cues})
+    assert response.status_code == 200
+    assert all(cue["alignment"]["estimated"] for cue in client.get(f"{endpoint}/project").json()["cues"])
+
+
+def test_manual_timing_blocks_survive_save_and_reopen(workspace):
+    client, _, identifier, path = workspace
+    endpoint = f"/api/assets/{identifier}/project"
+    draft = client.get(endpoint).json()
+    cue = draft["cues"][0]
+    cue.update(timing_blocks=[{"text": "春风", "start": 1, "end": 3}],
+               words=[{"text": "春", "start": 1, "end": 2}, {"text": "风", "start": 2, "end": 3}],
+               word_timing_source="manual")
+    response = client.put(endpoint, json=draft)
+    assert response.status_code == 200
+    restored = client.get(endpoint).json()["cues"][0]
+    assert restored["timing_blocks"] == cue["timing_blocks"]
+    assert restored["words"] == cue["words"] and restored["word_timing_source"] == "manual"
+    original = path.read_bytes()
+    invalid = client.get(endpoint).json()
+    invalid["cues"][0]["timing_blocks"][0]["end"] = 8
+    assert client.put(endpoint, json=invalid).status_code == 400
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("cues", [None, {}, [None], [{}], ["bad"], [{"start": 1, "end": 2, "tokens": None}]])
@@ -394,6 +730,30 @@ def test_imported_lyric_candidate_keeps_bounded_source_metadata(workspace):
     assert trusted.status_code == 200
     assert trusted.json()["reference"]["reviewed"] is True
     assert all(cue["reviewed"] for cue in trusted.json()["cues"])
+
+
+@pytest.mark.parametrize("trust_master", [True, False, None])
+def test_alignment_trust_applies_only_to_the_requested_scope(workspace, monkeypatch, trust_master):
+    client, studio, identifier, path = workspace
+    original = client.get(f"/api/assets/{identifier}/project").json()
+    original["reference"] = {"text": "春风", "status": "lyrics_found", "sources": [], "reviewed": False}
+    save_project(path, original)
+    captured = []
+
+    def align(project, *_args, **kwargs):
+        captured.append((copy.deepcopy(project["reference"]), kwargs))
+        return project
+
+    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr(studio, "require_ai", lambda *_: None)
+    response = client.post(f"/api/assets/{identifier}/align", json={"indices": [0], "trust_master": trust_master})
+    assert response.status_code == 202, response.text
+    job = wait_job(studio, response.json()["id"])
+    assert job["status"] == "completed", job.get("error")
+    assert captured == [({**original["reference"], "reviewed": bool(trust_master)}, {"indices": [0]})]
+    assert client.get(f"/api/assets/{identifier}/project").json()["reference"] == original["reference"]
+    assert studio.get("recipe", job["id"])["options"].get("trust_master") is trust_master
+    assert client.post(f"/api/assets/{identifier}/align", json={"trust_master": "yes"}).status_code == 422
 
 
 def test_alignment_scope_is_forwarded_and_persisted_for_retry(workspace, monkeypatch):
@@ -640,3 +1000,37 @@ def test_source_acquisition_runs_real_local_pipeline_without_bilibili(tmp_path, 
         assert media.streams.audio[0].codec_context.name == "aac"
         assert len(list(media.decode(video=0))) == 10
     assert not list((tmp_path / ".work").iterdir())
+
+
+def test_online_project_prepares_gender_stems_before_voice_analysis(tmp_path, monkeypatch):
+    import shutil
+    from biliktv.model_catalog import CATALOG
+    from biliktv.pipeline import make_ktv
+    from biliktv.runtime import Runner
+
+    video = tmp_path / "song.mp4"
+    real = Runner()
+    real.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=10:duration=1",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", video)
+    monkeypatch.setattr("biliktv.pipeline.DATA_ROOT", tmp_path)
+    monkeypatch.setitem(CATALOG, "gender", {"files": [("cached-test-model", "", video.stat().st_size, "")]})
+    monkeypatch.setattr("biliktv.model_catalog.model_path", lambda _name: video)
+    monkeypatch.setattr("biliktv.pipeline.separator_command", lambda source, folder, mode, quality: (source, folder, mode))
+
+    class SeparatorRunner:
+        ffmpeg = real.ffmpeg
+        check = real.check
+
+        def run(self, command, env=None):
+            source, folder, mode = command
+            assert mode == "roles"
+            for name in ("processed", "instrumental", "vocals", "male", "female"):
+                shutil.copy2(source, folder / f"{name}.wav")
+
+    path = make_ktv(None, None, 1, "all", 0, tmp_path / "output", lambda _: None,
+                    SeparatorRunner(), local_video=video,
+                    subtitle_options={"source": "online", "singer_mode": "voices"})
+    project = load_project(path)
+    assert project["singer_mode"] == "gender"
+    assert {"male", "female"} <= project["stems"].keys()
+    assert all((path.parent / project["stems"][name]).is_file() for name in ("male", "female"))

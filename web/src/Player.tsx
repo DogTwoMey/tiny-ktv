@@ -29,7 +29,7 @@ import TrackMixer, { type TrackRow } from "./TrackMixer";
 import Waveform from "./Waveform";
 import type { PlaybackClock } from "./output";
 import type { Asset, PracticeBookmark, Project, Settings } from "./types";
-import { applyTrackPreset, effectiveTrackVolumes, exportSingerMix, exportTrackGains, singerTracksForProject, syncTrackAudio, type TrackMixState } from "./trackAudio";
+import { applyTrackPreset, trackPresets, effectiveTrackVolumes, exportSingerMix, exportTrackGains, singerTracksForProject, syncTrackAudio, type TrackMixState } from "./trackAudio";
 
 import { rememberSong, songContext } from "./workspace";
 import { practiceDelay } from "./practiceTiming";
@@ -38,6 +38,7 @@ interface Stem { id: string; label: string; available: boolean }
 interface TrackCatalog { key: string; stems: Stem[]; peaks: Record<string, number[]> }
 const trackOrder = ["source", "instrumental", "male", "female", "vocals", "processed", "harmony", "drums", "bass", "guitar", "keys", "other"];
 const trackColors: Record<string, string> = { source: "#607d8b", instrumental: "#4e9c83", male: "#78c8ff", female: "#ff91c3", vocals: "#c9a1ff", processed: "#d8a25e" };
+const auditionTracks: TrackMixState[] = [{ id: "source", gain: 1, muted: false, solo: false }];
 
 interface Props {
   asset: Asset;
@@ -59,6 +60,8 @@ interface Props {
   onTrackMixChange?: (gains: Record<string, number>, singerGains: Record<string, number>, singerSolo: string[]) => void;
   onSavePractice?: (bookmarks: PracticeBookmark[]) => void;
   practiceSaving?: boolean;
+  outputControls?: boolean;
+  onPreparePreset?: (ids: string[], label: string) => void;
   onApplyTrackMix?: (gains: Record<string, number>, singerGains: Record<string, number>, singerSolo: string[]) => void;
 }
 
@@ -100,6 +103,7 @@ export default function Player({
   mixResetKey = 0,
   onApplyTrackMix,
   initialTime, initialRate, mixRecipe, onTrackMixChange, onSavePractice, practiceSaving,
+  outputControls = true, onPreparePreset,
 }: Props) {
   const video = useRef<HTMLVideoElement>(null);
   const restoreTime = useRef(initialTime ?? songContext(asset.id).time);
@@ -296,12 +300,7 @@ export default function Player({
       if (mixerReady) syncTrackAudio(media, trackElements.current, tracks, volume,
         { ...(mixRecipe ? { setVolume: gainWriter } : {}), onError: id => setError(`${stems.find(stem => stem.id === id)?.label || id}音轨未能开始播放；请暂停后重播或重新启用该轨。`) });
       const audio = audition.current;
-      if (
-        original &&
-        audio &&
-        Math.abs(audio.currentTime - media.currentTime) > 0.15
-      )
-        audio.currentTime = media.currentTime;
+      if (original && audio) syncTrackAudio(media, { source: audio }, auditionTracks, volume);
       frame = requestAnimationFrame(tick);
     };
     if (playing) frame = requestAnimationFrame(tick);
@@ -412,10 +411,11 @@ export default function Player({
   const extraControls = <>
     {mixerReady && <>
       <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", my: 1 }}>
-        <Button size="small" variant={mixLabel === "原声" ? "contained" : "outlined"} disabled={!stems.some(stem => stem.id === "source" && stem.available)} onClick={() => usePreset(["source"])}>原声</Button>
-        <Button size="small" variant={mixLabel === "伴奏" ? "contained" : "outlined"} disabled={!stems.some(stem => stem.id === "instrumental" && stem.available)} onClick={() => usePreset(["instrumental"])}>纯伴奏</Button>
-        <Button size="small" disabled={!stems.some(stem => stem.id === "instrumental" && stem.available) || !stems.some(stem => stem.id === "female" && stem.available)} onClick={() => usePreset(["instrumental", "female"])}>我唱男声</Button>
-        <Button size="small" disabled={!stems.some(stem => stem.id === "instrumental" && stem.available) || !stems.some(stem => stem.id === "male" && stem.available)} onClick={() => usePreset(["instrumental", "male"])}>我唱女声</Button>
+        {trackPresets.map(preset => {
+          const missing = preset.ids.some(id => !stems.some(stem => stem.id === id && stem.available));
+          const canPrepare = !!onPreparePreset && preset.ids.every(id => ["instrumental", "female", "male", "vocals"].includes(id));
+          return <Button key={preset.label} size="small" disabled={missing && !canPrepare} onClick={() => missing ? onPreparePreset?.(preset.ids, preset.label) : usePreset(preset.ids)}>{missing && canPrepare ? "准备" : ""}{preset.label}</Button>;
+        })}
       </Stack>
       <TrackMixer key={trackKey} maxGain={mixRecipe ? 10 ** (12 / 20) : 1} tracks={trackRows} time={time} duration={duration} onSeek={seekTo}
         onToggleMute={id => setTrack(id, track => ({ ...track, muted: !track.muted, solo: track.muted ? track.solo : false }))}
@@ -510,7 +510,7 @@ export default function Player({
         {mixerReady && stems.filter(stem => stem.available).map(stem => <audio key={stem.id}
           ref={trackRef(stem.id)}
           src={trackAudioUrl(asset.id, stem.id)} preload="metadata"
-          onLoadedMetadata={() => { if (video.current) syncTrackAudio(video.current, trackElements.current, tracks, volume, { forceSeek: true, ...(mixRecipe ? { setVolume: gainWriter } : {}) }); }}
+          onLoadedMetadata={() => { if (video.current) syncTrackAudio(video.current, trackElements.current, tracks, volume, { ...(mixRecipe ? { setVolume: gainWriter } : {}) }); }}
           onError={() => disableFailedTrack(stem.id, stem.label)} />)}
         <div className="stage-top">
           <Chip size="small" label={project ? mixerReady ? mixLabel : original || !canSwitchTrack ? "原声" : "伴奏" : "播放中"} />
@@ -625,7 +625,7 @@ export default function Player({
         </Stack>
         {!splitMixer && extraControls}
       </div>
-      {!compact && <OutputControls asset={asset} clock={clock} />}
+      {!compact && outputControls && <OutputControls asset={asset} clock={clock} />}
     </div>
     {splitMixer && <div className="player-extension panel">{extraControls}</div>}
     </>

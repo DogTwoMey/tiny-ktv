@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Chip, LinearProgress, MenuItem, Stack, TextField, Typography } from "@mui/material";
 import { api, post } from "./api";
 
@@ -101,6 +101,13 @@ export default function RuntimePanel({ preferredModel = "turbo", focusModel }: {
   const [selection, setSelection] = useState<Record<string, string>>({ lyrics: preferredModel });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const appliedFocus = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!focusModel) { appliedFocus.current = undefined; return; }
+    if (appliedFocus.current === focusModel || !data) return;
+    const group = groups.find(group => group.models.includes(focusModel) || data.models.some(model => model.id === focusModel && model.group === group.id));
+    if (group) { setSelection(current => ({ ...current, [group.id]: focusModel })); appliedFocus.current = focusModel; }
+  }, [focusModel, data?.models]);
   useEffect(() => {
     setSelection((current) => ({ ...current, lyrics: preferredModel }));
   }, [preferredModel]);
@@ -150,7 +157,18 @@ export default function RuntimePanel({ preferredModel = "turbo", focusModel }: {
         <Chip label={Object.values(data.dependencies).every(Boolean) ? "基础 AI 依赖已安装" : "核心媒体环境"} variant="outlined" />
         <Chip label="CUDA 可用时优先 GPU" variant="outlined" />
       </Stack>
-      <div className="model-list">{[...groups].sort((a, b) => Number(b.models.includes(focusModel || "") || data.models.some(model => model.id === focusModel && model.group === b.id)) - Number(a.models.includes(focusModel || "") || data.models.some(model => model.id === focusModel && model.group === a.id))).map((group) => {
+      <div className="model-list">{[
+        { id: "voices", label: "人声与声部", groups: ["vocal", "gender", "voice-extraction", "voice-separation", "voice-matching", "stems"] },
+        { id: "lyrics", label: "歌词与字幕", groups: ["lyrics", "alignment", "engine", "kana"] },
+        { id: "music", label: "和声与练唱", groups: ["harmony", "melody", "pitch"] },
+      ].map(parent => {
+        const members = groups.filter(group => parent.groups.includes(group.id));
+        const models = data.models.filter(model => members.some(group => group.models.includes(model.id) || model.group === group.id));
+        const focused = !!focusModel && models.some(model => model.id === focusModel);
+        const active = models.some(model => model.id === data.active);
+        return <details className="model-parent" key={`${parent.id}:${focusModel || ""}`} open={focused || active || undefined}>
+          <summary><span>{parent.label}</span><span>{models.length} 个模型 · {models.filter(model => model.installed || model.runtime_ready).length} 个已准备{active ? " · 正在处理" : ""}{models.some(model => model.status === "failed") ? " · 有准备失败" : ""}</span></summary>
+          {members.map((group) => {
         const options = data.models.filter((model) => group.models.includes(model.id) || model.group === group.id).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
         const candidateOptions = group.candidates.flatMap((id) => candidates.filter((candidate) => candidate.id === id));
         const active = options.find((model) => model.status === "running" || model.id === data.active);
@@ -163,7 +181,10 @@ export default function RuntimePanel({ preferredModel = "turbo", focusModel }: {
         const status = model?.status || (model?.installed ? "cached" : "missing");
         const running = !!model && status === "running";
         const progress = model && model.expected_bytes > 0 ? Math.min(100, 100 * model.completed_bytes / model.expected_bytes) : 0;
-        return <div className="model-download-row" key={group.id}>
+        const focused = !!focusModel && model?.id === focusModel;
+        return <details className="model-child" key={`${group.id}:${focusModel || ""}`} open={focused || running || undefined}>
+          <summary><span>{group.label}</span><span>{model ? `${specifications[model.id] || model.label} · ${labels[running ? model.stage : status] || status}` : candidate?.label || current?.label}</span></summary>
+          <div className="model-download-row">
           <div>
             <Typography variant="subtitle2">{group.label}</Typography>
             <Typography variant="body2" color="text.secondary">{model?.description || candidate?.description || current?.description}</Typography>
@@ -233,7 +254,8 @@ export default function RuntimePanel({ preferredModel = "turbo", focusModel }: {
             <Typography variant="caption" color="text.secondary">{size(model.completed_bytes)} / {["external", "builtin"].includes(model.status) ? "独立准备 / 内置算法" : size(model.expected_bytes)} · {labels[model.stage]}</Typography>
           </div>}
           {model?.error && model.status === "failed" && <Alert className="model-download-progress" severity="warning">{model.error}</Alert>}
-        </div>;
+        </div></details>;
+      })}</details>;
       })}</div>
       <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>模型按需下载并校验，取消后保留下载进度。男女人声包包含基础分离模型，已有文件会复用。核心安装也能提前准备模型；自动分离、识别和对齐需要在主机运行 install-ai 安装推理组件。</Typography>
       <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>声线研究模型的下载管理已接入；文件校验、运行环境与质量验收分别记录。实验记录表示完成过本地试验，角色分离质量仍需验收。声纹匹配用于识别角色。</Typography>

@@ -47,6 +47,11 @@ class LyricsInput(TextInput):
     trust_master: bool = False
 
 
+class UploadInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    upload_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 class PathInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     path: str = Field(min_length=1, max_length=4096)
@@ -96,6 +101,7 @@ class SeparationInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     mode: Literal["all", "male", "female"] = "all"
     quality: Literal["standard", "quality"] = "standard"
+    model_id: Literal["vocal", "gender"] | None = None
 
 
 class StemInput(BaseModel):
@@ -116,6 +122,7 @@ class AlignInput(BaseModel):
     indices: list[Annotated[int, Field(ge=0)]] | None = Field(default=None, min_length=1, max_length=10000)
     role: Literal["lead", "male", "female", "duet"] | None = None
     cached_only: bool = False
+    trust_master: bool | None = None
 
 
 class SingerInput(BaseModel):
@@ -251,7 +258,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
                 supplied = supplied or request.query_params.get("token", "")
             if not secrets.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
                 return JSONResponse({"detail": "请使用主机提供的连接链接或访问令牌"}, status_code=401)
-        if path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH") and path not in ("/api/uploads", "/api/cast/qr"):
+        if path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH") and path not in ("/api/uploads", "/api/uploads/project", "/api/cast/qr"):
             try:
                 length = int(request.headers.get("content-length", "0"))
             except ValueError:
@@ -347,7 +354,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     def guest_catalog():
         catalog = []
         for asset in studio.records('asset'):
-            if asset.get('practice_recording_id'):
+            if asset.get('practice_recording_id') or studio.project_id(asset['id']) != asset['id']:
                 continue
             try:
                 party.playable(asset['id'])
@@ -497,11 +504,10 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
         finally:
             source.close()
 
-    @app.post("/api/uploads", status_code=201)
-    async def upload(request: Request):
+    async def receive_upload(request: Request, project=False):
         filename = Path(unquote(request.headers.get("x-filename", "video.mp4")).replace("\\", "/")).name
-        if Path(filename).suffix.lower() not in MEDIA_SUFFIXES or len(filename) > 240:
-            raise ValueError("请选择支持的视频文件")
+        if Path(filename).suffix.lower() not in ({".zip"} if project else MEDIA_SUFFIXES) or len(filename) > 240:
+            raise ValueError("请选择 ZIP 工程包" if project else "请选择支持的视频文件")
         identifier = uuid.uuid4().hex
         target = studio.uploads / (identifier + Path(filename).suffix.lower())
         part = target.with_suffix(".part")
@@ -518,13 +524,28 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
                 raise ValueError("视频文件为空")
             part.rename(target)
             studio.put("upload", {"id": identifier, "path": str(target), "title": Path(filename).stem,
-                                  "created_at": time.time()})
+                                  "created_at": time.time(), "kind": "project" if project else "media"})
             registered = True
             return {"id": identifier, "title": Path(filename).stem}
         finally:
             part.unlink(missing_ok=True)
             if not registered:
                 target.unlink(missing_ok=True)
+
+    @app.post("/api/uploads", status_code=201)
+    async def upload(request: Request):
+        return await receive_upload(request)
+
+    @app.post("/api/uploads/project", status_code=201)
+    async def upload_project(request: Request):
+        return await receive_upload(request, project=True)
+
+    @app.post("/api/assets/import-upload", status_code=202)
+    def import_uploaded(value: UploadInput):
+        upload = studio.get("upload", value.upload_id)
+        if upload.get("kind") != "project":
+            raise ValueError("请选择已上传的工程包")
+        return studio.import_asset(upload["path"])
 
     @app.post("/api/jobs", status_code=202)
     def generate(value: JobRequest):
@@ -681,7 +702,11 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
 
     @app.post("/api/assets/{identifier}/separate", status_code=202)
     def separate(identifier: str, value: SeparationInput):
-        return studio.separate(identifier, value.mode, value.quality)
+        return studio.separate(identifier, value.mode, value.quality, value.model_id)
+
+    @app.post("/api/assets/{identifier}/workspace")
+    def open_workspace(identifier: str):
+        return studio.open_workspace(identifier)
 
     @app.post("/api/assets/{identifier}/stems", status_code=202)
     def attach_stem(identifier: str, value: StemInput):

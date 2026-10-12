@@ -103,6 +103,55 @@ it("seeks only audible stems and catches up a newly enabled stem", () => {
   expect(source.currentTime).toBe(22);
 });
 
+it("lets delayed seek decoding finish and settles clock drift without repeated seeks", async () => {
+  for (const rate of [.5, 1, 1.5]) {
+    let elapsed = 0, resumeAt = 0, position = 0, seeks = 0, speed = 1, rateChanges = 0;
+    const video = { currentTime: 29.495, paused: false, ended: false, playbackRate: rate } as HTMLMediaElement;
+    const source = audio();
+    Object.defineProperties(source, {
+      currentTime: { get: () => position, set: (value: number) => { position = value; resumeAt = elapsed + .35; seeks++; } },
+      seeking: { get: () => elapsed < resumeAt },
+      playbackRate: { get: () => speed, set: (value: number) => { speed = value; rateChanges++; } },
+    });
+    syncTrackAudio(video, { source }, tracks.slice(0, 1), 1, { forceSeek: true });
+    await Promise.resolve();
+    rateChanges = 0;
+    for (let frame = 0; frame < 480; frame++) {
+      elapsed += 1 / 60;
+      video.currentTime += rate / 60;
+      if (!source.paused && !source.seeking) position += source.playbackRate / 60;
+      syncTrackAudio(video, { source }, tracks.slice(0, 1), 1);
+      expect(source.playbackRate).toBeGreaterThanOrEqual(rate * .95);
+      expect(source.playbackRate).toBeLessThanOrEqual(rate * 1.05);
+    }
+    expect(seeks).toBe(1);
+    expect(rateChanges).toBeLessThanOrEqual(2);
+    expect(Math.abs(video.currentTime - source.currentTime)).toBeLessThan(.08);
+    video.currentTime = 45;
+    syncTrackAudio(video, { source }, tracks.slice(0, 1), 1, { forceSeek: true });
+    expect(source.currentTime).toBe(45);
+    video.currentTime = 20;
+    syncTrackAudio(video, { source }, tracks.slice(0, 1), 1, { forceSeek: true });
+    expect(source.currentTime).toBe(20);
+  }
+});
+
+it("keeps native audio speed stable across small playback clock fluctuations", () => {
+  const video = { currentTime: 60, paused: false, ended: false, seeking: false, readyState: 4, playbackRate: 1 } as HTMLMediaElement;
+  const source = audio(60);
+  Object.assign(source, { paused: false });
+  let speed = 1;
+  const setRate = vi.fn((value: number) => { speed = value; });
+  Object.defineProperty(source, "playbackRate", { get: () => speed, set: setRate });
+  for (const drift of [.126, .153, .154, .102, .084, .126, .24, .226, .212, .195, .151, .178, .132, .119, .075]) {
+    video.currentTime += .1;
+    source.currentTime = video.currentTime - drift;
+    syncTrackAudio(video, { source }, tracks.slice(0, 1), 1);
+  }
+  expect(setRate).not.toHaveBeenCalled();
+  expect(source.playbackRate).toBe(1);
+});
+
 const singerTracks: TrackMixState[] = [
   { id: "instrumental", gain: 1, muted: false, solo: false },
   { id: "female", gain: .8, muted: false, solo: false, unassignedSegments: [{ start: 7, end: 8 }] },

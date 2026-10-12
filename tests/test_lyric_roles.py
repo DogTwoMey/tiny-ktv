@@ -137,7 +137,7 @@ def test_real_backup_project_export_with_nested_audio_and_two_singer_colors(tmp_
     studio = Studio(tmp_path / "studio")
     try:
         job = studio.import_asset(backup)
-        studio.executor.shutdown(wait=True)
+        studio.media_executor.shutdown(wait=True)
         completed = studio.get("job", job["id"])
         assert completed["status"] == "completed", completed
         assert studio.project(completed["asset_id"])["cues"] == data["cues"]

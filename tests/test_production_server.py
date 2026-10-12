@@ -2,7 +2,9 @@
 import io
 import json
 import shutil
+import time
 import zipfile
+from pathlib import Path
 
 import av
 import pytest
@@ -41,10 +43,19 @@ def studio_client(tmp_path):
 
 def finish(studio, response):
     assert response.status_code == 202, response.text
-    studio.executor.submit(lambda: None).result(timeout=30)
-    result = studio.get("job", response.json()["id"])
+    result = wait_job(studio, response.json()["id"], 30)
     assert result["status"] in ("completed", "review"), result
     return studio.get("asset", result["asset_id"])
+
+
+def wait_job(studio, identifier, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = studio.get("job", identifier)
+        if job["status"] not in ("queued", "running"):
+            return job
+        time.sleep(.01)
+    raise AssertionError(f"Job {identifier} did not finish within {timeout}s")
 
 
 def test_scoped_output_clock_media_rebinding_and_revocation(studio_client, monkeypatch):
@@ -138,6 +149,36 @@ def test_band_stem_portable_bundle_and_import_roundtrip(studio_client):
     assert client.get(f"/api/assets/{imported['id']}/media").status_code == 200
 
 
+def test_browser_project_upload_reuses_bundle_validation_and_limits(studio_client, monkeypatch):
+    import io
+    from biliktv import server
+
+    client, studio, identifier, folder = studio_client
+    bundle = finish(studio, client.post(f"/api/assets/{identifier}/produce", json={"format": "project"}))
+    data = Path(bundle["path"]).read_bytes()
+    uploaded = client.post("/api/uploads/project", content=data, headers={"X-Filename": "song.zip"})
+    assert uploaded.status_code == 201
+    imported = finish(studio, client.post("/api/assets/import-upload", json={"upload_id": uploaded.json()["id"]}))
+    assert imported["kind"] == "project"
+    assert studio.project(imported["id"])["cues"] == studio.project(identifier)["cues"]
+    assert client.post("/api/assets/import-upload", json={"upload_id": "../private"}).status_code == 422
+    assert client.post("/api/uploads/project", content=data, headers={"X-Filename": "song.mp4"}).status_code == 400
+    client.headers.pop("Authorization")
+    assert client.post("/api/uploads/project", content=data, headers={"X-Filename": "song.zip"}).status_code == 401
+    client.headers["Authorization"] = "Bearer " + TOKEN
+    bad = io.BytesIO()
+    with zipfile.ZipFile(bad, "w") as archive:
+        archive.writestr("../outside", b"invalid")
+    uploaded = client.post("/api/uploads/project", content=bad.getvalue(), headers={"X-Filename": "unsafe.zip"})
+    job = client.post("/api/assets/import-upload", json={"upload_id": uploaded.json()["id"]})
+    assert wait_job(studio, job.json()["id"])["status"] == "failed"
+    assert not list(studio.output.glob(".import-*"))
+    monkeypatch.setattr(server, "MAX_UPLOAD", 2)
+    before = set(studio.uploads.iterdir())
+    assert client.post("/api/uploads/project", content=b"abc", headers={"X-Filename": "large.zip"}).status_code == 413
+    assert set(studio.uploads.iterdir()) == before
+
+
 def test_bundle_traversal_is_rejected_without_partial_library_asset(studio_client):
     client, studio, identifier, folder = studio_client
     project = studio.project(identifier)
@@ -146,8 +187,7 @@ def test_bundle_traversal_is_rejected_without_partial_library_asset(studio_clien
         archive.writestr("project.json", json.dumps(project))
         archive.writestr("../outside.wav", b"private")
     response = client.post("/api/assets/import", json={"path": str(attack)})
-    studio.executor.submit(lambda: None).result(timeout=10)
-    assert studio.get("job", response.json()["id"])["status"] == "failed"
+    assert wait_job(studio, response.json()["id"])["status"] == "failed"
     assert len(studio.records("asset")) == 1
     assert not (studio.output / "outside.wav").exists()
     assert not list(studio.output.glob(".import-*"))
@@ -159,7 +199,7 @@ def test_retry_uses_durable_validated_descriptor_and_waveform_is_bounded(studio_
         raise ValueError("Synthetic processing failure")
     job = studio.submit("Retry mix", fail, recipe={"operation": "preview_mix", "asset_id": identifier,
                                                   "mix": {"quality": "standard"}, "start": 0})
-    studio.executor.submit(lambda: None).result(timeout=10)
+    wait_job(studio, job["id"])
     assert studio.get("job", job["id"])["retryable"]
     result = finish(studio, client.post(f"/api/jobs/{job['id']}/retry"))
     assert result["kind"] == "audio"

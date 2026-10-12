@@ -19,6 +19,7 @@ const starting = new WeakSet<HTMLAudioElement>();
 const failed = new WeakSet<HTMLAudioElement>();
 const lastVolume = new WeakMap<HTMLAudioElement, number>();
 const startTicket = new WeakMap<HTMLAudioElement, object>();
+const rateCorrections = new WeakMap<HTMLAudioElement, number>();
 
 // Group identified singers into controls over their gender stem's lyric intervals.
 export function singerTracksForProject(project?: Pick<Project, "cues" | "singer_mode"> | null): TrackMixState[] {
@@ -59,6 +60,15 @@ export function effectiveTrackVolumes(tracks: readonly TrackMixState[], masterVo
 }
 
 // Select a familiar audition mix without changing each track's chosen gain.
+export const trackPresets = [
+  { label: "原声", ids: ["source"] },
+  { label: "纯伴奏", ids: ["instrumental"] },
+  { label: "我唱男声", ids: ["instrumental", "female"] },
+  { label: "我唱女声", ids: ["instrumental", "male"] },
+  { label: "人声学习", ids: ["vocals"] },
+  { label: "当前混音", ids: ["processed"] },
+];
+
 export function applyTrackPreset(tracks: readonly TrackMixState[], preset: TrackPreset): TrackMixState[] {
   const selected = preset === "original" ? "source" : "instrumental";
   return tracks.map((track) => ({ ...track, muted: track.parentId ? track.muted : track.id !== selected, solo: false }));
@@ -101,6 +111,7 @@ export function syncTrackAudio(
   options: SyncOptions = {},
 ): void {
   const volumes = effectiveTrackVolumes(tracks, masterVolume, video.currentTime, options.setVolume ? 10 ** (12 / 20) : 1);
+  const waiting = video.seeking || video.readyState < 3;
   for (const track of tracks.filter(track => !track.parentId)) {
     const audio = elements[track.id];
     if (!audio) continue;
@@ -108,17 +119,28 @@ export function syncTrackAudio(
     if (volume > 0 && lastVolume.get(audio) === 0) failed.delete(audio);
     lastVolume.set(audio, volume);
     if (options.setVolume) options.setVolume(audio, volume); else audio.volume = volume;
-    audio.playbackRate = video.playbackRate;
-    if (video.paused || video.ended || volume === 0) {
+    const drift = video.currentTime - audio.currentTime;
+    const shouldSeek = volume > 0 && (options.forceSeek || !waiting && !audio.seeking &&
+      (Math.abs(drift) > 1 || audio.paused && Math.abs(drift) > .15));
+    const previousCorrection = rateCorrections.get(audio) || 0;
+    const canCorrect = !shouldSeek && !waiting && !video.paused && !audio.paused && !audio.seeking && volume > 0;
+    const driftWallSec = Math.abs(drift) / (video.playbackRate || 1);
+    const correction = !canCorrect ? 0
+      : previousCorrection * drift > 0 && driftWallSec > .05 ? previousCorrection
+      : driftWallSec > .25 ? Math.sign(drift) * .05 : 0;
+    rateCorrections.set(audio, correction);
+    const playbackRate = video.playbackRate * (1 + correction);
+    if (audio.playbackRate !== playbackRate) audio.playbackRate = playbackRate;
+    if (video.paused || video.ended || waiting || volume === 0) {
       startTicket.delete(audio);
       audio.pause();
       if (video.paused) failed.delete(audio);
     }
-    if (volume > 0 && (options.forceSeek || Math.abs(audio.currentTime - video.currentTime) > 0.15)) {
+    if (shouldSeek) {
       try { audio.currentTime = video.currentTime; }
       catch { /* Metadata may still be loading; the next sync will retry. */ }
     }
-    if (video.paused || video.ended || volume === 0 || !audio.paused || starting.has(audio) || failed.has(audio)) continue;
+    if (video.paused || video.ended || waiting || volume === 0 || !audio.paused || starting.has(audio) || failed.has(audio)) continue;
     const ticket = {};
     startTicket.set(audio, ticket);
     starting.add(audio);

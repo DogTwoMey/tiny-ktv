@@ -13,6 +13,7 @@ export interface Cue {
   end: number;
   tokens: Token[];
   words?: Word[];
+  timing_blocks?: Word[];
   role?: LyricRole;
   singer_id?: string;
   role_source?: "auto" | "manual";
@@ -47,6 +48,7 @@ export interface Project {
   language: string;
   video: string;
   audio: string;
+  stems?: Record<string, string>;
   separation_mode?: "all" | "none" | "male" | "female";
   duration: number;
   key: number;
@@ -82,6 +84,7 @@ export interface Settings {
   [key: string]: unknown;
 }
 export interface Job {
+  project_id?: string;
   source_asset_id?: string;
   retryable?: boolean;
   operation?: string;
@@ -95,12 +98,14 @@ export interface Job {
   asset_id?: string;
 }
 export interface Asset {
+  project_id?: string;
   id: string;
   title: string;
   kind: "video" | "project" | "bundle" | "audio";
   url?: string;
   created_at: number;
   readiness?: string[];
+  todo?: Partial<Record<import("./workspace").WorkspaceTask, number>>;
   source_asset_id?: string;
 }
 export interface StudioState {
@@ -113,6 +118,8 @@ export interface StudioState {
 export interface Resolved {
   link: string;
   title: string;
+  song?: string;
+  artist?: string;
   provider: string;
   selected_page?: number;
   pages: { page: number; part: string }[];

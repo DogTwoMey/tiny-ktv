@@ -64,6 +64,21 @@ def test_experimental_voices_and_uncertain_lines(tmp_path):
     validate(result)
 
 
+def test_estimated_lyrics_do_not_create_voice_identities(tmp_path):
+    rate = 16000
+    male_path, female_path = tmp_path / "male.wav", tmp_path / "female.wav"
+    sf.write(male_path, np.concatenate([_tone(rate, (220, 440)), _tone(rate, (650, 1300))]), rate)
+    sf.write(female_path, np.zeros(rate * 5), rate)
+    project = _project(2)
+    project["cues"][1].update(role="male", role_source="auto", singer_id="male-2",
+                              alignment={"estimated": True, "uncertain": True, "probability": 0})
+    result = identify_singers(project, male_path, female_path, "voices")
+    assert result["cues"][0]["role"] == "male"
+    assert result["cues"][1]["role"] == "male"
+    assert "singer_id" not in result["cues"][1]
+    assert result["singer_analysis"]["assigned"] == 1
+
+
 def test_reanalysis_updates_stale_auto_roles_and_marks_shared_vocals_as_duet(tmp_path):
     rate = 16000
     tone = _tone(rate, (220, 440))
@@ -82,3 +97,19 @@ def test_reanalysis_updates_stale_auto_roles_and_marks_shared_vocals_as_duet(tmp
     assert [cue.get("singer_id") for cue in result["cues"]] == ["male-1", None, "female-1"]
     assert result["singers"] == project["singers"]
     validate(result)
+
+
+def test_reanalysis_preserves_valid_opposite_gender_overlap(tmp_path):
+    rate = 16000
+    project = _project(2)
+    project["cues"][0].update(start=1, end=3, role="male", role_source="auto", singer_id="male-1")
+    project["cues"][1].update(start=2, end=4, role="female", role_source="auto", singer_id="female-1")
+    validate(project)
+    male_path, female_path = tmp_path / "male.wav", tmp_path / "female.wav"
+    sf.write(male_path, np.zeros(rate * 5), rate)
+    sf.write(female_path, _tone(rate, (550, 1100)).repeat(2), rate)
+
+    result = identify_singers(project, male_path, female_path)
+    validate(result)
+    assert [cue["role"] for cue in result["cues"]] == ["male", "female"]
+    assert result["cues"][0]["role_score"] == 0

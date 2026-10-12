@@ -133,6 +133,8 @@ def validate(project, reviewed=False):
         if not cue_text(cue).strip() or len(cue_text(cue)) > 500:
             raise ValueError("每行字幕需要 1 至 500 字")
         validate_words(cue)
+        if "timing_blocks" in cue:
+            validate_words({**cue, "words": cue["timing_blocks"]})
         if "word_timing_source" in cue and cue["word_timing_source"] not in ("manual", "aligned"):
             raise ValueError("逐词时间来源无效")
         alignment = cue.get("alignment")
@@ -205,6 +207,7 @@ def invalidate_word_timing(cue, original=None):
     """Discard acoustic timing after text or boundary edits; ruby edits keep it."""
     if original is None or any(cue[key] != original[key] for key in ("start", "end")) or cue_text(cue) != cue_text(original):
         cue.pop("words", None)
+        cue.pop("timing_blocks", None)
         cue.pop("word_timing_source", None)
         cue.pop("alignment", None)
         cue["reviewed"] = False
@@ -252,11 +255,15 @@ def aligned_words(cue, source_words):
 
 def annotate(text, language):
     """Generate editable dictionary readings for Japanese kanji groups."""
-    if language != "ja":
+    if language != "ja" and not re.search(r"[\u3040-\u309f]", text):
         return [{"text": text, "ruby": ""}]
     from pykakasi import kakasi
+    items = kakasi().convert(text)
+    for index, item in enumerate(items[:-1]):
+        if item["orig"] == "密" and items[index + 1]["orig"].startswith("やか"):
+            item["hira"] = "ひそ"
     return [{"text": item["orig"], "ruby": item["hira"] if re.search(r"[\u3400-\u9fff々]", item["orig"]) else ""}
-            for item in kakasi().convert(text) if item["orig"]]
+            for item in items if item["orig"]]
 
 
 def replace_lyrics(project, text):
@@ -340,6 +347,40 @@ def replace_lyrics(project, text):
 def notation(tokens):
     """Format ruby groups as editable text such as {漢字|かんじ}."""
     return "".join("{" + t["text"] + "|" + t["ruby"] + "}" if t.get("ruby") else t["text"] for t in tokens)
+
+
+def imported_cues(text, duration, language, format="txt"):
+    if not isinstance(text, str) or not 0 < len(text.strip()) <= 10000:
+        raise ValueError("歌词需要包含文字，整首最多 10000 字")
+    if format == "txt":
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        step = duration / len(lines)
+        return [{"start": round(i * step, 3), "end": round((i + 1) * step, 3),
+                 "tokens": annotate(line, language), "reviewed": False,
+                 "alignment": {"uncertain": True, "estimated": True, "probability": 0}}
+                for i, line in enumerate(lines)]
+    if format != "lrc":
+        raise ValueError("请选择 TXT 或 LRC 歌词")
+    offset_match = re.search(r"\[offset:([+-]?\d+)\]", text, re.I)
+    offset = int(offset_match[1]) / 1000 if offset_match else 0
+    timed = []
+    for line in text.splitlines():
+        tags = list(re.finditer(r"\[(\d+):(\d{1,2})(?:\.(\d{1,3}))?\]", line))
+        lyric = re.sub(r"\[[^\]]*\]", "", line).strip()
+        if not lyric:
+            continue
+        for tag in tags:
+            if int(tag[2]) >= 60:
+                raise ValueError("LRC 秒数必须小于 60")
+            start = round(int(tag[1]) * 60 + int(tag[2]) + float("0." + (tag[3] or "0")) + offset, 3)
+            timed.append((start, lyric))
+    timed.sort(key=lambda row: row[0])
+    if not timed or any(start < 0 or start >= duration or i and start <= timed[i - 1][0]
+                        for i, (start, _) in enumerate(timed)):
+        raise ValueError("LRC 时间须递增、没有重复且位于歌曲内")
+    return [{"start": start, "end": timed[i + 1][0] if i + 1 < len(timed) else duration,
+             "tokens": parse_notation(lyric), "reviewed": False}
+            for i, (start, lyric) in enumerate(timed)]
 
 
 def parse_notation(text):
@@ -630,7 +671,7 @@ def shift_cues(project, indices, seconds):
     for index in indices:
         cue = result["cues"][index]
         cue.update(start=round(cue["start"] + seconds, 3), end=round(cue["end"] + seconds, 3), reviewed=False)
-        for word in cue.get("words", []):
+        for word in [*cue.get("words", []), *cue.get("timing_blocks", [])]:
             word.update(start=round(word["start"] + seconds, 3), end=round(word["end"] + seconds, 3))
         cue.pop("alignment", None)
     result["cues"].sort(key=lambda c: c["start"])

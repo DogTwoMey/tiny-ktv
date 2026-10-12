@@ -8,6 +8,7 @@
 .track-mixer-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .track-mixer-swatch { flex: 0 0 8px; height: 24px; border-radius: 3px; background: var(--track-color); }
 .track-mixer-expand { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; border: 0; padding: 5px 0; color: inherit; font: inherit; background: transparent; text-align: left; cursor: pointer; }
+.track-mixer-chevron { margin-left: auto; flex: 0 0 auto; }
 .track-mixer-expand:hover .track-mixer-name { text-decoration: underline; }
 .track-mixer-count { padding: 1px 5px; border-radius: 10px; background: var(--line); color: var(--muted); font-size: 10px; }
 .track-mixer-children { display: grid; gap: 6px; margin: 4px 0 8px; padding: 9px 0 9px 10px; border-left: 2px solid var(--line); }
