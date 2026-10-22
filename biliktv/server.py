@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -939,7 +940,6 @@ def _running_worker(port, token):
 
 def main():
     """Launch the cross-platform local studio with optional explicit LAN access."""
-    import uvicorn
     parser = argparse.ArgumentParser(description="BiliKTV Studio")
     parser.add_argument("--port", type=int, default=8930)
     parser.add_argument("--lan", action="store_true")
@@ -962,6 +962,13 @@ def main():
     if args.cast_url and not args.lan:
         parser.error("--cast-url 需要 --lan")
     directory = Path(args.data_dir or DATA_ROOT / ".local" / "studio").resolve()
+    if sys.stdout is None or sys.stderr is None:
+        directory.mkdir(parents=True, exist_ok=True)
+        log = (directory / "server.log").open("a", encoding="utf-8", buffering=1)
+        for stream in ("stdout", "stderr"):
+            if getattr(sys, stream) is None:
+                setattr(sys, stream, log)
+    import uvicorn
     try:
         app = create_app(directory, public_url=args.public_url, cast_url=args.cast_url)
     except StudioBusy:

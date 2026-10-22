@@ -1,6 +1,12 @@
-"""Exercise startup and reuse without opening browsers or launching background servers."""
+"""Exercise startup, hidden workers, authenticated reuse and shutdown."""
 import json
+import http.client
+import os
+from pathlib import Path
+import socket
+import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +17,61 @@ from biliktv.studio import Studio, StudioBusy
 
 def arguments(monkeypatch, directory, *extra):
     monkeypatch.setattr(sys, 'argv', ['bili-ktv', '--data-dir', str(directory), *extra])
+
+
+@pytest.mark.parametrize('missing', [('stdout',), ('stderr',), ('stdout', 'stderr')])
+def test_headless_launch_serves_requests_and_records_errors(tmp_path, missing):
+    directory = tmp_path / 'headless studio'
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    program = f'''import sys
+for stream in {missing!r}:
+    setattr(sys, stream, None)
+from biliktv.server import main
+main()
+print('headless stdout', file=sys.stdout)
+print('headless stderr', file=sys.stderr)
+raise RuntimeError('headless exception')
+'''
+    process = subprocess.Popen([sys.executable, '-c', program, '--data-dir', str(directory),
+                                '--port', str(port), '--no-browser'],
+                               cwd=Path(__file__).resolve().parents[1],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                               env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+    try:
+        deadline = time.monotonic() + 10
+        ready = False
+        while time.monotonic() < deadline and process.poll() is None:
+            token_path = directory / 'access.token'
+            if token_path.exists() and server._running_worker(port, token_path.read_text().strip()):
+                ready = True
+                break
+            time.sleep(.05)
+        assert ready, 'Headless worker exited before serving requests'
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+        try:
+            connection.request('POST', '/api/shutdown', body='{}', headers={
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer ' + token_path.read_text().strip()})
+            assert connection.getresponse().status == 202
+        finally:
+            connection.close()
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 1
+        log = (directory / 'server.log').read_text(encoding='utf-8')
+        for stream, output in (('stdout', stdout), ('stderr', stderr)):
+            marker = 'headless ' + stream
+            assert (marker in log) == (stream in missing)
+            assert (marker.encode() in output) == (stream not in missing)
+        errors = log if 'stderr' in missing else stderr.decode()
+        assert 'RuntimeError: headless exception' in errors
+        assert not (directory / 'launch.json').exists()
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.communicate(timeout=10)
 
 
 @pytest.mark.parametrize('port', ['0', '-1', '65536'])

@@ -25,7 +25,7 @@ npm --prefix web run build
 .\start.cmd
 ```
 
-需要查看启动错误时运行 `.\.venv\Scripts\python.exe -m biliktv.server --no-browser`。默认地址为 `http://127.0.0.1:8930`，启动链接包含连接凭证；同一数据目录重复启动会校验并打开正在运行的工作室。
+隐藏启动的输出与异常保存在实际 Studio 数据目录的 `server.log`，默认路径为程序目录下 `.local/studio/server.log`。需要前台查看启动错误时，源码环境运行 `.\.venv\Scripts\python.exe -m biliktv.server --no-browser`，完整运行包运行 `.\runtime\python\python.exe -m biliktv.server --no-browser`。默认地址为 `http://127.0.0.1:8930`，启动链接包含连接凭证；同一数据目录重复启动会校验并打开正在运行的工作室。
 
 关闭浏览器后生成任务继续运行。在设置页的“工作室服务”选择“停止工作室”可结束服务，前台运行可使用 Ctrl+C。更换本机或局域网模式前，先保存工作并停止已有服务。
 
