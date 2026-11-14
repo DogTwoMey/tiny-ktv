@@ -55,6 +55,11 @@ class GuestRequest(SingingEntry):
     request_id: str = Field(min_length=8, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
 
 
+class GuestRender(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    asset_id: str = Field(min_length=1, max_length=128)
+
+
 class PartyClock(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     entry_id: str = Field(min_length=1, max_length=64)
@@ -304,6 +309,82 @@ class PartyQueue:
                 requests.append({**{k: entry[k] for k in ('id', 'asset_id', 'singer', 'status')},
                                  'wait_seconds': waiting if entry['status'] == 'queued' else None})
             return {'expires': session['expires'], 'current': {'singer': current['singer']} if current else None, 'requests': requests}
+
+    def catalog(self):
+        catalog = []
+        for asset in self.studio.records('asset'):
+            if asset.get('practice_recording_id') or self.studio.project_id(asset['id']) != asset['id']:
+                continue
+            try:
+                self.playable(asset['id'])
+                catalog.append({k: asset[k] for k in ('id', 'title', 'kind')})
+            except (KeyError, ValueError, OSError):
+                continue
+        return catalog
+
+    def public_job(self, job):
+        labels = {'generate': '歌曲制作', 'produce': '视频预渲染 / 导出', 'preview_mix': '混音试听',
+                  'lyrics': '歌词处理', 'align': '歌词对齐', 'singers': '演唱者分析',
+                  'separate': '人声分离', 'stem': '音轨处理', 'harmony': '和声分析',
+                  'export': '工程导出', 'import': '工程导入', 'workspace': '工程处理'}
+        operation = labels.get(job.get('operation'), '主机任务')
+        title = operation
+        try:
+            asset = self.studio.get('asset', job.get('source_asset_id') or job.get('asset_id'))
+            if not asset.get('practice_recording_id'):
+                title = asset['title']
+        except KeyError:
+            pass
+        stages = {'queued': '等待主机处理', 'running': '正在主机处理', 'review': '等待主机复核',
+                  'completed': '已完成', 'failed': '处理失败，请在主机查看详情', 'cancelled': '已取消'}
+        return {**{k: job[k] for k in ('id', 'status', 'created_at')},
+                'title': title, 'operation': operation, 'stage': stages.get(job['status'], '处理中')}
+
+    def guest_jobs(self, token, client_id):
+        self.guest(token, client_id)
+        jobs = self.studio.records('job')
+        active = [job for job in jobs if job['status'] in ('queued', 'running')]
+        history = [job for job in jobs if job['status'] not in ('queued', 'running')][:20]
+        return [self.public_job(job) for job in active + history]
+
+    def prerender(self, token, client_id, value):
+        value = GuestRender.model_validate(value)
+        with self.studio.lock:
+            session, _ = self.guest(token, client_id)
+            identifier = value.asset_id
+            if not any(asset['id'] == identifier and asset['kind'] == 'project' for asset in self.catalog()):
+                raise ValueError('请选择曲库中可用的歌曲工程进行预渲染')
+            project = self.studio.project(identifier)
+            cache_id = hashlib.sha256((identifier + project['revision'] + str(project['source_fingerprint'])).encode()).hexdigest()
+            renders = self.studio.records('party_render')
+            previous = next((render for render in renders if render['id'] == cache_id), None)
+            if previous:
+                try:
+                    job = self.studio.get('job', previous['job_id'])
+                    if job['status'] in ('queued', 'running'):
+                        return self.public_job(job)
+                    if job['status'] == 'completed':
+                        self.playable(job['asset_id'])
+                        return self.public_job(job)
+                except (KeyError, ValueError, OSError):
+                    pass
+            if time.time() - session.get('last_render_at', 0) < 5:
+                raise ValueError('预渲染过于频繁，请稍后再试')
+            active = 0
+            for render in renders:
+                try:
+                    active += self.studio.get('job', render['job_id'])['status'] in ('queued', 'running')
+                except KeyError:
+                    pass
+            if active >= 4:
+                raise Conflict('主机已有多个预渲染任务，请等待完成')
+            job = self.studio.produce(identifier, {'format': 'video', 'revision': project['revision'],
+                'mix': {'key': 0, 'tempo': 1., 'quality': 'standard', 'gains': {'processed': 0.}},
+                'burn_subtitles': False})
+            self.studio.put('party_render', {'id': cache_id, 'job_id': job['id'], 'created_at': time.time()})
+            session['last_render_at'] = time.time()
+            self.studio.put('party_session', session)
+            return self.public_job(job)
 
     def update_clock(self, value):
         value = PartyClock.model_validate(value).model_dump()

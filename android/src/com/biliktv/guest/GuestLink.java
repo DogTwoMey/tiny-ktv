@@ -58,7 +58,7 @@ public final class GuestLink {
     public static boolean isGuestRequest(URI origin, String value, String method) {
         if (!sameOrigin(origin, value)) return false;
         String path = URI.create(value).getRawPath();
-        return "GET".equals(method) && ("/api/party/guest/catalog".equals(path) || "/api/party/guest/state".equals(path))
-                || "POST".equals(method) && "/api/party/guest/requests".equals(path);
+        return "GET".equals(method) && ("/api/party/guest/catalog".equals(path) || "/api/party/guest/state".equals(path) || "/api/party/guest/jobs".equals(path))
+                || "POST".equals(method) && ("/api/party/guest/requests".equals(path) || "/api/party/guest/prerender".equals(path));
     }
 }

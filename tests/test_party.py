@@ -148,3 +148,46 @@ def test_missing_preparation_and_invalid_next_recipe_keep_queue_recoverable(tmp_
         assert finished['entries'][1]['preparation_failed']
     finally:
         studio.close()
+
+
+def test_guest_render_limits_private_assets_and_safe_task_history(tmp_path, monkeypatch):
+    from biliktv.subtitles import save_project
+    studio = Studio(tmp_path / 'state')
+    try:
+        party = PartyQueue(studio)
+        session, token = party.create_session()
+        guest = 'guest-prerender-limits-client'
+        folder = tmp_path / 'song'
+        folder.mkdir()
+        (folder / 'video.mp4').write_bytes(b'video')
+        (folder / 'preview.mp4').write_bytes(b'preview')
+        sf.write(folder / 'audio.wav', np.zeros(22050), 22050)
+        save_project(folder / 'project.json', {'version': 1, 'title': 'Render', 'language': 'en',
+            'duration': 1., 'key': 0, 'video': 'video.mp4', 'audio': 'audio.wav', 'cues': []})
+        asset = studio.register(folder / 'project.json')['id']
+        audio = add_song(studio, tmp_path)
+        with pytest.raises(ValueError, match='歌曲工程'):
+            party.prerender(token, guest, {'asset_id': audio})
+        monkeypatch.setattr('biliktv.party.time.time', lambda: 1000.)
+        for i in range(25):
+            studio.put('job', {'id': f'history-{i}', 'status': 'completed', 'created_at': i})
+        for i in range(4):
+            studio.put('job', {'id': f'active-{i}', 'status': 'running', 'created_at': i})
+            studio.put('party_render', {'id': f'cache-{i}', 'job_id': f'active-{i}'})
+        assert len(party.guest_jobs(token, guest)) == 24
+        with pytest.raises(ValueError, match='多个预渲染'):
+            party.prerender(token, guest, {'asset_id': asset})
+        for i in range(4):
+            studio.put('job', {'id': f'active-{i}', 'status': 'failed', 'created_at': i})
+        saved = studio.get('party_session', session['id'])
+        saved['last_render_at'] = 999.
+        studio.put('party_session', saved)
+        with pytest.raises(ValueError, match='过于频繁'):
+            party.prerender(token, guest, {'asset_id': asset})
+        recording = studio.get('asset', asset)
+        recording['practice_recording_id'] = 'private-recording'
+        studio.put('asset', recording)
+        with pytest.raises(ValueError, match='歌曲工程'):
+            party.prerender(token, guest, {'asset_id': asset})
+    finally:
+        studio.close()

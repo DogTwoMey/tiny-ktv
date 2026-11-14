@@ -18,6 +18,11 @@ public final class GuestLinkCheck {
         if (!GuestLink.isGuestRequest(joined, "http://192.168.1.50:8930/api/party/guest/catalog", "GET")) throw new AssertionError();
         if (!GuestLink.isGuestRequest(joined, "http://192.168.1.50:8930/api/party/guest/state", "GET")) throw new AssertionError();
         if (!GuestLink.isGuestRequest(joined, "http://192.168.1.50:8930/api/party/guest/requests", "POST")) throw new AssertionError();
+        if (!GuestLink.isGuestRequest(joined, "http://192.168.1.50:8930/api/party/guest/jobs", "GET")) throw new AssertionError();
+        if (!GuestLink.isGuestRequest(joined, "http://192.168.1.50:8930/api/party/guest/prerender", "POST")) throw new AssertionError();
+        if (GuestLink.isGuestRequest(joined, "http://192.168.1.50:8930/api/party/guest/jobs", "POST")) throw new AssertionError();
+        if (GuestLink.isGuestRequest(joined, "http://192.168.1.50:8930/api/party/guest/prerender", "GET")) throw new AssertionError();
+        if (GuestLink.isGuestRequest(joined, "http://192.168.1.51:8930/api/party/guest/prerender", "POST")) throw new AssertionError();
         if (GuestLink.isGuestRequest(joined, "http://192.168.1.50:8930/api/party/guest/requests", "GET")) throw new AssertionError();
         if (GuestLink.isGuestRequest(joined, "http://192.168.1.50:8930/api/settings", "GET")) throw new AssertionError();
         if (GuestLink.isGuestRequest(joined, "http://192.168.1.51:8930/api/party/guest/state", "GET")) throw new AssertionError();

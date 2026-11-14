@@ -236,3 +236,56 @@ def test_edit_layer_bookmarks_bundle_and_export_revision(studio_client):
         assert json.loads(archive.read("project.json"))["practice_bookmarks"] == [bookmark]
     imported = finish(studio, client.post("/api/assets/import", json={"path": bundle["path"]}))
     assert studio.project(imported["id"])["practice_bookmarks"] == [bookmark]
+
+
+def test_guest_tasks_and_prerender_are_scoped_cached_and_revocable(studio_client):
+    client, studio, identifier, folder = studio_client
+    from biliktv.party import PartyQueue
+    party = PartyQueue(studio)
+    session, token = party.create_session()
+    guest = {'Authorization': '', 'X-Guest-Token': token, 'X-Guest-ID': 'guest-prerender-client-00000001'}
+    endpoint = '/api/party/guest/prerender'
+    body = {'asset_id': identifier}
+    assert client.post(endpoint, json=body, headers={'Authorization': ''}).status_code == 401
+    assert client.get('/api/party/guest/jobs', headers={'Authorization': ''}).status_code == 401
+    assert client.post(endpoint, json={**body, 'format': 'stems'}, headers=guest).status_code == 422
+    assert client.post(endpoint, json={**body, 'asset_id': 'missing'}, headers=guest).status_code == 400
+    response = client.post(endpoint, json=body, headers=guest)
+    assert response.status_code == 202, response.text
+    first = response.json()
+    duplicate = client.post(endpoint, json=body, headers=guest)
+    assert duplicate.json()['id'] == first['id']
+    job = wait_job(studio, first['id'], 30)
+    assert job['status'] == 'completed', job
+    output = studio.get('asset', job['asset_id'])
+    assert output['kind'] == 'video' and output['source_asset_id'] == identifier
+    assert studio.media(output['id']).is_file()
+    assert client.post(endpoint, json=body, headers=guest).json()['id'] == first['id']
+    assert len(studio.records('party_render')) == 1
+    with av.open(str(studio.media(output['id']))) as container:
+        assert container.streams.video and container.streams.audio
+    studio.put('job', {'id': 'private-job', 'title': 'https://private.example/?token=secret',
+                      'status': 'failed', 'stage': str(folder), 'error': 'private-password',
+                      'created_at': time.time(), 'recipe': {'token': 'secret'}})
+    tasks = client.get('/api/party/guest/jobs', headers=guest).json()
+    assert {j['id'] for j in tasks} >= {first['id'], 'private-job'}
+    private = next(j for j in tasks if j['id'] == 'private-job')
+    assert private['title'] == '主机任务'
+    assert set(private) == {'id', 'title', 'status', 'stage', 'operation', 'created_at'}
+    assert str(folder) not in json.dumps(tasks) and 'secret' not in json.dumps(tasks)
+    for path in ('/api/state', '/api/settings', '/api/party/queue'):
+        assert client.get(path, headers=guest).status_code == 401
+    assert client.post(f'/api/jobs/{first["id"]}/cancel', headers=guest).status_code == 401
+    assert client.post(f'/api/assets/{identifier}/produce', json={'format': 'video'}, headers=guest).status_code == 401
+    project = studio.project(identifier)
+    project['title'] = 'Updated song'
+    studio.save(identifier, project)
+    saved = studio.get('party_session', session['id'])
+    saved['last_render_at'] = 0
+    studio.put('party_session', saved)
+    second = client.post(endpoint, json=body, headers=guest)
+    assert second.status_code == 202 and second.json()['id'] != first['id']
+    assert wait_job(studio, second.json()['id'], 30)['status'] == 'completed'
+    assert client.delete('/api/party/sessions/' + session['id']).status_code == 204
+    assert client.get('/api/party/guest/jobs', headers=guest).status_code == 401
+    assert client.post(endpoint, json=body, headers=guest).status_code == 401

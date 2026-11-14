@@ -1,74 +1,157 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError } from "./api";
+import { guestCredentials, guestJobStatus, guestRequest, uncertainGuestRequest, type GuestCredentials, type GuestJob } from "./guestApi";
 import { newRequestId, singingStatus } from "./party";
+import "./guest.css";
 
 interface Song { id: string; title: string; kind: string }
 interface GuestState { expires: number; current: { singer: string } | null; requests: { id: string; asset_id: string; singer: string; status: keyof typeof singingStatus; wait_seconds?: number | null }[] }
 
-export default function Guest() {
-  const credentials = useRef<{ token: string; id: string } | null>(null);
-  if (!credentials.current) {
-    const token = new URLSearchParams(location.hash.slice(1)).get("guest");
-    if (token && token !== sessionStorage.getItem("biliktv-guest-token")) sessionStorage.removeItem("biliktv-guest-name");
-    if (token) { sessionStorage.setItem("biliktv-guest-token", token); history.replaceState(null, "", location.pathname + location.search); }
-    const id = sessionStorage.getItem("biliktv-guest-id") || newRequestId(); sessionStorage.setItem("biliktv-guest-id", id);
-    credentials.current = { token: token || sessionStorage.getItem("biliktv-guest-token") || "", id };
-  }
+export default function Guest({ android = false }: { android?: boolean }) {
+  const credentials = useRef<GuestCredentials | null>(null);
+  credentials.current ||= guestCredentials();
   const [songs, setSongs] = useState<Song[]>([]);
   const [state, setState] = useState<GuestState>();
+  const [jobs, setJobs] = useState<GuestJob[]>([]);
+  const [tab, setTab] = useState("songs");
   const [search, setSearch] = useState("");
   const [singer, setSinger] = useState(() => sessionStorage.getItem("biliktv-guest-name") || "");
-  useEffect(() => { sessionStorage.setItem("biliktv-guest-name", singer); }, [singer]);
   const [song, setSong] = useState("");
   const [error, setError] = useState("");
+  const [jobsError, setJobsError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [message, setMessage] = useState("");
+  const [connected, setConnected] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
   const pending = useRef<{ asset_id: string; singer: string; request_id: string } | null>(null);
+  const loading = useRef(false);
+  const mutating = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => { sessionStorage.setItem("biliktv-guest-name", singer); }, [singer]);
+  const refresh = useCallback(async () => {
+    if (loading.current) return;
+    loading.current = true; setRefreshing(true);
+    try {
+      const [catalog, snapshot] = await Promise.all([
+        guestRequest<Song[]>(credentials.current!, "catalog"), guestRequest<GuestState>(credentials.current!, "state"),
+      ]);
+      if (!mounted.current) return;
+      setSongs(catalog); setState(snapshot); setConnected(true); setError("");
+      try {
+        const tasks = await guestRequest<GuestJob[]>(credentials.current!, "jobs");
+        if (mounted.current) { setJobs(tasks); setJobsError(""); }
+      } catch (cause) {
+        if (mounted.current) {
+          setJobsError(cause instanceof ApiError && [401, 404, 405].includes(cause.status) ? "主机版本暂不支持任务和预渲染，请更新主机后重试。" : (cause as Error).message);
+        }
+      }
+    } catch (cause) {
+      if (mounted.current) { setConnected(false); setError((cause as Error).message); }
+    } finally {
+      loading.current = false;
+      if (mounted.current) setRefreshing(false);
+    }
+  }, []);
   useEffect(() => {
+    mounted.current = true;
     const join = () => { const token = new URLSearchParams(location.hash.slice(1)).get("guest"); if (token && token !== credentials.current?.token) location.reload(); };
     window.addEventListener("hashchange", join);
-    return () => window.removeEventListener("hashchange", join);
-  }, []);
-  const request = async <T,>(path: string, body?: unknown): Promise<T> => {
-    const response = await fetch(`/api/party/guest/${path}`, { method: body ? "POST" : "GET", cache: "no-store", headers: {
-      "X-Guest-Token": credentials.current!.token, "X-Guest-ID": credentials.current!.id, ...(body ? { "Content-Type": "application/json" } : {}),
-    }, body: body ? JSON.stringify(body) : undefined });
-    const result = await response.json();
-    if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "点歌暂时不可用");
-    return result;
-  };
-  useEffect(() => {
-    let active = true, loading = false;
-    const refresh = async () => {
-      if (loading) return;
-      loading = true;
-      try { const [catalog, snapshot] = await Promise.all([request<Song[]>("catalog"), request<GuestState>("state")]); if (active) { setSongs(catalog); setState(snapshot); setError(""); } }
-      catch (cause) { if (active) setError((cause as Error).message); }
-      finally { loading = false; }
-    };
-    void refresh(); const timer = setInterval(() => void refresh(), 3500);
-    return () => { active = false; clearInterval(timer); };
-  }, []);
+    void refresh();
+    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 3500);
+    const resume = () => { if (!document.hidden) void refresh(); };
+    document.addEventListener("visibilitychange", resume);
+    return () => { mounted.current = false; clearInterval(timer); window.removeEventListener("hashchange", join); document.removeEventListener("visibilitychange", resume); };
+  }, [refresh]);
   const submit = async () => {
-    setBusy(true); setError(""); setMessage("");
+    if (mutating.current || !connected || !song) return;
+    mutating.current = true; setBusy(true); setActionError(""); setMessage("");
     pending.current ||= { asset_id: song, singer, request_id: newRequestId() };
-    try { await request("requests", pending.current); pending.current = null; setSong(""); setMessage("已提交，等待主持人接收。"); setState(await request<GuestState>("state")); }
-    catch (cause) { setError((cause as Error).message); }
-    finally { setBusy(false); }
+    try {
+      await guestRequest(credentials.current!, "requests", pending.current);
+      pending.current = null; setSong(""); setMessage("已提交，等待主持人接收。可在“我的点歌”查看进度。");
+      void refresh();
+    } catch (cause) {
+      if (!uncertainGuestRequest(cause)) pending.current = null;
+      if (cause instanceof ApiError && cause.status === 401) { setConnected(false); setError(cause.message); }
+      setActionError((cause as Error).message);
+    } finally { mutating.current = false; setBusy(false); }
   };
-  return <main className="guest-page" style={{ maxWidth: 640, padding: 24, margin: "auto" }}>
-    <h1>手机点歌</h1><p>选择歌曲、填写名字，主持人接收后加入演唱队列。</p>
-    {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
-    <form onSubmit={e => { e.preventDefault(); void submit(); }} style={{ display: "grid", gap: 16 }}>
-      <label>演唱者<input style={{ width: "100%" }} maxLength={80} value={singer} disabled={busy || !!pending.current} onChange={e => setSinger(e.target.value)} /></label>
-      <label>搜索歌曲<input style={{ width: "100%" }} value={search} onChange={e => setSearch(e.target.value)} /></label>
-      <fieldset disabled={busy || !!pending.current} style={{ border: 0, padding: 0, display: "grid", gap: 8 }}><legend>选择歌曲</legend>
-        {songs.filter(s => s.title.toLocaleLowerCase().includes(search.toLocaleLowerCase())).map(s => <label key={s.id} style={{ border: "1px solid #8998a8", borderRadius: 8, padding: 14, cursor: "pointer" }}><input type="radio" name="song" value={s.id} checked={song === s.id} onChange={() => setSong(s.id)} /> {s.title}</label>)}
-        {!songs.some(s => s.title.toLocaleLowerCase().includes(search.toLocaleLowerCase())) && <p>没有匹配歌曲，请调整搜索。</p>}
-      </fieldset>
-      <button disabled={busy || !song || !state}>{busy ? "提交中…" : pending.current ? "重试同一请求" : "提交点歌"}</button>
-    </form>
-    <h2>我的点歌</h2>{state?.current && <p>当前演唱：{state.current.singer || "未填写演唱者"}</p>}
-    {state?.requests.map(r => <p key={r.id}>{songs.find(s => s.id === r.asset_id)?.title || "歌曲"} · {singingStatus[r.status]}{r.wait_seconds != null ? ` · 预计 ${Math.ceil(r.wait_seconds / 60)} 分钟` : ""}</p>)}
-    {state && <p>会话有效期至 {new Date(state.expires * 1000).toLocaleString()}</p>}
+  const prerender = async () => {
+    if (mutating.current || !connected || !song || pending.current) return;
+    mutating.current = true; setBusy(true); setActionError(""); setMessage("");
+    try {
+      const job = await guestRequest<GuestJob>(credentials.current!, "prerender", { asset_id: song });
+      setMessage(job.status === "completed" ? "预渲染已完成，可在主机曲库的工程输出中使用。" : "预渲染已交给主机处理，可在主机任务中查看。");
+      setTab("jobs"); void refresh();
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) { setConnected(false); setError(cause.message); }
+      setActionError(cause instanceof ApiError && cause.status === 404 ? "请更新主机以使用预渲染。" : (cause as Error).message);
+    } finally { mutating.current = false; setBusy(false); }
+  };
+  const selected = songs.find(item => item.id === song);
+  const filtered = songs.filter(item => item.title.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+  const activeJobs = jobs.filter(job => job.status === "queued" || job.status === "running").length;
+  return <main className="guest-page">
+    <header className="guest-header"><div><span className="guest-brand">BiliKTV · 来宾</span><h1>一起唱，下一首你的</h1></div>
+      {android && <a className="guest-switch" href="biliktv://guest">切换主机</a>}
+    </header>
+    <section className="guest-connection" aria-label="主机连接">
+      <div><strong>{connected ? "已连接主机" : refreshing ? "正在连接主机…" : "主机未连接"}</strong><span>{location.host}</span></div>
+      <button type="button" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? "刷新中…" : "刷新"}</button>
+    </section>
+    {error && <p className="guest-alert" role="alert">{error} 数据保留为上次同步结果。</p>}
+    {message && <p className="guest-notice" role="status">{message}</p>}
+    {actionError && <p className="guest-alert" role="alert">{actionError}</p>}
+    <nav className="guest-nav" aria-label="来宾功能">
+      <button aria-current={tab === "songs" ? "page" : undefined} onClick={() => setTab("songs")}>点歌</button>
+      <button aria-current={tab === "jobs" ? "page" : undefined} onClick={() => setTab("jobs")}>主机任务{activeJobs > 0 ? ` · ${activeJobs}` : ""}</button>
+      <button aria-current={tab === "mine" ? "page" : undefined} onClick={() => setTab("mine")}>我的点歌{state?.requests.length ? ` · ${state.requests.length}` : ""}</button>
+    </nav>
+    <section hidden={tab !== "songs"} aria-label="点歌">
+      <div className="guest-section-heading"><h2>主机曲库</h2><span>{songs.length} 首</span></div>
+      <label className="guest-search">搜索歌曲<input type="search" placeholder="输入歌名，找到想唱的那首" value={search} onChange={event => setSearch(event.target.value)} /></label>
+      <form onSubmit={event => { event.preventDefault(); void submit(); }}>
+        <fieldset className="guest-songs" disabled={busy || !!pending.current}><legend className="guest-sr-only">选择歌曲</legend>
+          {filtered.map((item, index) => <label className={song === item.id ? "guest-song selected" : "guest-song"} key={item.id}>
+            <input type="radio" name="song" value={item.id} checked={song === item.id} onChange={() => setSong(item.id)} />
+            <span className="guest-song-number" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
+            <span className="guest-song-title"><strong>{item.title}</strong><small>{item.kind === "project" ? "歌曲工程 · 可预渲染" : item.kind === "audio" ? "音频" : "视频"}</small></span>
+            <span aria-hidden="true">{song === item.id ? "已选" : "选择"}</span>
+          </label>)}
+          {!filtered.length && <p className="guest-empty">{!state ? "连接后显示主机曲库。" : songs.length ? "没有匹配歌曲，换个关键词试试。" : "主机曲库暂无可点歌曲，请主持人先添加歌曲。"}</p>}
+        </fieldset>
+        <div className="guest-order">
+          <h3>{selected ? selected.title : "选一首想唱的歌"}</h3>
+          <label>演唱者<input autoComplete="nickname" maxLength={80} placeholder="填写昵称（可选）" value={singer} disabled={busy || !!pending.current} onChange={event => setSinger(event.target.value)} /></label>
+          <div className="guest-actions"><button className="guest-primary" disabled={busy || (!selected && !pending.current) || !connected}>{busy ? "处理中…" : pending.current ? "重试同一请求" : "提交点歌"}</button>
+            <button type="button" disabled={busy || !!pending.current || !connected || selected?.kind !== "project" || !!jobsError} onClick={() => void prerender()}>预渲染伴奏</button></div>
+          <p>点歌由主持人审核；预渲染使用工程当前伴奏在主机生成视频，完成后供主机使用。</p>
+          {pending.current && <p role="status">上次提交结果尚未确认，请重试同一请求，不会重复点歌。</p>}
+          {jobsError && <p className="guest-alert">{jobsError}</p>}
+        </div>
+      </form>
+    </section>
+    <section hidden={tab !== "jobs"} aria-label="主机任务">
+      <div className="guest-section-heading"><h2>主机任务</h2><span>只读 · 自动同步</span></div>
+      <p className="guest-caption">查看主机所有进行中的任务及最近 20 条记录。任务详情、取消和重试请在主机操作。</p>
+      {jobsError && <p className="guest-alert" role="alert">{jobsError}</p>}
+      {!jobs.length && !jobsError && <p className="guest-empty">{state ? "主机暂无任务。" : "连接后显示主机任务。"}</p>}
+      {jobs.map(job => <article className="guest-record" key={job.id}>
+        <div><h3>{job.title}</h3><span className={`guest-status ${job.status}`}>{guestJobStatus[job.status]}</span></div>
+        <p>{job.operation} · {job.stage}</p><small>{new Date(job.created_at * 1000).toLocaleString()}</small>
+      </article>)}
+    </section>
+    <section hidden={tab !== "mine"} aria-label="我的点歌">
+      <div className="guest-section-heading"><h2>我的点歌</h2><span>{state?.requests.length || 0} 首</span></div>
+      {state?.current && <p className="guest-notice">当前演唱：{state.current.singer || "未填写演唱者"}</p>}
+      {!state?.requests.length && <p className="guest-empty">还没有点歌，去曲库选一首吧。</p>}
+      {state?.requests.map(item => <article className="guest-record" key={item.id}>
+        <div><h3>{songs.find(candidate => candidate.id === item.asset_id)?.title || "歌曲已从曲库移除"}</h3><span className="guest-status">{singingStatus[item.status]}</span></div>
+        <p>{item.singer || "未填写演唱者"}{item.wait_seconds != null ? ` · 预计等待 ${Math.ceil(item.wait_seconds / 60)} 分钟` : ""}</p>
+      </article>)}
+    </section>
+    <footer className="guest-footer">{state ? `会话有效期至 ${new Date(state.expires * 1000).toLocaleString()}` : "请使用主机生成的来宾加入链接"}<br />手机与主机需保持在同一局域网</footer>
   </main>;
 }
+

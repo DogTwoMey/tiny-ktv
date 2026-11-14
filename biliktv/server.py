@@ -211,7 +211,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     caster = CastController()
     from .output import OutputSessions
     outputs = OutputSessions(studio)
-    from .party import PartyQueue, QueueCommand, GuestRequest, PartyClock, GuestAccessDenied
+    from .party import PartyQueue, QueueCommand, GuestRequest, GuestRender, PartyClock, GuestAccessDenied
     party = PartyQueue(studio)
     from .model_downloads import DownloadBusy, ModelDownloads
     model_downloads = ModelDownloads()
@@ -246,8 +246,8 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
             return JSONResponse({"detail": "不接受跨站请求"}, status_code=403)
         path = request.url.path
         output_read = request.method in ("GET", "HEAD") and re.fullmatch(r"/api/output/[A-Za-z0-9_-]{32,64}/(state|media|font)", path)
-        guest_route = (request.method == 'GET' and path in ('/api/party/guest/catalog', '/api/party/guest/state')
-                       or request.method == 'POST' and path == '/api/party/guest/requests')
+        guest_route = (request.method == 'GET' and path in ('/api/party/guest/catalog', '/api/party/guest/state', '/api/party/guest/jobs')
+                       or request.method == 'POST' and path in ('/api/party/guest/requests', '/api/party/guest/prerender'))
         if guest_route:
             try:
                 party.guest(request.headers.get('x-guest-token', ''), request.headers.get('x-guest-id', ''))
@@ -353,16 +353,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
 
     @app.get('/api/party/guest/catalog')
     def guest_catalog():
-        catalog = []
-        for asset in studio.records('asset'):
-            if asset.get('practice_recording_id') or studio.project_id(asset['id']) != asset['id']:
-                continue
-            try:
-                party.playable(asset['id'])
-                catalog.append({k: asset[k] for k in ('id', 'title', 'kind')})
-            except (KeyError, ValueError, OSError):
-                continue
-        return catalog
+        return party.catalog()
 
     @app.get('/api/party/guest/state')
     def guest_status(request: Request):
@@ -371,6 +362,14 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     @app.post('/api/party/guest/requests')
     def guest_request(request: Request, value: GuestRequest):
         return party.request_song(request.headers.get('x-guest-token', ''), request.headers.get('x-guest-id', ''), value.model_dump())
+
+    @app.get('/api/party/guest/jobs')
+    def guest_jobs(request: Request):
+        return party.guest_jobs(request.headers.get('x-guest-token', ''), request.headers.get('x-guest-id', ''))
+
+    @app.post('/api/party/guest/prerender', status_code=202)
+    def guest_prerender(request: Request, value: GuestRender):
+        return party.prerender(request.headers.get('x-guest-token', ''), request.headers.get('x-guest-id', ''), value.model_dump())
 
     @app.get("/api/diagnostics")
     def diagnostics():
