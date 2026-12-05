@@ -13,10 +13,9 @@ import { chordPro } from "./chordExchange";
 import { cueText, singerLabel } from "./lyrics";
 import type { Asset, Cue, Job, Project } from "./types";
 import Waveform from "./Waveform";
-import DraftRecovery from "./DraftRecovery";
 import type { Preflight } from "./capabilities";
 import { adoptChord, editChord, extensions, harmonyDifferences } from "./harmonyEditing";
-import { draftKey, draftMatches, nextReviewIndex, readLocal, rememberSong, rememberView, songView, type WorkspaceTask, writeLocal, type EditActions, type LocalDraft } from "./workspace";
+import { nextReviewIndex, rememberSong, rememberView, songView, type WorkspaceTask, type EditActions } from "./workspace";
 
 type Segment = SongHarmony["segments"][number];
 interface Result {
@@ -28,7 +27,44 @@ interface Result {
   job_id?: string;
   models?: Record<string, { label: string; ready: boolean; order?: number; capabilities?: string[] }>;
 }
-interface Props { initialTask?: WorkspaceTask; assets: Asset[]; initialAssetId?: string; jobs: Job[]; onJob: (job: Job) => void; onDirty: (dirty: boolean) => void; onCreate: () => void; onActions?: (actions: EditActions) => void; onAsset?: (id: string) => void; onSettings?: (model: string) => void; preflight?: Preflight }
+interface Props { embedded?: boolean; initialTask?: WorkspaceTask; assets: Asset[]; initialAssetId?: string; jobs: Job[]; onJob: (job: Job) => void; onDirty: (dirty: boolean) => void; onSaved?: () => void; onCreate: () => void; onActions?: (actions: EditActions) => void; onAsset?: (id: string) => void; onSettings?: (model: string) => void; preflight?: Preflight }
+
+function inferReferenceKey(analysis?: SongHarmony, bars?: { start: number; end: number; key?: SongHarmony["key"] }[]): SongHarmony["key"] {
+  if (!analysis) return null;
+  if (analysis.key) return analysis.key;
+  const keyWeights = new Map<string, { root: number; mode: "major" | "minor"; weight: number }>();
+  for (const bar of bars || []) {
+    if (!bar.key) continue;
+    const id = `${bar.key.root}:${bar.key.mode}`;
+    const prev = keyWeights.get(id);
+    const span = Math.max(0.1, bar.end - bar.start);
+    keyWeights.set(id, { root: bar.key.root, mode: bar.key.mode, weight: (prev?.weight || 0) + span });
+  }
+  if (keyWeights.size > 0) {
+    const best = [...keyWeights.values()].sort((a, b) => b.weight - a.weight)[0];
+    return { root: best.root, mode: best.mode, confidence: 0.75, reviewed: false };
+  }
+  const pc = new Float64Array(12);
+  for (const seg of analysis.segments) {
+    if (seg.root === null || seg.quality === "N") continue;
+    const dur = Math.max(0.05, seg.end - seg.start);
+    const intervals = seg.pitches?.length ? seg.pitches.map((p) => (p - seg.root! + 12) % 12) : seg.quality.startsWith("min") ? [0, 3, 7] : [0, 4, 7];
+    for (const iv of intervals) pc[(seg.root + iv) % 12] += dur;
+  }
+  const total = pc.reduce((a, b) => a + b, 0);
+  if (total <= 0) return null;
+  const majScale = [0, 2, 4, 5, 7, 9, 11];
+  const minScale = [0, 2, 3, 5, 7, 8, 10];
+  let bestScore = -1;
+  let bestKey: SongHarmony["key"] = null;
+  for (let root = 0; root < 12; root++) {
+    const majScore = majScale.reduce((s, iv) => s + pc[(root + iv) % 12], 0) + pc[root] * 0.35;
+    if (majScore > bestScore) { bestScore = majScore; bestKey = { root, mode: "major", confidence: 0.65, reviewed: false }; }
+    const minScore = minScale.reduce((s, iv) => s + pc[(root + iv) % 12], 0) + pc[root] * 0.35;
+    if (minScore > bestScore) { bestScore = minScore; bestKey = { root, mode: "minor", confidence: 0.65, reviewed: false }; }
+  }
+  return bestKey;
+}
 const qualities = [["maj", "大三和弦"], ["min", "小三和弦"], ["7", "属七和弦"], ["maj7", "大七和弦"], ["min7", "小七和弦"], ["dim", "减三和弦"], ["sus2", "挂二和弦"], ["sus4", "挂四和弦"], ["other", "模型扩展和弦"], ["N", "未确定 / 无和弦"]];
 
 function LyricLine({ cue, time }: { cue: Cue; time: number }) {
@@ -128,20 +164,17 @@ function Chroma({ analysis, time, onSeek, concealed }: { analysis: SongHarmony; 
   </div>;
 }
 
-export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJob, onDirty, onCreate, onActions, onAsset, onSettings, preflight }: Props) {
+export default function Harmony({ embedded = false, initialTask, assets, initialAssetId, jobs, onJob, onDirty, onSaved, onCreate, onActions, onAsset, onSettings, preflight }: Props) {
   const songs = libraryProjects(assets).filter((asset) => asset.kind !== "bundle");
   const requested = assets.find(asset => asset.id === initialAssetId);
   const initialId = requested ? projectAsset(requested, assets).id : songs[0]?.id || "";
   const [assetId, setAssetId] = useState(initialId);
   const initialContext = useRef(songView(initialId, "harmony"));
   type HarmonyEdit = Pick<SongHarmony, "key" | "segments" | "structure_correction">;
-  type HarmonyHistory = { undo: HarmonyEdit[]; redo: HarmonyEdit[] };
   const editable = (value: SongHarmony): HarmonyEdit => ({ key: value.key, segments: value.segments, structure_correction: value.structure_correction ?? null });
-  const [recovery, setRecovery] = useState<LocalDraft<{ edit: HarmonyEdit; selected: number; start: string; end: string; structureDraft?: StructureDraft }>>();
   const [structureDraft, setStructureDraft] = useState<StructureDraft>();
   const saving = useRef(false);
   const restoredTiming = useRef<{ start: string; end: string } | undefined>(undefined);
-  const [draftStored, setDraftStored] = useState(false);
   const undo = useRef<SongHarmony[]>([]), redo = useRef<SongHarmony[]>([]);
   const [onlyReview, setOnlyReview] = useState(initialTask === "harmony-review");
   const [result, setResult] = useState<Result>();
@@ -193,8 +226,10 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
   const concealed = quiz && !revealed;
   const segment = analysis?.segments[selected];
   const contextTime = segment && time >= segment.start && time < segment.end ? time : segment?.start ?? 0;
-  const selectedKey = analysis && segment ? localHarmonyKey(analysis, contextTime) : null;
   const structure = analysis ? effectiveStructure(analysis) : null;
+  const inferredKey = useMemo(() => inferReferenceKey(analysis, structure?.bars), [analysis, structure?.bars]);
+  const analysisWithKey = useMemo(() => (analysis && !analysis.key && inferredKey ? { ...analysis, key: inferredKey } : analysis), [analysis, inferredKey]);
+  const selectedKey = analysisWithKey && segment ? localHarmonyKey(analysisWithKey, contextTime) : null;
   const selectedBar = structure?.bars.find((bar) => segment && bar.start <= contextTime && contextTime < bar.end);
   const invalidMeter = meterSections.some((section, index) => !Number.isFinite(section.start) || section.start < 0
     || section.start >= (analysis?.duration ?? 7200) || index > 0 && section.start <= meterSections[index - 1].start);
@@ -226,8 +261,6 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
     return index < 0 ? [] : [{ id, label: chordLabel(value.analysis.segments[index]) }];
   }).sort((a, b) => sharedChordCharacters(currentLabel, b.label) - sharedChordCharacters(currentLabel, a.label));
   const differences = useMemo(() => analysis ? harmonyDifferences(analysis.segments, comparisons.map(([id, value]) => [id, value.analysis.segments]), analysis.duration) : [], [analysis, comparisons]);
-  const fingerprint = result?.current_model ? result.analyses[result.current_model]?.fingerprint : undefined;
-  const localKey = draftKey(assetId, "harmony", result?.current_model || "");
   const change = (value: SongHarmony) => {
     if (analysis) undo.current = [...undo.current.slice(-49), analysis];
     redo.current = []; setAnalysis(value); markDirty(true); setFollow(false); setLoop(false);
@@ -257,11 +290,11 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
       const firstReview = initialTask === "harmony-review" ? value.analysis?.segments.findIndex(item => !item.reviewed) ?? -1 : -1;
       const selectedIndex = firstReview >= 0 ? firstReview : Math.max(0, activeSegmentIndex(value.analysis?.segments || [], songView(assetId, "harmony").selectedTime ?? position.current));
       setResult(value); setAnalysis(value.analysis || undefined); setStructureDraft(undefined); setSelected(selectedIndex);
-      const history = readLocal<LocalDraft<HarmonyHistory>>(`${draftKey(assetId, "harmony", value.current_model || "")}:history`);
-      const matching = history && draftMatches(history, value.revision, value.analyses[value.current_model || ""]?.fingerprint, value.current_model || undefined);
-      undo.current = matching && value.analysis ? history.value.undo.map(edit => ({ ...value.analysis!, ...edit })) : [];
-      redo.current = matching && value.analysis ? history.value.redo.map(edit => ({ ...value.analysis!, ...edit })) : [];
-      setRecovery(readLocal(draftKey(assetId, "harmony", value.current_model || "")));
+      if (value.analysis && !songView(assetId, "harmony").zoom) {
+        setZoom(Math.min(8, Math.max(1, Math.round(value.analysis.duration / 45))));
+      }
+      undo.current = [];
+      redo.current = [];
       setMeterSections(value.analyses?.structured?.analysis.structure?.meter_sections || []);
       if (value.current_model) setModel(value.current_model);
       setLyricProject(lyrics);
@@ -280,7 +313,7 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
   useEffect(() => {
     if (!job || ["queued", "running"].includes(job.status)) return;
     setJobId("");
-    if (["completed", "review"].includes(job.status)) { if (!dirty.current) void load(); else setMessage("分析结果已就绪，请保存或保留草稿后重新载入。"); }
+    if (["completed", "review"].includes(job.status)) { if (!dirty.current) { void load(); onSaved?.(); } else setMessage("分析结果已就绪，请保存或保留草稿后重新载入。"); }
     else setError(job.error || "分析已取消，已保存结果保持不变。");
   }, [job?.id, job?.status]);
   useEffect(() => {
@@ -368,12 +401,6 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
     rememberSong(assetId, { time, rate, model: result.current_model || model });
     rememberView(assetId, "harmony", { selectedTime: segment?.start, zoom });
   }, [time, selected, zoom, rate, result?.current_model]);
-  const storeHistory = (revision: string) => writeLocal(`${localKey}:history`, { revision, fingerprint, model: result?.current_model || undefined, value: { undo: undo.current.map(editable), redo: redo.current.map(editable) }, savedAt: Date.now() });
-  useEffect(() => {
-    if (!result || !analysis) return;
-    storeHistory(result.revision);
-    if (dirty.current && !recovery) setDraftStored(writeLocal(localKey, { revision: result.revision, fingerprint, model: result.current_model || undefined, value: { edit: editable(analysis), selected, start: startDraft, end: endDraft, structureDraft }, savedAt: Date.now() }));
-  }, [analysis, selected, startDraft, endDraft, structureDraft, recovery]);
   useEffect(() => () => { rememberSong(assetId, { time: position.current }, true); }, [assetId]);
   const save = async (supplied?: SongHarmony): Promise<Result> => {
     if (!analysis || !result || result.source_changed || pending || saving.current) throw new Error("请等待处理完成。");
@@ -385,12 +412,12 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
     try {
       const saved = await api<Result>(`/assets/${assetId}/harmony`, { method: "PUT", body: JSON.stringify({ revision: result.revision, analysis: editable(value) }) });
       if (request !== generation.current) throw new Error("歌曲已切换，请重新执行。");
-      storeHistory(saved.revision);
-      restorePosition.current = position.current; setResult(saved); setAnalysis(saved.analysis || undefined); markDirty(false); writeLocal(localKey, undefined); setRecovery(undefined); setMessage("和声校正已保存。"); setStructureDraft(undefined);
+      restorePosition.current = position.current; setResult(saved); setAnalysis(saved.analysis || undefined); markDirty(false); setMessage("和声校正已保存。"); setStructureDraft(undefined);
+      onSaved?.();
       return saved;
     } finally { saving.current = false; if (request === generation.current) setBusy(false); }
   };
-  useEffect(() => { onActions?.({ save, discard: () => { writeLocal(localKey, undefined); writeLocal(`${localKey}:history`, undefined); undo.current = []; redo.current = []; markDirty(false); } }); });
+  useEffect(() => { onActions?.({ save, discard: () => { undo.current = []; redo.current = []; markDirty(false); } }); });
   const exportSnapshot = async (fn: (value: SongHarmony, revision: string) => unknown) => {
     setError("");
     try { const saved = await save(); if (!saved.analysis) throw new Error("分析尚未载入。"); await fn(saved.analysis, saved.revision); }
@@ -427,13 +454,13 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
   };
 
   return <section className="page-enter harmony-page song-harmony">
-    <div className="section-heading"><div><Typography variant="h4">和声练习</Typography><Typography color="text.secondary">解析歌曲的和弦进行，沿时间轴查看、循环听辨和校正。</Typography></div><Button onClick={onCreate}>导入歌曲</Button></div>
+    {!embedded && <div className="section-heading"><div><Typography variant="h4">和声练习</Typography><Typography color="text.secondary">解析歌曲的和弦进行，沿时间轴查看、循环听辨和校正。</Typography></div><Button onClick={onCreate}>导入歌曲</Button></div>}
     <div className="panel harmony-toolbar">
-      <TextField select fullWidth label="练习歌曲" value={assetId} disabled={busy} onChange={(event) => {
+      {!embedded && <TextField select fullWidth label="练习歌曲" value={assetId} disabled={busy} onChange={(event) => {
         if (onAsset) { onAsset(event.target.value); return; }
         if (dirty.current && !window.confirm("和声分析还有未保存的修改，确认切换歌曲吗？")) return;
         markDirty(false); void synth.current?.suspend(); setAssetId(event.target.value);
-      }}>{songs.map((song) => <MenuItem key={song.id} value={song.id}>{song.title} · {song.id.slice(0, 8)}</MenuItem>)}</TextField>
+      }}>{songs.map((song) => <MenuItem key={song.id} value={song.id}>{song.title}</MenuItem>)}</TextField>}
       <TextField select label="分析音轨" value={source} disabled={pending} onChange={(event) => setSource(event.target.value)} sx={{ minWidth: 190 }}><MenuItem value="auto">自动 · 优先伴奏</MenuItem><MenuItem value="source">原始歌曲</MenuItem><MenuItem value="instrumental" disabled={asset?.kind !== "project"}>工程伴奏</MenuItem></TextField>
       <TextField select label="和弦模型" value={modelIds.includes(model) ? model : ""} disabled={pending || !modelIds.length} onChange={(event) => setModel(event.target.value)} sx={{ minWidth: 190 }}>{!modelIds.length && <MenuItem value="">正在读取模型描述…</MenuItem>}{modelIds.map((id) => <MenuItem value={id} key={id}>{modelLabels[id]}{result?.models?.[id]?.ready === false ? " · 未准备" : ""}</MenuItem>)}</TextField>
       {!!result?.current_model && <TextField select label="已保存的模型分析" value={result.current_model} disabled={pending} onChange={async (event) => {
@@ -445,9 +472,9 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
           if (request !== generation.current) return;
           restorePosition.current = position.current;
           setResult(value); setAnalysis(value.analysis || undefined); setSelected(0); progressionScroll.current?.scrollTo({ top: 0 });
-          writeLocal(localKey, undefined); undo.current = []; redo.current = [];
-          setRecovery(readLocal(draftKey(assetId, "harmony", value.current_model || "")));
+          undo.current = []; redo.current = [];
           setModel(value.current_model || "spectral"); markDirty(false);
+          onSaved?.();
         } catch (cause) { if (request === generation.current) setError((cause as Error).message); }
         finally { if (request === generation.current) setBusy(false); }
       }} sx={{ minWidth: 190 }}>{modelIds.filter((id) => result.analyses?.[id]).map((id) => <MenuItem key={id} value={id}>{modelLabels[id]}{result.analyses[id].source_changed ? " · 音源已变" : ""}</MenuItem>)}</TextField>}
@@ -470,14 +497,8 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
       <DialogActions><Button onClick={() => setConfirmAnalysis(false)}>取消</Button><Button variant="contained" disabled={pending} onClick={() => void analyzeSong()}>开始分析</Button></DialogActions>
     </Dialog>
     {result?.models?.[model]?.ready === false && <Alert severity="info" sx={{ my: 1 }}>所选模型需要先准备官方源码、权重和运行依赖。{onSettings && <Button onClick={() => onSettings(model)}>准备所选模型</Button>}路径与步骤见 <a href="https://github.com/DogTwoMey/bili-ktv/blob/main/docs/SONG_HARMONY.md" target="_blank" rel="noreferrer">歌曲和声文档</a>。</Alert>}
-    {!songs.length && <Alert severity="info">先在创作页上传音频、视频或制作链接歌曲，再回到这里分析。</Alert>}
-    {recovery && <DraftRecovery draft={recovery} matches={draftMatches(recovery, result?.revision || "", fingerprint, result?.current_model || undefined)} onDiscard={() => { writeLocal(localKey, undefined); undo.current = []; redo.current = []; writeLocal(`${localKey}:history`, undefined); setRecovery(undefined); }} onRestore={() => {
-      if (!analysis) return;
-      restoredTiming.current = { start: recovery.value.start, end: recovery.value.end };
-      change({ ...analysis, ...recovery.value.edit }); setSelected(Math.min(recovery.value.selected, recovery.value.edit.segments.length - 1));
-      setStartDraft(recovery.value.start); setEndDraft(recovery.value.end); setStructureDraft(recovery.value.structureDraft); setRecovery(undefined);
-    }} />}
-    {dirty.current && <Typography role="status">{draftStored ? "未提交 · 已存本机草稿" : "未保存 · 本机草稿暂不可用"}</Typography>}
+    {!songs.length && <Alert severity="info">请先在曲库导入音频、视频或粘贴链接创建歌曲，再分析歌曲和弦。</Alert>}
+    {dirty.current && <Chip size="small" color="warning" label="有未保存的和弦校正" sx={{ mb: 1 }} />}
     {error && <Alert severity="error" sx={{ my: 2 }} onClose={() => setError("")}>{error}<Button disabled={pending} onClick={() => { if (!dirty.current || window.confirm("重新载入会放弃未保存的修改，继续吗？")) void load(); }}>重新载入</Button></Alert>}
     {message && <Alert severity="success" sx={{ my: 2 }}>{message}</Alert>}
     {pending && <Stack direction="row" sx={{ gap: 2, alignItems: "center", my: 2 }}><CircularProgress size={20} /><Typography>{job?.stage || "正在读取歌曲…"}</Typography>{jobId && <Button onClick={async () => { try { onJob(await post<Job>(`/jobs/${jobId}/cancel`)); } catch (cause) { setError((cause as Error).message); } }}>取消分析</Button>}</Stack>}
@@ -488,7 +509,7 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
           <TextField select size="small" label="参考调性" value={!concealed && analysis.key ? `${analysis.key.root}:${analysis.key.mode}` : "unknown"} disabled={pending || concealed} onChange={(event) => {
             const [root, mode] = event.target.value.split(":");
             change({ ...analysis, key: root === "unknown" ? null : { root: Number(root), mode: mode as "major" | "minor", confidence: 1, reviewed: true } });
-          }} sx={{ minWidth: 170 }}><MenuItem value="unknown">未确定</MenuItem>{noteNames.flatMap((name, root) => [<MenuItem key={`${root}:major`} value={`${root}:major`}>{name} 大调</MenuItem>, <MenuItem key={`${root}:minor`} value={`${root}:minor`}>{name} 小调</MenuItem>])}</TextField>
+          }} sx={{ minWidth: 195 }}><MenuItem value="unknown">{!concealed && inferredKey ? `自动参考：${noteNames[inferredKey.root]} ${inferredKey.mode === "major" ? "大调" : "小调"}` : "未确定"}</MenuItem>{noteNames.flatMap((name, root) => [<MenuItem key={`${root}:major`} value={`${root}:major`}>{name} 大调</MenuItem>, <MenuItem key={`${root}:minor`} value={`${root}:minor`}>{name} 小调</MenuItem>])}</TextField>
           <Typography variant="caption" color="text.secondary">调性与和弦是待听审的估计；匹配度不是正确率。</Typography>
         </Stack>
         {analysis.warnings.map((warning, index) => <Typography key={index} variant="body2" color="text.secondary">{warning}</Typography>)}
@@ -568,7 +589,7 @@ export default function Harmony({ initialTask, assets, initialAssetId, jobs, onJ
             const otherChords = concealed ? [] : otherChordsAt((item.start + item.end) / 2, chordLabel(item));
             return <button key={key} data-index={visibleIndex} ref={progression.measureElement} style={{ transform: `translateY(${start}px)` }} className={`song-segment-row ${index === selected ? "selected" : ""} ${index === currentIndex ? "playing" : ""}`} onClick={() => selectSegment(index)}>
               <span>{formatTime(item.start)}</span><span className="harmony-row-chord"><strong>{quiz ? "?" : chordLabel(item)}</strong>{!!otherChords.length && <span className="harmony-comparison-label">备选和弦</span>}</span>
-              <span className="harmony-row-context">{lyricProject && lyrics.length ? <span className="harmony-row-lyric"><CoveredLyrics cues={lyrics} start={item.start} end={item.end} project={lyricProject} activeCue={currentCue} /></span> : <span>{alignedCues.length ? "此处无对齐歌词" : quiz ? "待听辨" : chordRoman(item, localHarmonyKey(analysis, item.start))}</span>}{!!otherChords.length && <span className="harmony-row-comparisons">{otherChords.map(({ id, label }) => <span key={id} title={modelLabels[id]}>{showModelNames && `${modelLabels[id]}：`}<strong>{label}</strong></span>)}</span>}</span>
+              <span className="harmony-row-context">{lyricProject && lyrics.length ? <span className="harmony-row-lyric"><CoveredLyrics cues={lyrics} start={item.start} end={item.end} project={lyricProject} activeCue={currentCue} /></span> : <span>{alignedCues.length ? "此处无对齐歌词" : quiz ? "待听辨" : chordRoman(item, localHarmonyKey(analysisWithKey || analysis, item.start))}</span>}{!!otherChords.length && <span className="harmony-row-comparisons">{otherChords.map(({ id, label }) => <span key={id} title={modelLabels[id]}>{showModelNames && `${modelLabels[id]}：`}<strong>{label}</strong></span>)}</span>}</span>
               <small>{item.reviewed ? "已校正" : analysis.method === "crema" ? `置信值 ${Math.round(item.confidence * 100)}%` : !analysis.method.startsWith("spectral-") || item.quality === "N" || item.confidence < .77 ? "待听审" : `${Math.round(item.confidence * 100)}%`}</small>
             </button>;
           })}</div>

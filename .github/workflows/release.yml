@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  gate:
+    name: Release Gate & Version Check
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: ver
+        name: Validate tag against project manifests
+        run: |
+          python -c "
+          import json, os, pathlib, re, tomllib
+          py_ver = tomllib.loads(pathlib.Path('pyproject.toml').read_text('utf-8'))['project']['version']
+          mod_ver = re.search(r'__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('biliktv/_version.py').read_text('utf-8')).group(1)
+          web_ver = json.loads(pathlib.Path('web/package.json').read_text('utf-8'))['version']
+          assert py_ver == mod_ver == web_ver, f'Mismatch: {py_ver} / {mod_ver} / {web_ver}'
+          ref = os.environ.get('GITHUB_REF', '')
+          if ref.startswith('refs/tags/v'):
+              tag_ver = ref.removeprefix('refs/tags/v')
+              assert tag_ver == py_ver, f'Git tag v{tag_ver} does not match manifest version {py_ver}'
+          is_pre = '-' in py_ver
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'version={py_ver}\n')
+              out.write(f'prerelease={str(is_pre).lower()}\n')
+          "
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci
+      - run: npm --prefix web test
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: dotnet run --project bridge-tests/BiliKtv.SecurityTests.csproj -c Release
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -r requirements-core.lock pytest "httpx>=0.28,<1" "pefile==2024.8.26"
+          .venv/bin/python -m pytest tests -q
+
+  build-release:
+    name: Build ${{ matrix.rid }} (${{ matrix.profile }})
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            profile: runtime
+          - os: macos-14
+            rid: osx-arm64
+            profile: runtime
+          - os: ubuntu-latest
+            rid: linux-x64
+            profile: source
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build release bundle
+        run: python scripts/build_studio.py --rid ${{ matrix.rid }} --profile ${{ matrix.profile }} --clean-unsplit --output-dir dist/release
+      - name: Smoke-test Windows extracted runtime in spaced Unicode path
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "BiliKTV 验收 dir"
+          New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+          Copy-Item dist/release/* -Destination $smokeRoot
+          if (Test-Path "$smokeRoot/Extract-BiliKTV.ps1") {
+            & "$smokeRoot/Extract-BiliKTV.ps1"
+          } else {
+            $zip = Get-ChildItem "$smokeRoot/*.zip" | Select-Object -First 1
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $smokeRoot
+          }
+          $bundle = Get-ChildItem $smokeRoot -Directory | Select-Object -First 1
+          $dataDir = Join-Path $smokeRoot "data"
+          $env:BILIKTV_DATA_DIR = $dataDir
+          $env:PYTHONNOUSERSITE = "1"
+          $proc = Start-Process -FilePath (Join-Path $bundle.FullName "runtime/python/python.exe") `
+            -ArgumentList "-s","-B","-X","utf8","-m","biliktv.server","--no-browser","--port","18930" `
+            -WorkingDirectory $bundle.FullName -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 1
+              try {
+                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:18930/api/health" -TimeoutSec 2
+                if ($resp.status -eq "ok") { $ok = $true; break }
+              } catch {}
+            }
+            if (-not $ok) { throw "Bundled Windows runtime failed /api/health probe" }
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.rid }}
+          retention-days: 14
+          path: dist/release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [gate, build-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-assets
+          rm -f *.sha256
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: BiliKTV Studio v${{ needs.gate.outputs.version }}
+          prerelease: ${{ needs.gate.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: release-assets/*

@@ -5,21 +5,46 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bili-ktv"
 version = "0.9.1"
-description = "Cross-platform local karaoke resource studio and mobile remote"
+description = "Local karaoke studio, lyric timeline editor, harmony analyzer, and LAN party room"
 requires-python = ">=3.12,<3.13"
-dependencies = ["audio-separator==0.47.0", "qrcode[pil]==8.2", "zxing-cpp==3.1.1", "imageio-ffmpeg==0.6.0", "librosa==0.11.0", "audioread==3.1.0", "av==18.1.0", "openai-whisper==20250625", "pykakasi==2.3.0", "stable-ts==2.19.1", "torchaudio>=2.11,<3", "transformers==4.57.6", "fastapi>=0.115,<1", "uvicorn>=0.34,<1", "keyring>=25,<26"]
+dependencies = [
+  "av==18.1.0",
+  "fastapi>=0.115,<1",
+  "imageio-ffmpeg==0.6.0",
+  "keyring>=25,<26",
+  "numpy>=2.0,<3",
+  "pillow>=12,<13",
+  "pykakasi==2.3.0",
+  "qrcode[pil]==8.2",
+  "requests>=2.32,<3",
+  "soundfile==0.14.0",
+  "uvicorn>=0.34,<1",
+  "zxing-cpp==3.1.1",
+]
 
 [project.optional-dependencies]
-cpu = ["audio-separator[cpu]==0.47.0"]
-cuda = ["audio-separator[gpu]==0.47.0"]
+ai = [
+  "audio-separator==0.47.0",
+  "audioread==3.1.0",
+  "librosa==0.11.0",
+  "openai-whisper==20250625",
+  "stable-ts==2.19.1",
+  "torchaudio>=2.11,<3",
+  "transformers==4.57.6",
+]
+cpu = ["bili-ktv[ai]", "audio-separator[cpu]==0.47.0"]
+cuda = ["bili-ktv[ai]", "audio-separator[gpu]==0.47.0"]
 dev = ["pytest>=8", "httpx>=0.28,<1"]
+
+[dependency-groups]
+dev = ["pytest>=8", "httpx>=0.28,<1"]
+build = ["pefile==2024.8.26"]
 
 [project.scripts]
 bili-ktv = "biliktv.server:main"
-bili-ktv-legacy = "biliktv.app:main"
 
-[tool.setuptools]
-packages = ["biliktv"]
+[tool.setuptools.packages.find]
+include = ["biliktv*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

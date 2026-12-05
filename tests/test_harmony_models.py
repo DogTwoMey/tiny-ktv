@@ -6,12 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from biliktv.harmony_models import CHORDFORMER_WEIGHTS, model_status, parse_lab, recognize
-from biliktv.harmony_model_worker import parse_labels
+from biliktv.harmony.external import CHORDFORMER_WEIGHTS, model_status, parse_lab, recognize
+from biliktv.harmony.harmony_model_worker import parse_labels
 
 
 def test_crema_observations_keep_confidence_and_boundaries(tmp_path):
-    from biliktv.harmony_models import parse_crema, wsl_path
+    from biliktv.harmony.external import parse_crema, wsl_path
 
     assert wsl_path("C:\\Users\\Mey\\song name.wav") == "/mnt/c/Users/Mey/song name.wav"
     path = tmp_path / "crema.json"
@@ -26,7 +26,7 @@ def test_crema_observations_keep_confidence_and_boundaries(tmp_path):
         path.write_text(json.dumps([observations[0], {**observations[1], **update}]), encoding="utf-8")
         with pytest.raises(ValueError):
             parse_crema(path, 2.)
-from biliktv.runtime import Runner
+from biliktv.core.config import Runner
 
 
 @pytest.mark.parametrize("identifier,family,checkpoint", [

@@ -3,7 +3,7 @@ import soundfile as sf
 from fastapi.testclient import TestClient
 
 from biliktv.server import create_app
-from biliktv.subtitles import save_project
+from biliktv.lyrics.subtitles import save_project
 
 
 def test_project_tracks_expose_only_existing_audio_and_distinct_float_waveforms(tmp_path):

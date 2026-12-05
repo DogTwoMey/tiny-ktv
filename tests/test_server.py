@@ -5,7 +5,7 @@ from urllib.parse import quote
 import pytest
 from fastapi.testclient import TestClient
 
-from biliktv.runtime import Runner
+from biliktv.core.config import Runner
 from biliktv.server import create_app, private_url
 
 TOKEN = "studio-test-token-" + "a" * 32
@@ -43,7 +43,7 @@ def test_capabilities_describes_tasks_without_loading_or_downloading_models(clie
     assert operations['export', None]['available'] is True
     assert operations['harmony', 'spectral']['available'] is True
     assert operations['separate', 'vocal']['available'] is False
-    monkeypatch.setattr('biliktv.runtime.ffmpeg_path', lambda: 'biliktv-missing-media-runtime-test.exe')
+    monkeypatch.setattr('biliktv.core.config.ffmpeg_path', lambda: 'biliktv-missing-media-runtime-test.exe')
     unavailable = client.get('/api/capabilities').json()['operations']
     assert next(item for item in unavailable if item['id'] == 'produce')['blockers'] == [{'code': 'missing_media_runtime'}]
     assert next(item for item in unavailable if item['id'] == 'export')['available'] is True
@@ -113,7 +113,7 @@ def test_generate_retry_uses_original_pitch(client, tmp_path, monkeypatch):
         action(Runner(), lambda _stage: None, "retried-generate")
         return {"id": "retried-generate"}
 
-    monkeypatch.setattr("biliktv.studio.make_ktv", make_ktv)
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", make_ktv)
     monkeypatch.setattr(studio, "register", lambda *_args, **_kwargs: {"id": "retry-asset", "kind": "video"})
     monkeypatch.setattr(studio, "submit", submit)
     response = client.post("/api/jobs/old-generate/retry")
@@ -123,7 +123,7 @@ def test_generate_retry_uses_original_pitch(client, tmp_path, monkeypatch):
 
 
 def test_project_import_path_escape_and_remote_import_rejected(client, tmp_path):
-    from biliktv.subtitles import save_project
+    from biliktv.lyrics.subtitles import save_project
     folder = tmp_path / "project"
     folder.mkdir()
     external = tmp_path / "secret.mp4"

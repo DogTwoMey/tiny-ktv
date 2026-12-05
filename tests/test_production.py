@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from biliktv.production import MixSettings, describe, export_daw_bundle, render_mix, stem_paths
-from biliktv.runtime import Cancelled, Runner
-from biliktv.subtitles import save_project
+from biliktv.media.production import MixSettings, describe, export_daw_bundle, render_mix, stem_paths
+from biliktv.core.config import Cancelled, Runner
+from biliktv.lyrics.subtitles import save_project
 
 
 def fixture_project(folder, duration=2):
@@ -86,7 +86,7 @@ def test_cancellation_and_missing_rubberband_publish_nothing(tmp_path, monkeypat
     runner.cancelled.set()
     with pytest.raises(Cancelled):
         render_mix(project, tmp_path, tmp_path / "cancelled.wav", MixSettings(), runner)
-    monkeypatch.setattr("biliktv.production.rubberband_available", lambda: False)
+    monkeypatch.setattr("biliktv.media.production.rubberband_available", lambda: False)
     with pytest.raises(ValueError, match="Rubber Band"):
         render_mix(project, tmp_path, tmp_path / "unavailable.wav", MixSettings())
     assert not list(tmp_path.glob(".*.part.wav"))
@@ -95,7 +95,7 @@ def test_cancellation_and_missing_rubberband_publish_nothing(tmp_path, monkeypat
 def test_separator_preserves_float_writing_and_records_quality_configuration(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import audio_separator.separator
-    from biliktv.separate import create_separator
+    from biliktv.media.separate import create_separator
     captured = {}
     def factory(**kwargs):
         captured.update(kwargs)
@@ -109,15 +109,15 @@ def test_separator_preserves_float_writing_and_records_quality_configuration(tmp
 
 @pytest.mark.parametrize("options", [None, {"source": "import", "language": "en", "model": "small"}])
 def test_keep_project_retains_source_and_can_reopen_without_lyrics(tmp_path, monkeypatch, options):
-    from biliktv.pipeline import make_ktv
-    from biliktv.subtitles import load_project
+    from biliktv.media.pipeline import make_ktv
+    from biliktv.lyrics.subtitles import load_project
     project = fixture_project(tmp_path)
     runner = Runner()
     video = tmp_path / "source.mp4"
     runner.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=10:duration=2",
                   "-i", tmp_path / "audio.wav", "-c:v", "libx264", "-c:a", "aac", video)
-    monkeypatch.setattr("biliktv.pipeline.DATA_ROOT", tmp_path)
-    monkeypatch.setattr("biliktv.pipeline.separator_command", lambda *_: pytest.fail("Manual projects do not need inference"))
+    monkeypatch.setattr("biliktv.media.pipeline.DATA_ROOT", tmp_path)
+    monkeypatch.setattr("biliktv.media.pipeline.separator_command", lambda *_: pytest.fail("Manual projects do not need inference"))
     path = make_ktv(None, None, 1, "none", 0, tmp_path / "projects", lambda _: None,
                     local_video=video, keep_project=True, subtitle_options=options)
     saved = load_project(path)
@@ -136,7 +136,7 @@ def test_preview_starts_at_requested_source_position_and_preserves_beats(tmp_pat
 
 
 def test_reseparation_preserves_custom_tracks_and_prior_files(tmp_path):
-    from biliktv.production import separate_project
+    from biliktv.media.production import separate_project
     project = fixture_project(tmp_path)
     project["stems"]["drums"] = "voice.wav"
     before = (tmp_path / project["audio"]).read_bytes()
@@ -157,7 +157,7 @@ def test_reseparation_preserves_custom_tracks_and_prior_files(tmp_path):
 
 def test_video_export_with_tempo_uses_transformed_audio_and_timeline(tmp_path):
     import av
-    from biliktv.pipeline import render
+    from biliktv.media.pipeline import render
     project = fixture_project(tmp_path)
     runner = Runner()
     video = tmp_path / "video.mp4"
@@ -172,8 +172,8 @@ def test_video_export_with_tempo_uses_transformed_audio_and_timeline(tmp_path):
 
 def test_studio_production_retimes_duet_lyrics_and_twelve_second_media_once(tmp_path, monkeypatch):
     import av
-    from biliktv.studio import Studio
-    import biliktv.subtitles as subtitles
+    from biliktv.core.studio import Studio
+    from biliktv.lyrics import subtitles as subtitles
     project = fixture_project(tmp_path, 12)
     project["subtitle_style"] = {"mode": "karaoke", "font_size": 32, "color": "#FFD54F", "bottom": 90,
                                   "next_line": False, "countdown": False}

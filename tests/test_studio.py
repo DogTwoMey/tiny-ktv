@@ -7,8 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from biliktv.server import create_app
-from biliktv.studio import Conflict, Studio, StudioBusy
-from biliktv.subtitles import load_project, save_project
+from biliktv.core.studio import Conflict, Studio, StudioBusy
+from biliktv.lyrics.subtitles import load_project, save_project
 
 
 def sample_project():
@@ -55,13 +55,13 @@ def test_legacy_output_recovers_project_from_finished_job(workspace):
 
 def test_video_workspace_preparation_preserves_original_and_reuses_id(tmp_path, monkeypatch):
     from contextlib import closing
-    from biliktv.runtime import Runner
+    from biliktv.core.config import Runner
     runner = Runner()
     video = tmp_path / "original.mp4"
     runner.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=10:duration=1",
                   "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", video)
     original = video.read_bytes()
-    monkeypatch.setattr("biliktv.pipeline.DATA_ROOT", tmp_path)
+    monkeypatch.setattr("biliktv.media.pipeline.DATA_ROOT", tmp_path)
     with closing(Studio(tmp_path / "state")) as studio:
         asset = studio.register(video, "旧成片")
         job = studio.open_workspace(asset["id"])["job"]
@@ -76,8 +76,8 @@ def test_video_workspace_preparation_preserves_original_and_reuses_id(tmp_path, 
 
 
 def test_separation_model_is_validated_and_saved_for_retry(workspace, monkeypatch):
-    from biliktv.separate import separation_model
-    from biliktv.runtime import separator_command
+    from biliktv.media.separate import separation_model
+    from biliktv.core.config import separator_command
     client, studio, identifier, _ = workspace
     assert separation_model("all", "gender") == "gender"
     assert separator_command("source", "work", "roles", model_id="gender")[-2:] == ["standard", "gender"]
@@ -180,11 +180,11 @@ def test_independent_media_jobs_run_together_while_model_jobs_remain_serial(tmp_
     ("lrc", "[offset:100]\n[00:00.50]春风\n[00:02.00]秋雨", False),
 ])
 def test_generate_imports_lyrics_before_registration_and_preserves_retry(workspace, monkeypatch, format, text, estimated):
-    from biliktv.preferences import JobRequest
+    from biliktv.core.preferences import JobRequest
 
     _, studio, _, path = workspace
     target = path.parent / f"import-{format}.json"
-    monkeypatch.setattr("biliktv.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
     monkeypatch.setattr(studio, "preview", lambda *_: None)
     request = JobRequest(link="BV1Yq4y1h77V", mode="none", lyrics_source="import", lyrics_text=text, lyrics_format=format)
     job = studio.generate(request)
@@ -200,7 +200,7 @@ def test_generate_imports_lyrics_before_registration_and_preserves_retry(workspa
 
 
 def test_imported_lyrics_reject_invalid_timing_and_readiness_counts(workspace):
-    from biliktv.subtitles import imported_cues
+    from biliktv.lyrics.subtitles import imported_cues
 
     client, studio, identifier, path = workspace
     for text in ("[00:01]甲\n[00:01]乙", "[00:05]超出", "[00:61]无效", "没有时间"):
@@ -214,7 +214,7 @@ def test_imported_lyrics_reject_invalid_timing_and_readiness_counts(workspace):
 
 
 def test_generated_job_uses_resolved_title_and_refreshes_to_saved_video_title(workspace, monkeypatch):
-    from biliktv.preferences import JobRequest
+    from biliktv.core.preferences import JobRequest
 
     client, studio, _, project_path = workspace
     path = project_path.parent / "resolved-title.json"
@@ -225,7 +225,7 @@ def test_generated_job_uses_resolved_title_and_refreshes_to_saved_video_title(wo
         save_project(path, project)
         return path
 
-    monkeypatch.setattr("biliktv.studio.make_ktv", make_project)
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", make_project)
     monkeypatch.setattr(studio, "preview", lambda *_: None)
     request = JobRequest(link="BV1Yq4y1h77V", mode="none", lyrics_source="none",
                          resolved_title="解析后的视频标题")
@@ -242,22 +242,22 @@ def test_generated_job_uses_resolved_title_and_refreshes_to_saved_video_title(wo
 
 
 def test_online_lyrics_uses_assigned_song_and_artist(workspace, monkeypatch):
-    from biliktv.preferences import JobRequest
+    from biliktv.core.preferences import JobRequest
 
     _, studio, _, path = workspace
     studio.put("upload", {"id": "manual-query", "path": str(path.parent / "source.mp4"),
                           "title": "【活动】很长的视频标题"})
     target = path.parent / "manual-query.json"
-    monkeypatch.setattr("biliktv.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
     monkeypatch.setattr(studio, "preview", lambda *_: None)
-    monkeypatch.setattr("biliktv.lyrics_api.load_config", lambda: {})
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.load_config", lambda: {})
 
     def search(_config, song, artist, check):
         assert (song, artist) == ("布虎记", "Vsinger六人")
         check()
         return {"status": "not_found", "sources": []}
 
-    monkeypatch.setattr("biliktv.lyrics_api.search_reference", search)
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.search_reference", search)
     job = studio.generate(JobRequest(upload_id="manual-query", mode="none", lyrics_source="online",
                                      lyrics_song="布虎记", lyrics_artist="Vsinger六人"))
     studio.executor.submit(lambda: None).result(timeout=5)
@@ -267,7 +267,7 @@ def test_online_lyrics_uses_assigned_song_and_artist(workspace, monkeypatch):
 
 
 def test_voice_analysis_runs_after_gender_project_is_ready(workspace, monkeypatch):
-    from biliktv.preferences import JobRequest
+    from biliktv.core.preferences import JobRequest
 
     _, studio, _, path = workspace
     started, release = threading.Event(), threading.Event()
@@ -288,8 +288,8 @@ def test_voice_analysis_runs_after_gender_project_is_ready(workspace, monkeypatc
         assert release.wait(timeout=5)
         return project
 
-    monkeypatch.setattr("biliktv.studio.make_ktv", make_project)
-    monkeypatch.setattr("biliktv.singers.identify_singers", analyze)
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", make_project)
+    monkeypatch.setattr("biliktv.media.singers.identify_singers", analyze)
     monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     monkeypatch.setattr(studio, "preview", lambda *_: None)
     try:
@@ -357,23 +357,23 @@ def test_cached_stems_identify_singers_and_save_display_name(workspace, monkeypa
     ({"status": "not_found", "text": "未找到", "sources": []}, None),
 ])
 def test_online_lyrics_create_keeps_editable_project_without_local_asr(workspace, monkeypatch, found, expected):
-    from biliktv.preferences import JobRequest
+    from biliktv.core.preferences import JobRequest
     client, studio, _, path = workspace
     studio.put("upload", {"id": "online-test", "path": str(path.parent / "source.mp4"), "title": "【歌手】春风"})
     def make_project(*_args, **_kwargs):
         target = path.parent / "online.json"
         save_project(target, sample_project())
         return target
-    monkeypatch.setattr("biliktv.studio.make_ktv", make_project)
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", make_project)
     monkeypatch.setattr(studio, "preview", lambda *_: None)
     monkeypatch.setattr(studio, "require_ai", lambda *_: pytest.fail("在线歌词请求触发本地 AI 环境"))
-    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: False)
-    monkeypatch.setattr("biliktv.lyrics_api.load_config", lambda: {})
+    monkeypatch.setattr("biliktv.lyrics.alignment.alignment_model_cached", lambda *_: False)
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.load_config", lambda: {})
     def search(_config, song, artist, check):
         assert song == "春风" and artist == ""
         check()
         return found
-    monkeypatch.setattr("biliktv.lyrics_api.search_reference", search)
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.search_reference", search)
     job = studio.generate(JobRequest(upload_id="online-test", mode="none", lyrics_source="online"))
     studio.executor.submit(lambda: None).result(timeout=5)
     result = studio.get("job", job["id"])
@@ -389,14 +389,14 @@ def test_online_lyrics_create_keeps_editable_project_without_local_asr(workspace
 
 
 def test_online_lyrics_auto_aligns_with_cached_model_without_local_transcription(workspace, monkeypatch):
-    from biliktv.preferences import JobRequest
+    from biliktv.core.preferences import JobRequest
     client, studio, _, path = workspace
     studio.put("upload", {"id": "online-aligned", "path": str(path.parent / "source.mp4"), "title": "春风"})
     target = path.parent / "online-aligned.json"
-    monkeypatch.setattr("biliktv.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
-    monkeypatch.setattr("biliktv.lyrics_api.load_config", lambda: {})
-    monkeypatch.setattr("biliktv.lyrics_api.search_reference", lambda *_args, **_kwargs: {"status": "lyrics_found", "text": "春风\n花开", "sources": [{"title": "来源", "url": "https://example.org"}]})
-    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: True)
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.load_config", lambda: {})
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.search_reference", lambda *_args, **_kwargs: {"status": "lyrics_found", "text": "春风\n花开", "sources": [{"title": "来源", "url": "https://example.org"}]})
+    monkeypatch.setattr("biliktv.lyrics.alignment.alignment_model_cached", lambda *_: True)
     monkeypatch.setattr(studio, "ai_dependencies", lambda: {"alignment": True})
     monkeypatch.setattr(studio, "preview", lambda *_: None)
     def align(project, _folder, _runner, _progress, *, separate_source):
@@ -406,7 +406,7 @@ def test_online_lyrics_auto_aligns_with_cached_model_without_local_transcription
         for cue, start, end in zip(result["cues"], (1, 2), (2, 3)):
             cue.update(start=start, end=end, alignment={"uncertain": False, "probability": .9})
         return result
-    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr("biliktv.lyrics.alignment.align_project", align)
     job = studio.generate(JobRequest(upload_id="online-aligned", mode="none", lyrics_source="online"))
     studio.executor.submit(lambda: None).result(timeout=5)
     assert studio.get("job", job["id"])["status"] == "completed"
@@ -415,7 +415,7 @@ def test_online_lyrics_auto_aligns_with_cached_model_without_local_transcription
 
 
 def test_online_voice_analysis_starts_from_aligned_gender_project(workspace, monkeypatch):
-    from biliktv.preferences import JobRequest
+    from biliktv.core.preferences import JobRequest
 
     _, studio, _, path = workspace
     studio.put("upload", {"id": "voice-query", "path": str(path.parent / "source.mp4"), "title": "春风"})
@@ -441,12 +441,12 @@ def test_online_voice_analysis_starts_from_aligned_gender_project(workspace, mon
         assert all(not cue.get("alignment", {}).get("estimated") for cue in project["cues"])
         return project
 
-    monkeypatch.setattr("biliktv.studio.make_ktv", make_project)
-    monkeypatch.setattr("biliktv.lyrics_api.load_config", lambda: {})
-    monkeypatch.setattr("biliktv.lyrics_api.search_reference", lambda *_args, **_kwargs: {"status": "lyrics_found", "text": "春风", "sources": []})
-    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: True)
-    monkeypatch.setattr("biliktv.alignment.align_project", align)
-    monkeypatch.setattr("biliktv.singers.identify_singers", analyze)
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", make_project)
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.load_config", lambda: {})
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.search_reference", lambda *_args, **_kwargs: {"status": "lyrics_found", "text": "春风", "sources": []})
+    monkeypatch.setattr("biliktv.lyrics.alignment.alignment_model_cached", lambda *_: True)
+    monkeypatch.setattr("biliktv.lyrics.alignment.align_project", align)
+    monkeypatch.setattr("biliktv.media.singers.identify_singers", analyze)
     monkeypatch.setattr(studio, "ai_dependencies", lambda: {"separation": True, "alignment": True})
     monkeypatch.setattr(studio, "preview", lambda *_: None)
     job = studio.generate(JobRequest(upload_id="voice-query", mode="all", lyrics_source="online", singer_mode="voices"))
@@ -459,7 +459,7 @@ def test_online_voice_analysis_starts_from_aligned_gender_project(workspace, mon
 
 def test_cached_only_alignment_rejects_missing_model_before_queue(workspace, monkeypatch):
     client, studio, identifier, _ = workspace
-    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: False)
+    monkeypatch.setattr("biliktv.lyrics.alignment.alignment_model_cached", lambda *_: False)
     before = len(studio.records("job"))
     response = client.post(f"/api/assets/{identifier}/align", json={"cached_only": True})
     assert response.status_code == 400
@@ -475,7 +475,7 @@ def test_cached_only_alignment_uses_original_audio_after_plain_text_import(works
     (path.parent / "review.wav").write_bytes(b"audio fixture")
     imported = client.post(f"/api/assets/{identifier}/lyrics", json={"text": "春雨"})
     assert imported.status_code == 200
-    monkeypatch.setattr("biliktv.alignment.alignment_model_cached", lambda *_: True)
+    monkeypatch.setattr("biliktv.lyrics.alignment.alignment_model_cached", lambda *_: True)
     monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     seen = []
     def align(project, _folder, _runner, _progress, **options):
@@ -483,7 +483,7 @@ def test_cached_only_alignment_uses_original_audio_after_plain_text_import(works
         assert project["cues"][0]["tokens"][0]["text"] == "春雨"
         seen.append(options)
         return project
-    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr("biliktv.lyrics.alignment.align_project", align)
     response = client.post(f"/api/assets/{identifier}/align", json={"cached_only": True})
     assert response.status_code == 202
     studio.executor.submit(lambda: None).result(timeout=5)
@@ -699,7 +699,7 @@ def test_async_alignment_rejects_external_project_revision_change(workspace, mon
         entered.set()
         assert release.wait(5)
         return project
-    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr("biliktv.lyrics.alignment.align_project", align)
     monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     job = studio.align(identifier)
     assert entered.wait(2)
@@ -744,7 +744,7 @@ def test_alignment_trust_applies_only_to_the_requested_scope(workspace, monkeypa
         captured.append((copy.deepcopy(project["reference"]), kwargs))
         return project
 
-    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr("biliktv.lyrics.alignment.align_project", align)
     monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     response = client.post(f"/api/assets/{identifier}/align", json={"indices": [0], "trust_master": trust_master})
     assert response.status_code == 202, response.text
@@ -762,7 +762,7 @@ def test_alignment_scope_is_forwarded_and_persisted_for_retry(workspace, monkeyp
     def align(project, *_args, **kwargs):
         captured.append(kwargs)
         return project
-    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr("biliktv.lyrics.alignment.align_project", align)
     monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     response = client.post(f"/api/assets/{identifier}/align", json={"indices": [0], "role": "lead"})
     assert response.status_code == 202
@@ -776,7 +776,7 @@ def test_alignment_without_ai_dependencies_is_rejected_before_queueing(workspace
     client, studio, identifier, path = workspace
     before = path.read_bytes()
     monkeypatch.setattr(studio, "ai_dependencies", lambda: {"alignment": False})
-    monkeypatch.setattr("biliktv.alignment.align_project", lambda *_args, **_kwargs: pytest.fail("Unavailable AI must not run"))
+    monkeypatch.setattr("biliktv.lyrics.alignment.align_project", lambda *_args, **_kwargs: pytest.fail("Unavailable AI must not run"))
     response = client.post(f"/api/assets/{identifier}/align")
     assert response.status_code == 400 and "install-ai" in response.json()["detail"]
     assert studio.records("job") == [] and not studio.runners
@@ -867,7 +867,7 @@ def test_second_worker_cannot_open_database_or_recover_live_jobs(tmp_path, monke
         studio.put('job', {'id': 'running', 'status': 'running', 'created_at': 1})
         before = (tmp_path / 'studio.sqlite3').read_bytes()
         with monkeypatch.context() as context:
-            context.setattr('biliktv.studio.sqlite3.connect', lambda *_args, **_kwargs: pytest.fail('Second worker reached SQLite'))
+            context.setattr('biliktv.core.store.sqlite3.connect', lambda *_args, **_kwargs: pytest.fail('Second worker reached SQLite'))
             with pytest.raises(StudioBusy, match='已有处理服务运行'):
                 Studio(tmp_path)
         assert studio.get('job', 'running')['status'] == 'running'
@@ -885,7 +885,7 @@ def test_failed_worker_initialization_releases_lock(tmp_path, monkeypatch):
     def fail(*_args, **_kwargs): raise RuntimeError('Synthetic database failure')
 
     with monkeypatch.context() as context:
-        context.setattr('biliktv.studio.sqlite3.connect', fail)
+        context.setattr('biliktv.core.store.sqlite3.connect', fail)
         with pytest.raises(RuntimeError, match='Synthetic database failure'):
             Studio(tmp_path)
     studio = Studio(tmp_path)
@@ -948,7 +948,7 @@ def test_alignment_job_locks_project_and_saves_recovery_revision(workspace, monk
         result = copy.deepcopy(project)
         result["cues"][0]["reviewed"] = False
         return result
-    monkeypatch.setattr("biliktv.alignment.align_project", align)
+    monkeypatch.setattr("biliktv.lyrics.alignment.align_project", align)
     monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     job = client.post(f"/api/assets/{identifier}/align")
     assert job.status_code == 202 and entered.wait(2)
@@ -969,16 +969,16 @@ def test_alignment_job_locks_project_and_saves_recovery_revision(workspace, monk
 @pytest.mark.parametrize("custom_provider", [False, True])
 def test_source_acquisition_runs_real_local_pipeline_without_bilibili(tmp_path, monkeypatch, custom_provider):
     import av
-    from biliktv.pipeline import make_ktv
-    from biliktv.runtime import Runner
-    from biliktv.sources import LocalSource
+    from biliktv.media.pipeline import make_ktv
+    from biliktv.core.config import Runner
+    from biliktv.media.sources import LocalSource
     runner = Runner()
     video = tmp_path / "local source.mp4"
     runner.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=320x180:rate=10:duration=1",
                   "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", video)
-    monkeypatch.setattr("biliktv.pipeline.DATA_ROOT", tmp_path)
-    monkeypatch.setattr("biliktv.runtime.Bridge.call", lambda *_args, **_kwargs: pytest.fail("Local media must not call Bilibili"))
-    monkeypatch.setattr("biliktv.pipeline.separator_command", lambda *_: pytest.fail("None mode must not start inference"))
+    monkeypatch.setattr("biliktv.media.pipeline.DATA_ROOT", tmp_path)
+    monkeypatch.setattr("biliktv.core.config.Bridge.call", lambda *_args, **_kwargs: pytest.fail("Local media must not call Bilibili"))
+    monkeypatch.setattr("biliktv.media.pipeline.separator_command", lambda *_: pytest.fail("None mode must not start inference"))
     source = LocalSource(video)
     calls = []
     class Provider:
@@ -1004,18 +1004,18 @@ def test_source_acquisition_runs_real_local_pipeline_without_bilibili(tmp_path, 
 
 def test_online_project_prepares_gender_stems_before_voice_analysis(tmp_path, monkeypatch):
     import shutil
-    from biliktv.model_catalog import CATALOG
-    from biliktv.pipeline import make_ktv
-    from biliktv.runtime import Runner
+    from biliktv.core.models import CATALOG
+    from biliktv.media.pipeline import make_ktv
+    from biliktv.core.config import Runner
 
     video = tmp_path / "song.mp4"
     real = Runner()
     real.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=10:duration=1",
                 "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", video)
-    monkeypatch.setattr("biliktv.pipeline.DATA_ROOT", tmp_path)
+    monkeypatch.setattr("biliktv.media.pipeline.DATA_ROOT", tmp_path)
     monkeypatch.setitem(CATALOG, "gender", {"files": [("cached-test-model", "", video.stat().st_size, "")]})
-    monkeypatch.setattr("biliktv.model_catalog.model_path", lambda _name: video)
-    monkeypatch.setattr("biliktv.pipeline.separator_command", lambda source, folder, mode, quality: (source, folder, mode))
+    monkeypatch.setattr("biliktv.core.models.model_path", lambda _name: video)
+    monkeypatch.setattr("biliktv.media.pipeline.separator_command", lambda source, folder, mode, quality: (source, folder, mode))
 
     class SeparatorRunner:
         ffmpeg = real.ffmpeg

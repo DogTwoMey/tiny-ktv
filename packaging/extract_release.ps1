@@ -17,7 +17,8 @@ if (-not (Test-Path -LiteralPath $archive)) {
     try {
         for ($index = 1; $index -le $partCount; $index++) {
             $part = $archive + ('.{0:D3}' -f $index)
-            Write-Host "Reading $part"
+            if (-not (Test-Path -LiteralPath $part)) { throw "Missing archive part: $part" }
+            Write-Host "Joining $part"
             $inputStream = [IO.File]::OpenRead($part)
             try { $inputStream.CopyTo($output) } finally { $inputStream.Dispose() }
         }
@@ -30,6 +31,6 @@ if (-not (Test-Path -LiteralPath $archive)) {
 }
 if ((Get-ArchiveHash $archive) -ne $expectedHash) { throw 'Archive checksum mismatch.' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-Write-Host 'Extracting BiliKTV...'
+Write-Host 'Extracting BiliKTV Studio...'
 [IO.Compression.ZipFile]::ExtractToDirectory($archive, $PSScriptRoot)
-Write-Host "Ready: $destination\BiliKTV.exe"
+Write-Host "Ready! Launch: $destination\start.cmd"

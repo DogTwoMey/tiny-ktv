@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from biliktv import server
-from biliktv.studio import Studio, StudioBusy
+from biliktv.core.studio import Studio, StudioBusy
 
 
 def arguments(monkeypatch, directory, *extra):

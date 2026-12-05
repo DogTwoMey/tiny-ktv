@@ -1,4 +1,5 @@
 #!/usr/bin/env sh
 set -eu
 cd "$(dirname "$0")"
-exec .venv/bin/python -m biliktv.server "$@"
+export PYTHONNOUSERSITE=1
+exec .venv/bin/python -s -B -X utf8 -m biliktv.server "$@"

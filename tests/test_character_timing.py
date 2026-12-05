@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from biliktv.alignment import (alignment_model_cached, apply_alignment,
+from biliktv.lyrics.alignment import (alignment_model_cached, apply_alignment,
                                reference_project, refine_character_segments)
 
 
@@ -94,7 +94,7 @@ def test_failed_character_retry_keeps_line_timing_and_continues(monkeypatch):
 
 
 def test_default_transcription_retries_chinese_characters(tmp_path, monkeypatch):
-    from biliktv import transcribe
+    from biliktv.lyrics import transcribe
 
     segments = [{"text": "春风", "start": 1, "end": 3, "words": [
         {"word": "春风", "start": 1.2, "end": 2.1, "probability": .9}]}]
@@ -108,7 +108,7 @@ def test_default_transcription_retries_chinese_characters(tmp_path, monkeypatch)
     monkeypatch.setitem(sys.modules, "stable_whisper", SimpleNamespace(__version__="test", load_model=lambda *_args, **_kwargs: model))
     monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(info=lambda _: SimpleNamespace(duration=4)))
     monkeypatch.setattr(transcribe, "prepare_model", lambda _name: (tmp_path / "model.pt", "digest"))
-    monkeypatch.setattr("biliktv.separate.select_device", lambda: (SimpleNamespace(type="cpu"), "CUDA unavailable"))
+    monkeypatch.setattr("biliktv.media.separate.select_device", lambda: (SimpleNamespace(type="cpu"), "CUDA unavailable"))
     target = tmp_path / "transcribed.json"
     transcribe.transcribe("source.wav", target, language="zh")
     result = json.loads(target.read_text(encoding="utf-8"))
@@ -118,7 +118,7 @@ def test_default_transcription_retries_chinese_characters(tmp_path, monkeypatch)
 
 
 def test_cached_alignment_model_requires_matching_hash(tmp_path, monkeypatch):
-    from biliktv import model_catalog
+    from biliktv.core import models as model_catalog
 
     weight = tmp_path / "small.pt"
     weight.write_bytes(b"verified model")
@@ -132,7 +132,7 @@ def test_cached_alignment_model_requires_matching_hash(tmp_path, monkeypatch):
 
 
 def test_auto_online_alignment_can_use_retained_source_directly(tmp_path, monkeypatch):
-    from biliktv import alignment
+    from biliktv.lyrics import alignment
 
     source = tmp_path / "review.wav"
     source.touch()

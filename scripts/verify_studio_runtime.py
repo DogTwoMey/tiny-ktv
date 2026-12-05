@@ -16,7 +16,7 @@ def main():
     import onnxruntime as ort
     import onnx
     import soundfile as sf
-    from biliktv.runtime import Bridge, ffmpeg_path
+    from biliktv.core.config import Bridge, ffmpeg_path
 
     for name in ("fastapi", "uvicorn", "av", "librosa", "diffq", "audio_separator.separator",
                  "whisper", "stable_whisper", "transformers", "pykakasi", "keyring"):

@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from biliktv.alignment import apply_alignment, reference_project
-from biliktv.subtitles import (aligned_words, cue_text, export_project, font_path,
-    invalidate_word_timing, load_project, preview_scene, save_project, shift_cues,
+from biliktv.lyrics.alignment import apply_alignment, reference_project
+from biliktv.lyrics.subtitles import (aligned_words, cue_text, export_project, font_path,
+    invalidate_word_timing, load_project, save_project, shift_cues,
     validate, write_ass)
 
 
@@ -126,7 +126,7 @@ def test_alignment_only_keeps_reliable_acoustic_words(probability, has_words):
 
 
 def test_transcription_retains_native_model_words_without_model_download(tmp_path, monkeypatch):
-    from biliktv import transcribe as worker
+    from biliktv.lyrics import transcribe as worker
     observed = []
     segments = [{"text": " Hello world", "start": .5, "end": 3.5,
                  "words": [{"word": " Hello", "start": .8, "end": 1.2, "probability": .9},
@@ -139,7 +139,7 @@ def test_transcription_retains_native_model_words_without_model_download(tmp_pat
         load_model=lambda *args, **kwargs: SimpleNamespace(transcribe=transcribe)))
     monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(info=lambda _: SimpleNamespace(duration=4)))
     monkeypatch.setattr(worker, "prepare_model", lambda _: (Path("fixture.pt"), "hash"))
-    monkeypatch.setattr("biliktv.separate.select_device", lambda: (SimpleNamespace(type="cuda"), None))
+    monkeypatch.setattr("biliktv.media.separate.select_device", lambda: (SimpleNamespace(type="cuda"), None))
     target = tmp_path / "transcript.json"
     worker.transcribe("fixture.wav", target)
     cue = json.loads(target.read_text(encoding="utf-8"))["cues"][0]
@@ -166,7 +166,7 @@ def test_ass_karaoke_escapes_text_and_uses_actual_gaps(tmp_path):
 def test_real_karaoke_render_and_preview_pause_during_silent_gap(tmp_path, monkeypatch):
     import av
     import numpy as np
-    from biliktv.runtime import Runner
+    from biliktv.core.config import Runner
     folder = tmp_path / "karaoke"
     folder.mkdir()
     runner = Runner()
@@ -196,10 +196,6 @@ def test_real_karaoke_render_and_preview_pause_during_silent_gap(tmp_path, monke
     assert colored(frames[17]) > 20
     assert abs(colored(frames[17]) - colored(frames[22])) < 12
     assert colored(frames[32]) > colored(frames[17])
-    previews = [np.asarray(preview_scene(data, t)) for t in (.6, 1.7, 2.2, 3.2)]
-    assert colored(previews[0]) == 0
-    assert colored(previews[1]) == colored(previews[2]) > 20
-    assert colored(previews[3]) > colored(previews[1])
 
 
 def test_font_override_and_known_non_windows_locations(tmp_path, monkeypatch):

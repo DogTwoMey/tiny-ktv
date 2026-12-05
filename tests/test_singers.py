@@ -2,8 +2,8 @@
 import numpy as np
 import soundfile as sf
 
-from biliktv.singers import identify_singers
-from biliktv.subtitles import validate, write_ass
+from biliktv.media.singers import identify_singers
+from biliktv.lyrics.subtitles import validate, write_ass
 
 
 def _project(count):

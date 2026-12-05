@@ -1,0 +1,127 @@
+"""SQLite record store, single-worker directory lock, and cached project summaries."""
+import errno
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+from pathlib import Path
+
+
+class Conflict(ValueError):
+    """Raised when an optimistic concurrency check or resource lease fails."""
+
+
+class StudioBusy(RuntimeError):
+    """Raised when another worker process already holds the studio directory lock."""
+
+
+# Acquire a non-blocking OS file lock retained for the worker lifetime.
+def acquire_worker_lock(path: Path):
+    handle = path.open("a+b")
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except OSError as error:
+        handle.close()
+        if error.errno in (errno.EACCES, errno.EAGAIN):
+            raise StudioBusy("该数据目录已有处理服务运行，请打开已有工作台或使用其他数据目录") from None
+        raise
+
+
+class ProjectSummaryCache:
+    """Cache parsed project readiness and revision hashes by file stat signature."""
+
+    def __init__(self):
+        self._entries: dict[str, tuple[tuple[int, int, bool], dict]] = {}
+
+    def summarize(self, path_str: str) -> dict | None:
+        from ..lyrics.subtitles import load_project
+
+        path = Path(path_str)
+        try:
+            stat = path.stat()
+            preview_sig = self._entries.get(path_str)
+            if preview_sig is not None:
+                cached_key, cached_summary = preview_sig
+                playable_exists = (path.parent / cached_summary["preview_name"]).is_file()
+                if cached_key == (stat.st_mtime_ns, stat.st_size, playable_exists):
+                    return cached_summary
+            raw = path.read_bytes()
+            project = load_project(path)
+            preview_name = project.get("preview", "preview.mp4")
+            playable = (path.parent / preview_name).is_file()
+            cues = project["cues"]
+            segments = ((project.get("harmony") or {}).get("analysis") or {}).get("segments", [])
+            todo = {
+                "import": int(not cues),
+                "align": sum(bool((cue.get("alignment") or {}).get("estimated")) for cue in cues),
+                "lyrics-review": sum(not cue.get("reviewed") for cue in cues),
+                "harmony-review": sum(not seg.get("reviewed") for seg in segments),
+            }
+            readiness = ["可编辑", "可播放" if playable else "媒体不可用"]
+            if not cues:
+                readiness.append("待添加歌词")
+            elif todo["align"] > 0:
+                readiness.append("待对齐")
+            if todo["lyrics-review"] > 0 or todo["harmony-review"] > 0:
+                readiness.append("待复核")
+            summary = {
+                "revision": hashlib.sha256(raw).hexdigest(),
+                "preview_name": preview_name,
+                "duration": project["duration"],
+                "language": project["language"],
+                "cue_count": len(cues),
+                "has_stems": bool(project.get("stems", {}).get("instrumental")),
+                "has_harmony": bool(segments),
+                "readiness": readiness,
+                "todo": todo,
+            }
+            if len(self._entries) >= 512:
+                self._entries.clear()
+            self._entries[path_str] = ((stat.st_mtime_ns, stat.st_size, playable), summary)
+            return summary
+        except (ValueError, OSError):
+            self._entries.pop(path_str, None)
+            return None
+
+    def invalidate(self, path: str | Path) -> None:
+        self._entries.pop(str(path), None)
+
+
+class RecordStore:
+    """Thread-safe JSON document store backed by a local SQLite database."""
+
+    def __init__(self, db_path: Path, lock: threading.RLock):
+        self.lock = lock
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, data TEXT, PRIMARY KEY(kind,id))")
+
+    def put(self, kind: str, record: dict) -> dict:
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO records VALUES (?, ?, ?)",
+                (kind, record["id"], json.dumps(record, ensure_ascii=False)),
+            )
+        return record
+
+    def get(self, kind: str, identifier: str) -> dict:
+        with self.lock:
+            row = self.db.execute("SELECT data FROM records WHERE kind=? AND id=?", (kind, identifier)).fetchone()
+        if row is None:
+            raise KeyError(identifier)
+        return json.loads(row[0])
+
+    def records(self, kind: str) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT data FROM records WHERE kind=?", (kind,)).fetchall()
+        return sorted((json.loads(row[0]) for row in rows), key=lambda item: item.get("created_at", 0), reverse=True)
+
+    def close(self) -> None:
+        self.db.close()

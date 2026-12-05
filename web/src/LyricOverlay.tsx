@@ -2,7 +2,7 @@ import { useEffect, useState, type CSSProperties } from "react";
 import { readToken } from "./api";
 import { activeCues, cueText, lyricHighlightColor, progress, singerLabel, timedTokens } from "./lyrics";
 import type { Cue, Project, Settings } from "./types";
-import { chordLabel, type SongHarmony } from "./musicTheory";
+import { chordLabel, type ChordQuality } from "./musicTheory";
 import "./lyrics.css";
 
 interface Props {
@@ -26,8 +26,9 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
     next.start - previousEnd > 20 && 0 < timeToNext && timeToNext <= 3;
   const showNext = !!style?.next_line && active.length < 2 && next &&
     (next.start - lyricTime <= 3 || split && active.length > 0);
-  const chords = (project.harmony as { analysis?: SongHarmony } | undefined)?.analysis?.segments || [];
-  const chord = style?.show_chords ? chords.find(segment => segment.start <= lyricTime && lyricTime < segment.end && segment.quality !== "N") : undefined;
+  const chords = project.harmony?.analysis?.segments || [];
+  const rawChord = style?.show_chords ? chords.find(segment => segment.start <= lyricTime && lyricTime < segment.end && segment.quality !== "N") : undefined;
+  const chord = rawChord ? { ...rawChord, quality: rawChord.quality as ChordQuality } : undefined;
   const family = style?.font_family || "";
   const cueSide = (cue: Cue) => split
     ? project.cues.indexOf(cue) % 2 ? "right" : "left"

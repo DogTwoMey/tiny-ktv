@@ -2,14 +2,14 @@ from pathlib import Path
 
 import pytest
 
-from biliktv.maintenance import clean_files, restore_files, storage_snapshot
-from biliktv.studio import Studio
-from biliktv.subtitles import save_project
+from biliktv.core.system import clean_files, restore_files, storage_snapshot
+from biliktv.core.studio import Studio
+from biliktv.lyrics.subtitles import save_project
 
 
 @pytest.fixture(autouse=True)
 def local_model_cache(tmp_path, monkeypatch):
-    monkeypatch.setattr('biliktv.runtime.MODEL_ROOT', tmp_path / 'models')
+    monkeypatch.setattr('biliktv.core.config.MODEL_ROOT', tmp_path / 'models')
 
 
 def test_cleanup_protects_shared_media_and_preserves_unknown_project_files(tmp_path):

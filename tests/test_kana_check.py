@@ -2,9 +2,9 @@ import copy
 from pathlib import Path
 import pytest
 
-from biliktv.kana_check import (KANA, check_project, check_status, cue_signature, decode_ctc,
+from biliktv.lyrics.kana_check import (KANA, check_project, check_status, cue_signature, decode_ctc,
                                expected_reading, normalize_kana, reading_report)
-from biliktv.subtitles import load_project, save_project, validate, cue_warning
+from biliktv.lyrics.subtitles import load_project, save_project, validate, cue_warning
 
 
 def project():
@@ -53,7 +53,7 @@ def test_ctc_repeat_blank_and_full_vocabulary():
 
 
 def test_cancelled_worker_keeps_original_project(tmp_path):
-    from biliktv.runtime import Cancelled
+    from biliktv.core.config import Cancelled
     original = project()
     before = copy.deepcopy(original)
     (tmp_path / "vocals.wav").touch()

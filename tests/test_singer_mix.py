@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from biliktv.production import MixSettings, export_daw_bundle, render_mix, singer_gain_windows
+from biliktv.media.production import MixSettings, export_daw_bundle, render_mix, singer_gain_windows
 
 
 def test_role_windows_preserve_gaps_and_shared_overlaps():

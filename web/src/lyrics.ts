@@ -258,14 +258,14 @@ export function shiftCues(project: Project, indices: number[], seconds: number):
 }
 
 export function timingWarning(cue: Cue) {
-  const alignment = cue.alignment as { uncertain?: boolean; estimated?: boolean; word_detail?: string } | undefined;
+  const alignment = cue.alignment;
   return alignment?.estimated ? "时间待打点" : alignment?.uncertain ? "对齐待试听"
     : alignment?.word_detail === "unavailable" ? "逐字待校" : !cue.words?.length ? "行级时间" : "";
 }
 
 // Expose one acoustic review state to the lyric list and overview.
 export function alignmentHighlight(cue: Cue): "unmatched" | "uncertain" | "" {
-  const alignment = cue.alignment as { estimated?: boolean; uncertain?: boolean } | undefined;
+  const alignment = cue.alignment;
   return alignment?.estimated ? "unmatched" : alignment?.uncertain ? "uncertain" : "";
 }
 

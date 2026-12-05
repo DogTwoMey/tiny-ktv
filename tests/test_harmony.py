@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-import biliktv.harmony as harmony
-from biliktv.harmony import analyze_harmony, validate_analysis
-from biliktv.runtime import Cancelled, Runner
+from biliktv.harmony import analyzer as harmony
+from biliktv.harmony.analyzer import analyze_harmony, validate_analysis
+from biliktv.core.config import Cancelled, Runner
 
 
 def chord_audio(notes, seconds=2, amplitude=.055, harmonics=True, rate=22050):
@@ -118,7 +118,7 @@ def test_short_audio_and_compact_chroma_respect_duration(tmp_path, numpy_backend
 
 
 def test_analysis_preserves_long_chroma_timeline(tmp_path, monkeypatch):
-    from biliktv import harmony_models
+    from biliktv.harmony import external as harmony_models
 
     path = tmp_path / "source.wav"
     sf.write(path, np.zeros(22050), 22050)

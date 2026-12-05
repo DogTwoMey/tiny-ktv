@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 import pytest
 from fastapi.testclient import TestClient
 
-from biliktv import lyrics_api, server
+from biliktv.lyrics import lyrics_api
+from biliktv import server
 
 
 TOKEN = 'security-test-token-' + 'x' * 32

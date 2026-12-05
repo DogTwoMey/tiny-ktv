@@ -1,8 +1,8 @@
 import time
 import zipfile
 
-from biliktv.example import create_example
-from biliktv.studio import Studio
+from biliktv.media.example import create_example
+from biliktv.core.studio import Studio
 
 
 def wait(studio, job):

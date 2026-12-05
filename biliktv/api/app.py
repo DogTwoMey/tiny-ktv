@@ -1,0 +1,369 @@
+"""FastAPI application factory, security middleware, and local/LAN CLI entrypoint."""
+import argparse
+from contextlib import asynccontextmanager
+import hmac
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+import webbrowser
+
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from ..core.config import DATA_ROOT, ROOT, Bridge
+from ..core.events import EventBus
+from ..core.models import ModelDownloads
+from ..core.studio import Conflict, Studio, StudioBusy
+from ..room.casting import CastController
+from ..room.output import OutputSessions
+from ..room.party import GuestAccessDenied, PartyQueue
+from . import routes_harmony, routes_production, routes_room, routes_system, routes_workspace
+from .context import AppContext
+
+
+MAX_UPLOAD = 8 * 1024**3
+
+
+# region Origin & LAN helpers
+def private_url(value: str) -> str:
+    parts = urlsplit(value)
+    try:
+        address = ipaddress.IPv4Address(parts.hostname or "")
+        allowed = any(address in ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+        port = parts.port
+    except ValueError:
+        allowed, port = False, None
+    if not allowed or parts.scheme != "http" or parts.username or parts.password or parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise ValueError("局域网地址必须是本机私有 IPv4 HTTP 地址，例如 http://192.168.1.10:8930")
+    return f"http://{parts.hostname}" + (f":{port}" if port else "")
+
+
+def client_origin(value: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme == "http":
+        return private_url(value)
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise ValueError("客户端地址需要是完整的 HTTPS 来源或局域网 HTTP 地址")
+    if parts.port is not None and not 1 <= parts.port <= 65535:
+        raise ValueError("客户端端口无效")
+    return value.rstrip("/")
+
+
+def detect_lan_ipv4() -> str | None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("10.255.255.255", 1))
+            ip = probe.getsockname()[0]
+        address = ipaddress.IPv4Address(ip)
+        if any(address in ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            return ip
+    except OSError:
+        pass
+    return None
+# endregion
+
+
+# region App factory & security middleware
+def create_app(directory=None, token=None, public_url=None, static_dir=None, cast_url=None) -> FastAPI:
+    root = Path(directory or (DATA_ROOT / ".local" / "studio")).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    public_url = client_origin(public_url) if public_url else None
+    cast_url = private_url(cast_url) if cast_url else (public_url if public_url and public_url.startswith("http:") else None)
+    events = EventBus()
+    studio = Studio(root, events=events)
+    token_path = root / "access.token"
+    try:
+        if token is None:
+            if token_path.exists():
+                token = token_path.read_text(encoding="ascii").strip()
+            else:
+                token = secrets.token_urlsafe(32)
+                with open(token_path, "x", encoding="ascii", opener=lambda p, f: os.open(p, f, 0o600)) as handle:
+                    handle.write(token)
+        if len(token) < 24:
+            raise ValueError("访问令牌至少需要 24 个字符")
+    except BaseException:
+        studio.close()
+        raise
+
+    ctx = AppContext(
+        studio=studio,
+        events=events,
+        token=token,
+        account=Bridge(),
+        caster=CastController(),
+        outputs=OutputSessions(studio),
+        party=PartyQueue(studio),
+        model_downloads=ModelDownloads(events=events),
+        public_url=public_url,
+        cast_url=cast_url,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_):
+        yield
+        ctx.model_downloads.close()
+        ctx.account.close()
+        ctx.studio.close()
+
+    app = FastAPI(title="BiliKTV Studio", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.ctx = ctx
+    app.state.studio = ctx.studio
+    app.state.token = ctx.token
+    app.state.caster = ctx.caster
+    app.state.tickets = ctx.tickets
+    app.state.outputs = ctx.outputs
+    app.state.model_downloads = ctx.model_downloads
+    app.state.events = ctx.events
+
+    allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+    if public_url:
+        allowed_hosts.add(urlsplit(public_url).hostname)
+    if cast_url:
+        allowed_hosts.add(urlsplit(cast_url).hostname)
+
+    @app.middleware("http")
+    async def access(request, call_next):
+        if request.url.hostname not in allowed_hosts:
+            return JSONResponse({"detail": "访问主机无效"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            return JSONResponse({"detail": "不接受跨站请求"}, status_code=403)
+        path = request.url.path
+        output_read = request.method in ("GET", "HEAD") and re.fullmatch(r"/api/output/[A-Za-z0-9_-]{32,64}/(state|media|font)", path)
+        guest_route = (
+            (request.method == "GET" and path in ("/api/party/guest/catalog", "/api/party/guest/state", "/api/party/guest/jobs"))
+            or (request.method == "POST" and path in ("/api/party/guest/requests", "/api/party/guest/prerender"))
+        )
+        if guest_route:
+            try:
+                ctx.party.guest(request.headers.get("x-guest-token", ""), request.headers.get("x-guest-id", ""))
+            except PermissionError as error:
+                return JSONResponse({"detail": str(error)}, status_code=401)
+        if path.startswith("/api/") and not path.startswith("/api/cast/media/") and not output_read and not guest_route:
+            supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
+            query_token_ok = request.method in ("GET", "HEAD") and (
+                path == "/api/events"
+                or path.endswith(("/media", "/audio", "/download", "/subtitles"))
+                or path.startswith("/api/fonts/")
+            )
+            if query_token_ok:
+                supplied = supplied or request.query_params.get("token", "")
+            if not secrets.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+                return JSONResponse({"detail": "请使用主机提供的连接链接或访问令牌"}, status_code=401)
+        if path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH") and path not in ("/api/uploads", "/api/uploads/project", "/api/cast/qr"):
+            try:
+                length = int(request.headers.get("content-length", "0"))
+            except ValueError:
+                return JSONResponse({"detail": "请求长度无效"}, status_code=400)
+            if length < 0 or length > 2_000_000 or request.headers.get("transfer-encoding"):
+                return JSONResponse({"detail": "请求内容过大"}, status_code=413)
+        response = await call_next(request)
+        if path.startswith("/api/cast/media/"):
+            with ctx.ticket_lock:
+                record = ctx.tickets.get(path.rsplit("/", 1)[-1])
+                if record and request.method == "GET":
+                    record["media_http_status"] = response.status_code
+                    record["media_client_address"] = request.client.host
+                    if response.status_code in (200, 206):
+                        record["media_requested"] = True
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'self'"
+        )
+        if path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.exception_handler(Conflict)
+    async def conflict(_, error):
+        return JSONResponse({"detail": str(error)}, status_code=409)
+
+    @app.exception_handler(GuestAccessDenied)
+    async def guest_expired(_, error):
+        return JSONResponse({"detail": str(error)}, status_code=401)
+
+    @app.exception_handler(ValueError)
+    async def invalid(_, error):
+        return JSONResponse({"detail": str(error)[:300]}, status_code=400)
+
+    @app.exception_handler(KeyError)
+    async def missing(_, __):
+        return JSONResponse({"detail": "资源不存在"}, status_code=404)
+
+    @app.exception_handler(RuntimeError)
+    async def unavailable(_, __):
+        return JSONResponse({"detail": "服务组件不可用，请检查网络、登录状态及本机组件安装"}, status_code=503)
+
+    app.include_router(routes_workspace.router)
+    app.include_router(routes_production.router)
+    app.include_router(routes_harmony.router)
+    app.include_router(routes_room.router)
+    app.include_router(routes_system.router)
+
+    static = Path(static_dir) if static_dir else ROOT / "web" / "dist"
+    if static.is_dir():
+        app.mount("/", StaticFiles(directory=static, html=True), name="studio")
+    else:
+        @app.get("/")
+        def build_needed():
+            return JSONResponse({"detail": "前端尚未构建，请在 web 目录执行 npm ci 和 npm run build"}, status_code=503)
+    return app
+# endregion
+
+
+# region Loopback verification & CLI launch
+def _running_worker(port: int, token: str) -> bool:
+    challenge = secrets.token_urlsafe(24)
+    expected = hmac.digest(token.encode("utf-8"), ("BiliKTV-worker:" + challenge).encode("ascii"), "sha256").hex()
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.3)
+    timer, response = None, None
+    try:
+        connection.connect()
+        transport = connection.sock
+
+        def expire():
+            try:
+                transport.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(0.6, expire)
+        timer.daemon = True
+        timer.start()
+        connection.request("GET", "/worker-proof?challenge=" + challenge, headers={"Connection": "close"})
+        response = connection.getresponse()
+        payload = response.read(1025)
+        if response.status != 200 or len(payload) > 1024:
+            return False
+        proof = json.loads(payload).get("proof")
+        return isinstance(proof, str) and proof.isascii() and secrets.compare_digest(proof, expected)
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return False
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if response is not None:
+            response.close()
+        connection.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="BiliKTV Studio")
+    parser.add_argument("--port", type=int, default=8930)
+    parser.add_argument("--lan", action="store_true")
+    parser.add_argument("--public-url", help="LAN IPv4 or HTTPS origin reachable by phones and renderers")
+    parser.add_argument("--cast-url", help="Private HTTP origin reachable by DLNA renderers when the client uses HTTPS")
+    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("--port 必须介于 1 与 65535 之间")
+    if args.public_url and not args.lan:
+        parser.error("--public-url 需要配合 --lan 使用")
+    if args.lan and not args.public_url:
+        detected = detect_lan_ipv4()
+        if not detected:
+            parser.error("未检测到可用的局域网私有 IPv4 地址，请通过 --public-url 显式指定")
+        args.public_url = f"http://{detected}:{args.port}"
+    try:
+        args.public_url = client_origin(args.public_url) if args.public_url else None
+        args.cast_url = private_url(args.cast_url) if args.cast_url else None
+    except ValueError as error:
+        parser.error(str(error))
+    if args.public_url and args.public_url.startswith("http:") and (urlsplit(args.public_url).port or 80) != args.port:
+        parser.error("--public-url 的端口必须与 --port 一致")
+    if args.cast_url and not args.lan:
+        parser.error("--cast-url 需要 --lan")
+
+    directory = Path(args.data_dir or DATA_ROOT / ".local" / "studio").resolve()
+    if sys.stdout is None or sys.stderr is None:
+        directory.mkdir(parents=True, exist_ok=True)
+        log = (directory / "server.log").open("a", encoding="utf-8", buffering=1)
+        for stream in ("stdout", "stderr"):
+            if getattr(sys, stream) is None:
+                setattr(sys, stream, log)
+
+    import uvicorn
+
+    try:
+        app = create_app(directory, public_url=args.public_url, cast_url=args.cast_url)
+    except StudioBusy:
+        for _ in range(10):
+            try:
+                running = json.loads((directory / "launch.json").read_text(encoding="utf-8"))
+                port = running["port"]
+                token = (directory / "access.token").read_text(encoding="ascii").strip()
+                same_mode = running.get("public_url") == args.public_url and running.get("cast_url") == args.cast_url
+                if type(port) is int and 1 <= port <= 65535 and len(token) >= 24 and _running_worker(port, token):
+                    if not same_mode:
+                        parser.error("该数据目录的工作室已在运行；更改网络模式前请先停止现有服务")
+                    if not args.no_browser:
+                        webbrowser.open(f"http://127.0.0.1:{port}/#token={token}")
+                    return
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            time.sleep(0.1)
+        parser.error("已有处理服务占用该数据目录，但工作台尚未就绪，请稍后重试")
+
+    host = "0.0.0.0" if args.lan else "127.0.0.1"
+    browser_timer = None
+    browser_cancelled = threading.Event()
+    launch_path = directory / "launch.json"
+    temporary = launch_path.with_suffix(".tmp")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            if os.name == "nt":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, args.port))
+            listener.listen(128)
+            temporary.write_text(
+                json.dumps({"port": args.port, "public_url": args.public_url, "cast_url": args.cast_url}),
+                encoding="utf-8",
+            )
+            temporary.replace(launch_path)
+            if not args.no_browser:
+                browser_timer = threading.Timer(
+                    1.2,
+                    lambda: (
+                        webbrowser.open(f"http://127.0.0.1:{args.port}/#token={app.state.token}")
+                        if _running_worker(args.port, app.state.token) and not browser_cancelled.is_set()
+                        else None
+                    ),
+                )
+                browser_timer.daemon = True
+                browser_timer.start()
+            service = uvicorn.Server(uvicorn.Config(app, host=host, port=args.port, access_log=False, log_level="warning"))
+
+            def shutdown():
+                time.sleep(0.2)
+                service.should_exit = True
+
+            app.state.shutdown_callback = shutdown
+            service.run(sockets=[listener])
+    finally:
+        browser_cancelled.set()
+        if browser_timer is not None:
+            browser_timer.cancel()
+        try:
+            launch_path.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
+        finally:
+            app.state.studio.close()
+# endregion

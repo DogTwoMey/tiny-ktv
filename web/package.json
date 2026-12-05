@@ -6,7 +6,6 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
-    "build:android": "tsc --noEmit && vite build --mode android",
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run"
   },

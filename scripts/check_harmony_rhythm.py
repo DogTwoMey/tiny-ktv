@@ -6,7 +6,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from biliktv.harmony_structure import track_beats
+from biliktv.harmony.harmony_structure import track_beats
 
 
 def main():

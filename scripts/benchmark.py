@@ -16,8 +16,8 @@ def worker(options):
     import torch
     import soundfile as sf
     import numpy as np
-    from biliktv.runtime import media_environment
-    from biliktv.separate import create_separator, prepare_models, select_device, verify_model_device, GENDER_MODEL
+    from biliktv.core.config import media_environment
+    from biliktv.media.separate import create_separator, prepare_models, select_device, verify_model_device, GENDER_MODEL
     os.environ.update(media_environment())
     device, reason = select_device()
     assert device.type == options.worker, (device.type, reason)
@@ -56,9 +56,9 @@ def main():
     if options.worker:
         worker(options)
         return
-    from biliktv.models import sha256
-    from biliktv.runtime import Runner, media_environment
-    from biliktv.separate import separate, GENDER_MODEL, prepare_models
+    from biliktv.core.models import sha256
+    from biliktv.core.config import Runner, media_environment
+    from biliktv.media.separate import separate, GENDER_MODEL, prepare_models
     import soundfile as sf
     os.environ.update(media_environment())
     options.output.mkdir(parents=True, exist_ok=True)

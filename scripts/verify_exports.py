@@ -58,8 +58,8 @@ def archive_references(path, format):
         if archive.testzip() is not None:
             raise ValueError('archive_crc_failed')
         if format == 'project' and 'project.json' in names:
-            from biliktv.studio import Studio
-            from biliktv.subtitles import validate
+            from biliktv.core.studio import Studio
+            from biliktv.lyrics.subtitles import validate
             project = json.loads(archive.read('project.json'))
             validate(project)
             required = Studio.bundle_names(project)
@@ -132,7 +132,7 @@ def verify_exports(manifest_path):
                 if entry['has_sound'] and result['peak'] < peak_floor:
                     result['errors'].append('unexpected_silence')
                 if format == 'video':
-                    from biliktv.runtime import Runner
+                    from biliktv.core.config import Runner
                     try:
                         Runner().ffmpeg('-xerror', '-err_detect', 'explode', '-i', path, '-map', '0:v:0', '-an', '-f', 'null', '-')
                     except (RuntimeError, OSError):
@@ -158,7 +158,7 @@ def verify_exports(manifest_path):
             result['errors'].append(str(error) if isinstance(error, ValueError) else type(error).__name__)
     ffmpeg_version = None
     if any(isinstance(entry, dict) and entry.get('format') == 'video' for entry in entries):
-        from biliktv.runtime import CREATE_NO_WINDOW, ffmpeg_path
+        from biliktv.core.config import CREATE_NO_WINDOW, ffmpeg_path
         try:
             ffmpeg_version = subprocess.check_output([ffmpeg_path(), '-version'], text=True, timeout=10,
                                                     creationflags=CREATE_NO_WINDOW).splitlines()[0]

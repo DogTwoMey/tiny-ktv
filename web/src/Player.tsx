@@ -241,7 +241,7 @@ export default function Player({
       const selected = available.find(stem => stem.id === "instrumental") || available.find(stem => stem.id === "source") || available.find(stem => stem.id === "processed") || available[0];
       setOriginal(false);
       setCatalog({ key: trackKey, stems: sorted, peaks: {} });
-      const recipe = project.mix_settings as { gains?: Record<string, number>; singer_gains?: Record<string, number>; singer_solo?: string[] } | undefined;
+      const recipe = project.mix_settings;
       setTrackSelection({ key: trackKey, tracks: [
         ...sorted.map(stem => ({ id: stem.id, gain: recipe?.gains?.[stem.id] !== undefined ? Math.min(1, 10 ** (recipe.gains[stem.id] / 20)) : 1,
           muted: !stem.available || (recipe?.gains ? recipe.gains[stem.id] === undefined : stem.id !== selected?.id), solo: false })),
@@ -290,13 +290,17 @@ export default function Player({
     const media = video.current;
     if (!media) return;
     let frame = 0;
+    let lastReported = -1;
     const tick = () => {
       if (loopA !== null && loopB !== null && media.currentTime >= loopB) {
         if (practiceRun.current) { finishPracticeRound(); return; }
         seekTo(loopA);
       }
       setTime(media.currentTime);
-      onTime?.(media.currentTime);
+      if (onTime && Math.abs(media.currentTime - lastReported) >= 0.1) {
+        lastReported = media.currentTime;
+        onTime(media.currentTime);
+      }
       if (mixerReady) syncTrackAudio(media, trackElements.current, tracks, volume,
         { ...(mixRecipe ? { setVolume: gainWriter } : {}), onError: id => setError(`${stems.find(stem => stem.id === id)?.label || id}音轨未能开始播放；请暂停后重播或重新启用该轨。`) });
       const audio = audition.current;

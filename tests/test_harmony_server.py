@@ -11,9 +11,9 @@ import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
-from biliktv.runtime import Runner
+from biliktv.core.config import Runner
 from biliktv.server import create_app
-from biliktv.subtitles import load_project, save_project
+from biliktv.lyrics.subtitles import load_project, save_project
 
 TOKEN = "harmony-http-test-access-token"
 
@@ -108,7 +108,7 @@ def test_actual_audio_analysis_manual_correction_and_authenticated_listening(wor
 
 
 def test_model_selection_reaches_job_and_survives_retry(workspace, monkeypatch):
-    import biliktv.harmony as harmony
+    from biliktv.harmony import analyzer as harmony
 
     client, studio, folder = workspace
     identifier = studio.register(song(folder / "model-selection.wav"))["id"]
@@ -137,7 +137,7 @@ def test_model_selection_reaches_job_and_survives_retry(workspace, monkeypatch):
 
 
 def test_meter_sections_reach_analysis_survive_retry_and_are_saved(workspace, monkeypatch):
-    import biliktv.harmony as harmony
+    from biliktv.harmony import analyzer as harmony
 
     client, studio, folder = workspace
     identifier = studio.register(song(folder / "meter.wav"))["id"]
@@ -175,7 +175,7 @@ def test_meter_sections_reach_analysis_survive_retry_and_are_saved(workspace, mo
 
 
 def test_reanalysis_reuses_listening_audio_while_it_is_open(workspace, monkeypatch):
-    import biliktv.harmony as harmony
+    from biliktv.harmony import analyzer as harmony
 
     client, studio, folder = workspace
     source = song(folder / "open-song.wav")
@@ -209,7 +209,7 @@ def test_reanalysis_reuses_listening_audio_while_it_is_open(workspace, monkeypat
 
 
 def test_model_analyses_remain_independent_through_selection_and_correction(workspace, monkeypatch):
-    import biliktv.harmony as harmony
+    from biliktv.harmony import analyzer as harmony
 
     client, studio, folder = workspace
     source = song(folder / "compare.wav")
@@ -255,7 +255,7 @@ def test_model_analyses_remain_independent_through_selection_and_correction(work
 
 @pytest.mark.parametrize("model", ["chordformer", "crema"])
 def test_audio_asset_keeps_each_model_analysis(workspace, monkeypatch, model):
-    import biliktv.harmony as harmony
+    from biliktv.harmony import analyzer as harmony
 
     client, studio, folder = workspace
     identifier = studio.register(song(folder / "model-audio.wav"))["id"]
@@ -279,7 +279,7 @@ def test_audio_asset_keeps_each_model_analysis(workspace, monkeypatch, model):
 
 
 def test_project_analysis_survives_zip_and_retains_original_pitch(workspace, monkeypatch):
-    import biliktv.harmony as harmony
+    from biliktv.harmony import analyzer as harmony
 
     client, studio, folder = workspace
     project_dir = folder / "project"
@@ -319,7 +319,7 @@ def test_project_analysis_survives_zip_and_retains_original_pitch(workspace, mon
         return value
 
     monkeypatch.setattr(harmony, "analyze_harmony", recognize)
-    from biliktv.harmony_models import MODELS, MODEL_LABELS
+    from biliktv.harmony.external import MODELS, MODEL_LABELS
     for model in MODELS:
         response = client.post(f"/api/assets/{identifier}/harmony/analyze", json={"model": model})
         assert response.status_code == 202, response.text
@@ -364,7 +364,7 @@ def test_source_replacement_flags_analysis_and_rejects_corrections(workspace):
 
 
 def test_cancel_retry_and_alias_lease_preserve_manual_edits(workspace, monkeypatch):
-    import biliktv.harmony as harmony
+    from biliktv.harmony import analyzer as harmony
     client, studio, folder = workspace
     path = song(folder / "cancel.wav")
     asset = studio.register(path)
@@ -397,7 +397,7 @@ def test_cancel_retry_and_alias_lease_preserve_manual_edits(workspace, monkeypat
 
 
 def test_running_analysis_rejects_changed_source_without_overwriting(workspace, monkeypatch):
-    import biliktv.harmony as harmony
+    from biliktv.harmony import analyzer as harmony
     client, studio, folder = workspace
     path = song(folder / "concurrent.wav")
     identifier = studio.register(path)["id"]
@@ -445,7 +445,7 @@ def test_video_audio_is_analyzed_and_listened_without_picture_or_transposition(w
 
 
 def test_project_external_revision_change_cannot_be_overwritten_by_analysis(workspace, monkeypatch):
-    import biliktv.harmony as harmony
+    from biliktv.harmony import analyzer as harmony
     client, studio, folder = workspace
     source = song(folder / "project-source.wav")
     project = {"version": 1, "title": "Before analysis", "duration": 8, "key": 0, "language": "zh", "cues": [],

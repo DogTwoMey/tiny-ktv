@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 
-from biliktv.harmony_structure import cadence_evidence, decode_beats, make_bars, estimate_keys
-from biliktv.harmony import validate_meter_sections
-from biliktv.harmony import validate_meter_sections
+from biliktv.harmony.harmony_structure import cadence_evidence, decode_beats, make_bars, estimate_keys
+from biliktv.harmony.analyzer import validate_meter_sections
+from biliktv.harmony.analyzer import validate_meter_sections
 
 
 def test_beats_remove_frame_flicker_but_keep_supported_borrowed_chord():

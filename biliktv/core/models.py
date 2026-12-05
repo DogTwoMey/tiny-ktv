@@ -1,0 +1,584 @@
+"""Unified model catalog, SHA-256 verified downloads, and offline model packs."""
+import argparse
+import errno
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from contextlib import contextmanager
+from pathlib import Path
+
+import requests
+
+from .config import DATA_ROOT, MODEL_ROOT, PACKAGED, Cancelled
+
+# region Catalog
+UVR = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/"
+SEPARATOR = "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/"
+METADATA = "https://raw.githubusercontent.com/TRvlvr/application_data/3826b05b570dbd4fbedbc807758803b35348ba1b/"
+WHISPER = "https://openaipublic.azureedge.net/main/whisper/models/"
+
+VOCAL_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
+GENDER_MODEL = "bs_roformer_male_female_by_aufr33_sdr_7.2889.ckpt"
+
+VOCAL_FILES = (
+    (VOCAL_MODEL, UVR + VOCAL_MODEL, 66759214, "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc"),
+    ("download_checks.json", METADATA + "filelists/download_checks.json", 28267, "d3622e1fa19c161d3cf704927711b453d593a3f1eb0f2e0838c3136907935151"),
+    ("mdx_model_data.json", METADATA + "mdx_model_data/model_data_new.json", 15358, "1aca8f9bcc57233bc714029663a9ec2345d9c7721f91e5e08f46392a879c6a9a"),
+    ("vr_model_data.json", METADATA + "vr_model_data/model_data_new.json", 4380, "6a2021b9aa355c10f845b68c73944d47bd9e1fdf37b8a584b14ce8f88b09bb2f"),
+)
+GENDER_FILES = VOCAL_FILES + (
+    (GENDER_MODEL, SEPARATOR + GENDER_MODEL, 527119779, "3cf11736d1b42a11ae55d8299316585921477dd2a671b24b663660846ca9861b"),
+    ("config_chorus_male_female_bs_roformer.yaml", SEPARATOR + "config_chorus_male_female_bs_roformer.yaml", 1847, "363ef6bef5f0fd89b69e6e0f90dcc102dec6aaeb6e55790cae1796bebdf5097e"),
+)
+WHISPER_WEIGHTS = {
+    "small": ("small.pt", 483617219, "9ecf779972d90ba49c06d968637d720dd632c55bbf19d441fb42bf17a411e794"),
+    "turbo": ("large-v3-turbo.pt", 1617941637, "aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a"),
+    "large-v3": ("large-v3.pt", 3087371615, "e5b1a55b89c1367dacf97e3e19bfd829a01529dbfdeefa8caeb59b3f1b81dadb"),
+}
+KANA_MODEL_ID = "sakasegawa/japanese-wav2vec2-large-hiragana-ctc"
+KANA_REVISION = "d30d246cd24a225821d03d183de7bb2e769e18df"
+KANA_FILES = {
+    "best-medium-ep5-inference.pt": (KANA_MODEL_ID, KANA_REVISION, 631542555, "1c8d97f2c01560da21df4095cea800f0b6f12dd1269c8e2233e6db659b502e14"),
+    "config.json": ("reazon-research/japanese-wav2vec2-large", "55969d3700533972fcc4ff0e3747f0bc3c21e4c1", 2044, "d629fa61c03867a32667073d781b6ef1cd3fb08afe667affdfa8fc92ed330792"),
+    "preprocessor_config.json": ("reazon-research/japanese-wav2vec2-large", "55969d3700533972fcc4ff0e3747f0bc3c21e4c1", 214, "60ca5a31e13f69ee2fbf147504c8676db5f6398fd7a6b12294341dff838edfcf"),
+}
+
+CATALOG = {
+    "vocal": {
+        "label": "伴奏 / 人声分离",
+        "source": "UVR MDX-Net",
+        "group": "separation",
+        "description": "分离伴奏与完整人声，适合常规 KTV 伴唱制作。",
+        "files": VOCAL_FILES,
+    },
+    "gender": {
+        "label": "男声 / 女声合唱分离",
+        "source": "BS-Roformer",
+        "group": "separation",
+        "description": "进一步拆分男女声部并识别对唱角色（包含基础人声分离）。",
+        "files": GENDER_FILES,
+    },
+    **{
+        key: {
+            "label": f"歌词识别 · {key.upper() if key != 'turbo' else 'Turbo（推荐）'}",
+            "source": "OpenAI Whisper",
+            "group": "transcription",
+            "description": "本地多语种歌词识别与逐字时间轴对齐。",
+            "files": ((f"whisper/{name}", f"{WHISPER}{digest}/{name}", size, digest),),
+        }
+        for key, (name, size, digest) in WHISPER_WEIGHTS.items()
+    },
+    "kana": {
+        "label": "日语假名读音校验",
+        "source": "Wav2Vec2 Hiragana",
+        "group": "transcription",
+        "description": "日语歌词假名声学核对模型。",
+        "files": tuple(
+            (f"kana-asr/{name}", f"https://huggingface.co/{repo}/resolve/{revision}/{name}", size, digest)
+            for name, (repo, revision, size, digest) in KANA_FILES.items()
+        ),
+    },
+    "sony-singer-identity": {
+        "label": "多参考声线匹配 · BYOL",
+        "source": "SonyCSLParis",
+        "group": "voice-matching",
+        "description": "使用工程内参考样本匹配多名演唱者身份（高级可选）。",
+        "files": (
+            (
+                "singer-identity/byol/model.ts",
+                "https://huggingface.co/BernardoTorres/singer-identity/resolve/fc91e6ec9fef9913725b0c86ea6edafd3530688c/byol/model.ts",
+                38991345,
+                "e658943ca6ec063cbdafda0b7a8be5ff7b78b66cf9e4aaaddead41edc4d937a0",
+            ),
+        ),
+    },
+}
+
+_EXPECTED_SIZES = {name: size for spec in CATALOG.values() for name, _, size, _ in spec["files"]}
+
+
+# Resolve a cached model file path, falling back to user data when packaged bundle omits weights.
+def model_path(name: str) -> Path:
+    bundled = MODEL_ROOT / name
+    if PACKAGED and name in _EXPECTED_SIZES:
+        if not bundled.is_file() or bundled.stat().st_size != _EXPECTED_SIZES[name]:
+            return DATA_ROOT / ".models" / name
+    return bundled
+# endregion
+
+
+# region Atomic download & file lock
+def sha256(path: str | Path, check=lambda: None) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            check()
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@contextmanager
+def model_lock(path: str | Path, check=lambda: None):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    if any(item.is_symlink() for item in (path, lock, path.with_suffix(path.suffix + ".part"))):
+        raise ValueError("模型文件不能使用符号链接")
+    with lock.open("a+b") as handle:
+        if not lock.stat().st_size:
+            handle.write(b"0")
+            handle.flush()
+        while True:
+            check()
+            handle.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+# Resume, verify, and atomically install a pinned weight file.
+def ensure_file(path: str | Path, url: str, size: int, digest: str, *, progress=lambda *_: None, check=lambda: None) -> None:
+    path = Path(path)
+    progress(0, size, "waiting")
+    with model_lock(path, check):
+        progress(0, size, "verifying")
+        if path.exists() and path.stat().st_size == size and sha256(path, check) == digest:
+            progress(size, size, "ready")
+            return
+        partial = path.with_suffix(path.suffix + ".part")
+        start = partial.stat().st_size if partial.exists() else 0
+        if start > size:
+            partial.unlink()
+            start = 0
+        if start < size:
+            check()
+            progress(start, size, "downloading")
+            with requests.get(
+                url,
+                headers={"Range": f"bytes={start}-"} if start else {},
+                stream=True,
+                timeout=(10, 10),
+            ) as response:
+                response.raise_for_status()
+                if start and response.status_code == 206:
+                    if response.headers.get("Content-Range") != f"bytes {start}-{size - 1}/{size}":
+                        raise RuntimeError("模型下载范围校验失败")
+                    mode = "ab"
+                else:
+                    mode = "wb"
+                    start = 0
+                with partial.open(mode) as output:
+                    for block in response.iter_content(262144):
+                        check()
+                        if start + len(block) > size:
+                            raise RuntimeError("模型下载超过预期大小")
+                        output.write(block)
+                        start += len(block)
+                        progress(start, size, "downloading")
+        check()
+        progress(size, size, "verifying")
+        if partial.stat().st_size != size or sha256(partial, check) != digest:
+            partial.unlink(missing_ok=True)
+            raise RuntimeError("模型完整性校验失败，请重试下载")
+        check()
+        partial.replace(path)
+        progress(size, size, "ready")
+
+
+# Download and verify all files belonging to a catalog entry.
+def prepare(identifier: str, **kwargs) -> None:
+    spec = CATALOG[identifier]
+    for name, url, size, digest in spec["files"]:
+        ensure_file(model_path(name), url, size, digest, **kwargs)
+# endregion
+
+
+# region Capability status & download manager
+def dependency_blockers(dependencies: dict[str, bool], kinds) -> list[dict]:
+    return [{"code": "missing_dependency", "dependency": kind} for kind in kinds if not dependencies.get(kind, False)]
+
+
+def _identity_ready() -> bool:
+    root = Path(os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT") or model_path("singer-identity/byol/model.ts").parent.parent)
+    if not any((root / name).is_file() for name in ("model.ts", "byol/model.ts")):
+        return False
+    python = os.environ.get("BILIKTV_SINGER_IDENTITY_PYTHON", sys.executable)
+    try:
+        if Path(python).resolve() == Path(sys.executable).resolve():
+            return all(importlib.util.find_spec(name) is not None for name in ("numpy", "soundfile", "torch", "torchaudio"))
+        check = subprocess.run(
+            [python, "-c", "import importlib.util; print(all(importlib.util.find_spec(n) is not None for n in ('numpy','soundfile','torch','torchaudio')))"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return check.returncode == 0 and check.stdout.strip() == "True"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def identity_status() -> dict:
+    return {"runtime_ready": _identity_ready()}
+
+
+def harmony_entries() -> list[dict]:
+    from ..harmony import external as _external
+
+    statuses = _external.model_status()
+    entries = []
+    for identifier, status in statuses.items():
+        builtin = identifier == "spectral"
+        entries.append(
+            {
+                "id": identifier,
+                "label": status["label"],
+                "order": status["order"],
+                "capabilities": status["capabilities"],
+                "source": "BiliKTV 内置" if builtin else "本地扩展环境",
+                "description": "开箱即用的频谱和弦与参考调性解析。" if builtin else "使用本地独立虚拟环境运行的高级和弦识别扩展。",
+                "group": "harmony",
+                "runtime_status": "integrated",
+                "runtime_ready": status["ready"],
+                "status": "builtin" if builtin else ("ready" if status["ready"] else "external"),
+                "stage": "ready" if status["ready"] else "idle",
+                "installed": True if builtin else status["ready"],
+                "verified": True if builtin else status["ready"],
+                "bytes": 0,
+                "expected_bytes": 0,
+                "completed_bytes": 0,
+                "partial_bytes": 0,
+                "download_available": False,
+            }
+        )
+    structured = statuses.get("structured")
+    if structured is not None:
+        pitch_ready = bool(structured.get("ready") and "pitch" in structured.get("capabilities", ()))
+        entries.append(
+            {
+                "id": "practice-crepe",
+                "label": "练唱音高曲线（CREPE）",
+                "source": "本地扩展环境",
+                "description": "在录音跟唱复盘中提取音高轨迹并与伴奏调性对比。",
+                "group": "pitch",
+                "runtime_status": "integrated",
+                "runtime_ready": pitch_ready,
+                "status": "ready" if pitch_ready else "external",
+                "stage": "ready" if pitch_ready else "idle",
+                "installed": pitch_ready,
+                "verified": pitch_ready,
+                "bytes": 0,
+                "expected_bytes": 0,
+                "completed_bytes": 0,
+                "partial_bytes": 0,
+                "download_available": False,
+            }
+        )
+    return entries
+
+
+def operation_status(models: list[dict], dependencies: dict[str, bool], media_ready: bool) -> list[dict]:
+    operations = [
+        {"id": "export", "available": True, "blockers": []},
+        {"id": "produce", "available": media_ready, "blockers": [] if media_ready else [{"code": "missing_media_runtime"}]},
+    ]
+    for model in models:
+        identifier = model["id"]
+        if identifier in ("vocal", "gender"):
+            names, kinds = ["separate"], ["separation"]
+        elif identifier in ("small", "turbo", "large-v3"):
+            names, kinds = ["transcribe", "align"], []
+        elif model.get("group") == "harmony":
+            names, kinds = ["harmony"], []
+        else:
+            continue
+        downloadable = model.get("download_available", True)
+        for name in names:
+            required = ["transcription" if name == "transcribe" else "alignment"] if name in ("transcribe", "align") else kinds
+            blockers = dependency_blockers(dependencies, required)
+            if model.get("installed") is False and downloadable:
+                blockers.append({"code": "missing_weights", "model_id": identifier})
+            elif model.get("installed") is True and model.get("verified") is False and downloadable:
+                blockers.append({"code": "unverified_weights", "model_id": identifier})
+            if model.get("runtime_ready") is False:
+                blockers.append({"code": "missing_model_runtime", "model_id": identifier})
+            known = model.get("installed") is not None or model.get("runtime_ready") is True
+            operations.append(
+                {
+                    "id": name,
+                    "model_id": identifier,
+                    "available": False if blockers else (True if known else None),
+                    "blockers": blockers,
+                }
+            )
+    return operations
+
+
+class DownloadBusy(RuntimeError):
+    pass
+
+
+def _file_signature(path: Path):
+    if not path.is_file():
+        return None
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+class ModelDownloads:
+    """Manage one cancellable background model download without loading GPU libraries."""
+
+    def __init__(self, events=None):
+        self.lock = threading.RLock()
+        self.cancelled = threading.Event()
+        self.thread = None
+        self.active = None
+        self.closed = False
+        self.states: dict[str, dict] = {}
+        self.verified: dict[str, tuple] = {}
+        self.events = events
+
+    def _notify(self):
+        if self.events is not None:
+            self.events.publish("models")
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            models, cached = [], {}
+            for identifier, spec in CATALOG.items():
+                signatures = tuple(_file_signature(model_path(name)) for name, *_ in spec["files"])
+                size = sum(sig[0] for sig in signatures if sig)
+                complete = all(sig and sig[0] == item[2] for sig, item in zip(signatures, spec["files"]))
+                verified = complete and self.verified.get(identifier) == signatures
+                partial = sum(
+                    min(item[2], part.stat().st_size)
+                    for item in spec["files"]
+                    if (part := model_path(item[0]).with_suffix(Path(item[0]).suffix + ".part")).is_file()
+                )
+                for (name, *_), sig in zip(spec["files"], signatures):
+                    cached[name] = sig[0] if sig else 0
+                state = dict(self.states.get(identifier, {}))
+                if not state or state["status"] == "ready":
+                    state = {
+                        "status": "ready" if verified else ("cached" if complete else "missing"),
+                        "completed_bytes": size,
+                        "stage": "ready" if complete else "idle",
+                    }
+                extra = identity_status() if identifier == "sony-singer-identity" else {}
+                models.append(
+                    {
+                        "id": identifier,
+                        "label": spec["label"],
+                        "source": spec["source"],
+                        "description": spec["description"],
+                        "group": spec.get("group", "general"),
+                        "runtime_status": "integrated",
+                        "download_available": True,
+                        "bytes": size,
+                        "expected_bytes": sum(item[2] for item in spec["files"]),
+                        "partial_bytes": partial,
+                        "installed": complete,
+                        "verified": verified,
+                        **extra,
+                        **state,
+                    }
+                )
+            models.extend(harmony_entries())
+            return {"models": models, "model_bytes": sum(cached.values()), "active": self.active}
+
+    def start(self, identifier: str) -> dict:
+        if identifier not in CATALOG:
+            raise KeyError(identifier)
+        spec = CATALOG[identifier]
+        with self.lock:
+            if self.closed:
+                raise DownloadBusy("工作室正在停止")
+            if self.active == identifier:
+                return self.snapshot()
+            if self.active is not None:
+                raise DownloadBusy("请等待当前模型下载完成，或先取消下载")
+            self.cancelled.clear()
+            self.active = identifier
+            self.states[identifier] = {"status": "running", "stage": "waiting", "completed_bytes": 0}
+            self.thread = threading.Thread(target=self._run, args=(identifier, spec), name="ktv-models", daemon=True)
+            self.thread.start()
+            self._notify()
+            return self.snapshot()
+
+    def cancel(self, identifier: str) -> dict:
+        if identifier not in CATALOG:
+            raise KeyError(identifier)
+        with self.lock:
+            if self.active == identifier:
+                self.cancelled.set()
+                self.states[identifier]["stage"] = "cancelling"
+                self._notify()
+            return self.snapshot()
+
+    def _check(self):
+        if self.cancelled.is_set():
+            raise Cancelled()
+
+    def _run(self, identifier: str, spec: dict) -> None:
+        done = 0
+        try:
+            for name, url, size, digest in spec["files"]:
+                self._check()
+
+                def progress(count, _total, stage):
+                    with self.lock:
+                        self.states[identifier].update(
+                            completed_bytes=done + count,
+                            stage="cancelling" if self.cancelled.is_set() else stage,
+                        )
+
+                ensure_file(model_path(name), url, size, digest, check=self._check, progress=progress)
+                done += size
+            self._check()
+            with self.lock:
+                self.verified[identifier] = tuple(_file_signature(model_path(name)) for name, *_ in spec["files"])
+                self.states[identifier].update(status="ready", stage="ready", completed_bytes=done)
+        except Cancelled:
+            with self.lock:
+                self.states[identifier].update(status="cancelled", stage="cancelled")
+        except Exception:
+            with self.lock:
+                self.states[identifier].update(
+                    status="failed",
+                    stage="failed",
+                    error="模型准备失败，请检查主机网络、可用磁盘和目录权限后重试。已下载部分会自动续传。",
+                )
+        finally:
+            with self.lock:
+                self.active = None
+            self._notify()
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            self.cancelled.set()
+            thread = self.thread
+        if thread:
+            thread.join(timeout=25)
+# endregion
+
+
+# region Offline model pack CLI
+def pack_model(identifier: str, destination: str | Path) -> Path:
+    spec = CATALOG[identifier]
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "format": 1,
+        "model": identifier,
+        "files": [{"path": name, "url": url, "size": size, "sha256": digest} for name, url, size, digest in spec["files"]],
+    }
+    with destination.open("xb") as target:
+        try:
+            with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED, allowZip64=True) as archive:
+                archive.writestr("MODEL_PACK.json", json.dumps(manifest, indent=2) + "\n")
+                for name, _, size, digest in spec["files"]:
+                    path = model_path(name)
+                    with model_lock(path):
+                        if not path.is_file() or path.stat().st_size != size or sha256(path) != digest:
+                            raise ValueError("模型尚未准备完整，请先在设置中下载并校验")
+                        archive.write(path, ".models/" + name)
+        except BaseException:
+            target.close()
+            destination.unlink(missing_ok=True)
+            raise
+    checksum = destination.with_name(destination.name + ".sha256")
+    checksum.write_text(f"{sha256(destination)}  {destination.name}\n", encoding="ascii")
+    return destination
+
+
+def unpack_model(source: str | Path) -> str:
+    with zipfile.ZipFile(source) as archive:
+        info = archive.getinfo("MODEL_PACK.json")
+        if info.file_size > 32768:
+            raise ValueError("模型包清单过大")
+        manifest = json.loads(archive.read(info))
+        identifier = manifest.get("model") if isinstance(manifest, dict) and manifest.get("format") == 1 else None
+        if identifier not in CATALOG:
+            raise ValueError("不支持的模型包")
+        files = CATALOG[identifier]["files"]
+        expected = {".models/" + name: (size, digest) for name, _, size, digest in files}
+        names = archive.namelist()
+        if len(names) != len(expected) + 1 or set(names) != set(expected) | {"MODEL_PACK.json"}:
+            raise ValueError("模型包包含未知或重复文件")
+        with tempfile.TemporaryDirectory(prefix="biliktv-model-pack-") as folder:
+            staging = Path(folder)
+            for name, (size, digest) in expected.items():
+                info = archive.getinfo(name)
+                if info.file_size != size or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise ValueError("模型包文件大小或类型无效")
+                target = staging / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                written = 0
+                with archive.open(info) as entry, target.open("xb") as output:
+                    while chunk := entry.read(1024 * 1024):
+                        written += len(chunk)
+                        if written > size:
+                            raise ValueError("模型包文件超出预期大小")
+                        output.write(chunk)
+                if written != size or sha256(target) != digest:
+                    raise ValueError("模型包完整性校验失败")
+            for name, _, size, digest in files:
+                target = model_path(name)
+                with model_lock(target):
+                    if target.is_file() and target.stat().st_size == size and sha256(target) == digest:
+                        continue
+                    partial = target.with_suffix(target.suffix + ".part")
+                    shutil.copyfile(staging / ".models" / name, partial)
+                    os.replace(partial, target)
+    return identifier
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    dl = sub.add_parser("download")
+    dl.add_argument("model", choices=CATALOG)
+    pk = sub.add_parser("pack")
+    pk.add_argument("model", choices=CATALOG)
+    pk.add_argument("destination", type=Path)
+    up = sub.add_parser("unpack")
+    up.add_argument("source", type=Path)
+    args = parser.parse_args()
+    if args.command == "download":
+        prepare(args.model)
+        print("Model verified:", args.model)
+    elif args.command == "pack":
+        print(pack_model(args.model, args.destination))
+    else:
+        print("Model installed:", unpack_model(args.source))
+
+
+if __name__ == "__main__":
+    main()
+# endregion

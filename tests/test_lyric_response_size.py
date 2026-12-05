@@ -3,7 +3,7 @@
 import json
 import pytest
 
-from biliktv import lyrics_api
+from biliktv.lyrics import lyrics_api
 
 
 def test_qwen_search_accepts_long_stream_with_small_sourced_result(monkeypatch):

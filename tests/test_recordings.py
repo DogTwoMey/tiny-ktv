@@ -6,7 +6,7 @@ import soundfile as sf
 from fastapi.testclient import TestClient
 
 from biliktv.server import create_app
-from biliktv.subtitles import save_project
+from biliktv.lyrics.subtitles import save_project
 
 
 def test_recording_upload_offset_and_source_changes_preserve_original_media(tmp_path):

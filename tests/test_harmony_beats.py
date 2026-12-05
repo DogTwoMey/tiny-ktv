@@ -7,7 +7,7 @@ import numpy as np
 @unittest.skipUnless(importlib.util.find_spec('madmom'), 'Requires the chord model environment')
 class BeatDecodingTests(unittest.TestCase):
     def test_extra_peak_is_removed_missing_peak_recovered_and_tempo_can_change(self):
-        from biliktv.harmony_structure import track_beats
+        from biliktv.harmony.harmony_structure import track_beats
 
         steady = np.arange(1., 16., .6)
         expected = np.r_[steady, steady[-1] + np.cumsum(np.linspace(.6, .4, 40))]

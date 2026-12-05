@@ -10,8 +10,8 @@ import soundfile as sf
 from fastapi.testclient import TestClient
 
 from biliktv.server import create_app
-from biliktv.song_analysis import analysis_bundle, build_report, csv_text, rhythm_events, tempo_midi
-from biliktv.subtitles import save_project
+from biliktv.harmony.report import analysis_bundle, build_report, csv_text, rhythm_events, tempo_midi
+from biliktv.lyrics.subtitles import save_project
 
 
 def midi_events(data):
@@ -104,7 +104,7 @@ def test_analysis_download_checks_auth_revision_and_source(tmp_path):
 
 
 def test_reference_identity_job_and_cue_edit_invalidation(tmp_path, monkeypatch):
-    import biliktv.singer_identity
+    import biliktv.media.singer_identity
     folder = tmp_path / 'project'
     folder.mkdir()
     sf.write(folder / 'vocals.wav', np.zeros(3 * 22050), 22050)
@@ -118,7 +118,7 @@ def test_reference_identity_job_and_cue_edit_invalidation(tmp_path, monkeypatch)
     def match(project, vocals, library, model_root, runner, progress, *, reference_root):
         calls.append((vocals, library, reference_root))
         return {'version': 1, 'events': [], 'identities': [], 'receipt': {}}
-    monkeypatch.setattr(biliktv.singer_identity, 'analyze_identities', match)
+    monkeypatch.setattr(biliktv.media.singer_identity, 'analyze_identities', match)
     app = create_app(tmp_path / 'state', token='song-analysis-test-access-token')
     studio = app.state.studio
     with TestClient(app, base_url='http://127.0.0.1', headers={'Authorization': 'Bearer song-analysis-test-access-token'}) as client:
@@ -140,8 +140,8 @@ def test_reference_identity_job_and_cue_edit_invalidation(tmp_path, monkeypatch)
         assert 'singer_identity' not in updated
 
 def test_null_alignment_overlap_changes_and_csv_text_are_safe():
-    from biliktv.studio import Studio
-    from biliktv.singer_identity import cue_events
+    from biliktv.core.studio import Studio
+    from biliktv.media.singer_identity import cue_events
     project = {"duration": 3.0, "cues": [{"start": 0.0, "end": 2.0, "role": "lead", "alignment": None}]}
     before = Studio.identity_cue_digest(project)
     assert cue_events(project)[0]["status"] == "pending"
@@ -155,7 +155,7 @@ def test_null_alignment_overlap_changes_and_csv_text_are_safe():
 
 
 def test_oversized_identity_result_preserves_saved_project(tmp_path):
-    from biliktv.subtitles import MAX_PROJECT_BYTES, load_project
+    from biliktv.lyrics.subtitles import MAX_PROJECT_BYTES, load_project
     path = tmp_path / "project.json"
     original = {"version": 1, "title": "Song", "language": "zh", "video": "song.wav",
                 "audio": "song.wav", "duration": 3.0, "key": 0, "cues": []}

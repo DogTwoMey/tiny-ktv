@@ -3,8 +3,8 @@ import wave
 import av
 import pytest
 
-from biliktv.runtime import Runner
-from biliktv.sources import LocalSource
+from biliktv.core.config import Runner
+from biliktv.media.sources import LocalSource
 
 
 def test_audio_source_provides_video_canvas_without_replacing_audio(tmp_path):

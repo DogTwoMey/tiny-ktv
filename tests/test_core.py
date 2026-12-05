@@ -2,9 +2,9 @@ import json
 import subprocess
 from pathlib import Path
 import pytest
-from biliktv.links import parse_share
-from biliktv.pipeline import pitch_filter, safe_name, render
-from biliktv.runtime import Runner, Cancelled, ffmpeg_path
+from biliktv.media.links import parse_share
+from biliktv.media.pipeline import pitch_filter, safe_name, render
+from biliktv.core.config import Runner, Cancelled, ffmpeg_path
 
 
 def test_share_and_page():
@@ -72,7 +72,7 @@ def test_real_video_copy_and_duration(tmp_path, key):
 
 
 def test_bridge_protocol_and_no_account_files(tmp_path, monkeypatch):
-    from biliktv.runtime import ROOT, Bridge
+    from biliktv.core.config import ROOT, Bridge
     if not (ROOT / '.build/BiliKtv.Bridge.exe').exists():
         pytest.skip('Build bridge first')
     bridge = Bridge()
@@ -88,7 +88,7 @@ def test_bridge_protocol_and_no_account_files(tmp_path, monkeypatch):
 
 def test_model_resume_and_atomic_publication(tmp_path, monkeypatch):
     import hashlib
-    from biliktv.models import ensure_file
+    from biliktv.core.models import ensure_file
     model = tmp_path / 'model.onnx'
     data = b'verified-model-data'
     partial = tmp_path / 'model.onnx.part'
@@ -104,7 +104,7 @@ def test_model_resume_and_atomic_publication(tmp_path, monkeypatch):
         assert kwargs['headers']['Range'] == 'bytes=5-'
         assert not model.exists()
         return Response()
-    monkeypatch.setattr('biliktv.models.requests.get', request)
+    monkeypatch.setattr('biliktv.core.models.requests.get', request)
     ensure_file(model, 'https://example.test/model', len(data), hashlib.sha256(data).hexdigest())
     assert model.read_bytes() == data
     assert not partial.exists()
@@ -112,7 +112,7 @@ def test_model_resume_and_atomic_publication(tmp_path, monkeypatch):
 
 def test_reject_corrupt_model(tmp_path, monkeypatch):
     import hashlib
-    from biliktv.models import ensure_file
+    from biliktv.core.models import ensure_file
     model = tmp_path / 'model.onnx'
     (tmp_path / 'model.onnx.part').write_bytes(b'wrong')
     with pytest.raises(RuntimeError, match='完整性'):

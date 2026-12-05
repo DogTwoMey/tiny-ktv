@@ -1,0 +1,245 @@
+import { useEffect, useRef, useState } from "react";
+import { Alert, Button, Chip, CircularProgress, Stack, Tab, Tabs, Typography } from "@mui/material";
+import {
+  ArrowBackRounded,
+  CheckCircleOutlineRounded,
+  GraphicEqRounded,
+  MicExternalOnRounded,
+  MicRounded,
+  MovieCreationOutlined,
+  SubtitlesOutlined,
+} from "@mui/icons-material";
+import { api } from "../../api";
+import type { Preflight } from "../../capabilities";
+import type { Asset, Job, Project, Settings, StudioCapabilities } from "../../types";
+import type { EditActions, StudioTab, WorkspaceTask } from "../../workspace";
+import ExportWorkbench from "./ExportWorkbench";
+import LyricsWorkbench from "./LyricsWorkbench";
+import MixWorkbench from "./MixWorkbench";
+import PracticeHarmonyWorkbench from "./PracticeHarmonyWorkbench";
+
+interface Props {
+  asset: Asset;
+  assets: Asset[];
+  settings: Settings;
+  capabilities: StudioCapabilities;
+  jobs: Job[];
+  tab: StudioTab;
+  initialTask?: WorkspaceTask;
+  onTabChange: (tab: StudioTab) => void;
+  onBack: () => void;
+  onSing: (asset: Asset) => void;
+  onDirty: (dirty: boolean) => void;
+  onActions?: (actions: EditActions) => void;
+  onJob: (job: Job) => void;
+  onOpenSettings: () => void;
+  preflight: Preflight;
+}
+
+const SAVE_STATUS_LABELS: Record<"saved" | "saving" | "dirty" | "error", string> = {
+  saved: "已自动保存",
+  saving: "正在保存…",
+  dirty: "修改待保存",
+  error: "保存异常",
+};
+
+export default function SongStudio({
+  asset,
+  assets,
+  settings,
+  capabilities,
+  jobs,
+  tab,
+  initialTask,
+  onTabChange,
+  onBack,
+  onSing,
+  onDirty,
+  onActions,
+  onJob,
+  onOpenSettings,
+  preflight,
+}: Props) {
+  const [project, setProject] = useState<Project>();
+  const [error, setError] = useState("");
+  const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "dirty" | "error">("saved");
+  const loadSeq = useRef(0);
+  const seenCompletedJobRef = useRef<string | undefined>(undefined);
+  const saveStatusRef = useRef(saveStatus);
+  saveStatusRef.current = saveStatus;
+
+  const loadProject = async () => {
+    const seq = ++loadSeq.current;
+    setError("");
+    try {
+      const value = await api<Project>(`/assets/${asset.id}/project`);
+      if (seq !== loadSeq.current) return;
+      setProject(value);
+      setSaveStatus("saved");
+    } catch (cause) {
+      if (seq === loadSeq.current) setError((cause as Error).message);
+    }
+  };
+
+  useEffect(() => {
+    setProject(undefined);
+    seenCompletedJobRef.current = jobs.find(
+      (j) =>
+        (j.project_id || j.source_asset_id || j.asset_id) === asset.id &&
+        ["singers", "align", "separate", "stem", "lyrics", "harmony"].includes(j.operation || "") &&
+        j.status === "completed",
+    )?.id;
+    void loadProject();
+    return () => {
+      loadSeq.current++;
+    };
+  }, [asset.id]);
+
+  // Reload project seamlessly when background AI operations complete and editor is clean.
+  useEffect(() => {
+    const latest = jobs.find(
+      (j) =>
+        (j.project_id || j.source_asset_id || j.asset_id) === asset.id &&
+        ["singers", "align", "separate", "stem", "lyrics", "harmony"].includes(j.operation || "") &&
+        j.status === "completed",
+    );
+    if (!latest || latest.id === seenCompletedJobRef.current) return;
+    if (saveStatusRef.current === "dirty" || saveStatusRef.current === "saving") return;
+    seenCompletedJobRef.current = latest.id;
+    void loadProject();
+  }, [jobs, asset.id]);
+
+  if (!project) {
+    return (
+      <Stack spacing={2} className="page-enter">
+        <Button startIcon={<ArrowBackRounded />} onClick={onBack} sx={{ alignSelf: "flex-start" }}>
+          返回我的曲库
+        </Button>
+        {error ? (
+          <Alert severity="error" action={<Button onClick={() => void loadProject()}>重试</Button>}>
+            {error}
+          </Alert>
+        ) : (
+          <div className="loading">
+            <CircularProgress />
+            <Typography color="text.secondary">正在打开「{asset.title}」制作工作台…</Typography>
+          </div>
+        )}
+      </Stack>
+    );
+  }
+
+  return (
+    <div className="song-studio page-enter">
+      <header className="panel studio-header">
+        <div className="studio-header-top">
+          <Stack direction="row" spacing={1.5} sx={{ alignItems: "center", minWidth: 0 }}>
+            <Button size="small" startIcon={<ArrowBackRounded />} onClick={onBack}>
+              曲库
+            </Button>
+            <div style={{ minWidth: 0 }}>
+              <Typography variant="h5" noWrap title={project.title || asset.title}>
+                {project.title || asset.title}
+              </Typography>
+              <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 0.25 }}>
+                <Chip
+                  size="small"
+                  icon={<CheckCircleOutlineRounded />}
+                  color={saveStatus === "error" ? "error" : saveStatus === "saved" ? "success" : "default"}
+                  variant="outlined"
+                  label={SAVE_STATUS_LABELS[saveStatus]}
+                />
+                <Typography variant="caption" color="text.secondary">
+                  {project.cues.length} 句歌词 ·{" "}
+                  {project.stems && (project.stems.instrumental || project.stems.vocals) ? "已分离伴奏" : "原声媒体"}
+                </Typography>
+              </Stack>
+            </div>
+          </Stack>
+
+          <Button variant="contained" startIcon={<MicRounded />} onClick={() => onSing(asset)}>
+            去欢唱房开唱
+          </Button>
+        </div>
+
+        <Tabs
+          value={tab}
+          onChange={(_, next: StudioTab) => onTabChange(next)}
+          variant="scrollable"
+          scrollButtons="auto"
+          className="studio-tabs"
+        >
+          <Tab value="mix" icon={<GraphicEqRounded fontSize="small" />} iconPosition="start" label="1. 音轨与混音" />
+          <Tab value="lyrics" icon={<SubtitlesOutlined fontSize="small" />} iconPosition="start" label="2. 歌词与时间轴" />
+          <Tab value="practice" icon={<MicExternalOnRounded fontSize="small" />} iconPosition="start" label="3. 练唱与和弦" />
+          <Tab value="export" icon={<MovieCreationOutlined fontSize="small" />} iconPosition="start" label="4. 导出与成片" />
+        </Tabs>
+      </header>
+
+      <div className="studio-body">
+        {tab === "mix" && (
+          <MixWorkbench
+            asset={asset}
+            project={project}
+            settings={settings}
+            jobs={jobs}
+            onProjectChange={setProject}
+            onSaveStatus={setSaveStatus}
+            onDirty={onDirty}
+            onActions={onActions}
+            onJob={onJob}
+            preflight={preflight}
+          />
+        )}
+        {tab === "lyrics" && (
+          <LyricsWorkbench
+            asset={asset}
+            project={project}
+            settings={settings}
+            capabilities={capabilities}
+            jobs={jobs}
+            initialTask={initialTask}
+            onProjectChange={setProject}
+            onSaveStatus={setSaveStatus}
+            onDirty={onDirty}
+            onActions={onActions}
+            onJob={onJob}
+            onOpenSettings={onOpenSettings}
+            preflight={preflight}
+          />
+        )}
+        {tab === "practice" && (
+          <PracticeHarmonyWorkbench
+            asset={asset}
+            project={project}
+            assets={assets}
+            settings={settings}
+            jobs={jobs}
+            initialTask={initialTask}
+            onProjectChange={setProject}
+            onRefreshProject={() => void loadProject()}
+            onDirty={onDirty}
+            onActions={onActions}
+            onJob={onJob}
+            onSwitchTab={onTabChange}
+            onBackToLibrary={onBack}
+            preflight={preflight}
+          />
+        )}
+        {tab === "export" && (
+          <ExportWorkbench
+            asset={asset}
+            project={project}
+            assets={assets}
+            jobs={jobs}
+            onProjectChange={setProject}
+            onJob={onJob}
+            onSing={onSing}
+            onSwitchTab={onTabChange}
+            preflight={preflight}
+          />
+        )}
+      </div>
+    </div>
+  );
+}

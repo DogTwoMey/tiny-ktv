@@ -5,9 +5,9 @@ import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
-from biliktv.party import PartyQueue
+from biliktv.room.party import PartyQueue
 from biliktv.server import create_app
-from biliktv.studio import Studio
+from biliktv.core.studio import Studio
 
 TOKEN = 'party-queue-http-test-access-token'
 
@@ -99,7 +99,7 @@ def test_old_browser_queue_migrates_once_without_resurrecting_finished_songs(tmp
 
 
 def test_guest_wait_uses_current_original_clock_without_changing_queue_revision(tmp_path, monkeypatch):
-    from biliktv.subtitles import save_project
+    from biliktv.lyrics.subtitles import save_project
     studio = Studio(tmp_path / 'state')
     try:
         folder = tmp_path / 'project'
@@ -117,12 +117,12 @@ def test_guest_wait_uses_current_original_clock_without_changing_queue_revision(
         client = 'guest-client-with-clock-estimate'
         requested = party.request_song(token, client, {'asset_id': asset, 'request_id': 'clock-song-request'})
         revision = command(party, 'approve', entry_id=requested['id'])['revision']
-        monkeypatch.setattr('biliktv.party.time.time', lambda: 1000.)
+        monkeypatch.setattr('biliktv.room.party.time.time', lambda: 1000.)
         party.update_clock({'entry_id': first['id'], 'time': 40., 'rate': .5, 'playing': False})
         assert party.snapshot()['revision'] == revision
         assert party.guest_state(token, client)['requests'][0]['wait_seconds'] == 120.
         party.update_clock({'entry_id': first['id'], 'time': 40., 'rate': .5, 'playing': True})
-        monkeypatch.setattr('biliktv.party.time.time', lambda: 1030.)
+        monkeypatch.setattr('biliktv.room.party.time.time', lambda: 1030.)
         assert party.guest_state(token, client)['requests'][0]['wait_seconds'] == 110.
         with pytest.raises(ValueError, match='变化'):
             party.update_clock({'entry_id': 'stale', 'time': 40., 'rate': .5, 'playing': True})
@@ -151,7 +151,7 @@ def test_missing_preparation_and_invalid_next_recipe_keep_queue_recoverable(tmp_
 
 
 def test_guest_render_limits_private_assets_and_safe_task_history(tmp_path, monkeypatch):
-    from biliktv.subtitles import save_project
+    from biliktv.lyrics.subtitles import save_project
     studio = Studio(tmp_path / 'state')
     try:
         party = PartyQueue(studio)
@@ -168,7 +168,7 @@ def test_guest_render_limits_private_assets_and_safe_task_history(tmp_path, monk
         audio = add_song(studio, tmp_path)
         with pytest.raises(ValueError, match='歌曲工程'):
             party.prerender(token, guest, {'asset_id': audio})
-        monkeypatch.setattr('biliktv.party.time.time', lambda: 1000.)
+        monkeypatch.setattr('biliktv.room.party.time.time', lambda: 1000.)
         for i in range(25):
             studio.put('job', {'id': f'history-{i}', 'status': 'completed', 'created_at': i})
         for i in range(4):

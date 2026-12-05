@@ -9,7 +9,7 @@ import qrcode
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from biliktv import casting
+from biliktv.room import casting
 from biliktv.server import create_app
 
 

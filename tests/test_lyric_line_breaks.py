@@ -1,7 +1,7 @@
 import copy
 import random
 import pytest
-from biliktv.subtitles import cue_text, replace_lyrics, validate
+from biliktv.lyrics.subtitles import cue_text, replace_lyrics, validate
 
 
 def project_for(lines, language="zh"):

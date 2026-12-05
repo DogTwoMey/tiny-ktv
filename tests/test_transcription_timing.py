@@ -5,9 +5,9 @@ from types import SimpleNamespace
 def test_chinese_draft_uses_acoustic_word_boundaries_and_keeps_review_pending(tmp_path, monkeypatch):
     import stable_whisper
     import soundfile
-    from biliktv import transcribe
+    from biliktv.lyrics import transcribe
     monkeypatch.setattr(transcribe, "prepare_model", lambda _: (tmp_path / "model.pt", "digest"))
-    monkeypatch.setattr("biliktv.separate.select_device", lambda: (SimpleNamespace(type="cpu"), "CUDA unavailable"))
+    monkeypatch.setattr("biliktv.media.separate.select_device", lambda: (SimpleNamespace(type="cpu"), "CUDA unavailable"))
     monkeypatch.setattr(soundfile, "info", lambda _: SimpleNamespace(duration=40))
     def recognize(source, **options):
         assert options["word_timestamps"] is True and options["vad"] is False

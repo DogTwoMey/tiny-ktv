@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  version-and-web:
+    name: Version Gate & Web Studio
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify single version across manifests
+        run: |
+          python -c "
+          import json, pathlib, re, tomllib
+          py_ver = tomllib.loads(pathlib.Path('pyproject.toml').read_text('utf-8'))['project']['version']
+          mod_ver = re.search(r'__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('biliktv/_version.py').read_text('utf-8')).group(1)
+          web_ver = json.loads(pathlib.Path('web/package.json').read_text('utf-8'))['version']
+          assert py_ver == mod_ver == web_ver, f'Version mismatch: pyproject={py_ver}, _version={mod_ver}, web={web_ver}'
+          print(f'Verified unified version: {py_ver}')
+          "
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci
+      - run: npm --prefix web test
+      - run: npm --prefix web run build
+
+  bridge:
+    name: .NET Bridge & Security Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: dotnet run --project bridge-tests/BiliKtv.SecurityTests.csproj -c Release
+
+  python-tests:
+    name: Python Suite (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "requirements-*.lock"
+      - run: uv venv --python 3.12 .venv
+      - name: Install core lock + test dependencies
+        shell: bash
+        run: |
+          PY=".venv/bin/python"
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=".venv/Scripts/python.exe"; fi
+          uv pip install --python "$PY" -r requirements-core.lock pytest "httpx>=0.28,<1" "pefile==2024.8.26"
+          "$PY" -m compileall -q biliktv
+          "$PY" -m pytest tests -q
+
+  package-smoke:
+    name: Source Bundle Smoke (${{ matrix.rid }})
+    needs: [version-and-web, bridge, python-tests]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: macos-14
+            rid: osx-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: python scripts/build_studio.py --rid ${{ matrix.rid }} --profile source --output-dir dist/smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: biliktv-source-${{ matrix.rid }}
+          retention-days: 3
+          path: |
+            dist/smoke/*.zip
+            dist/smoke/*.zip.sha256
+          if-no-files-found: error

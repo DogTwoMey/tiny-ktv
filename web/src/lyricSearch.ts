@@ -29,7 +29,17 @@ export interface LyricCandidate {
 
 // Keep source-backed editions separate until the user chooses a recording.
 export function lyricCandidates(result: LyricSearchResult): LyricCandidate[] {
-  return (result.candidates || []).filter(candidate => candidate.status === "lyrics_found" && candidate.text.trim() && candidate.sources.some(source => /^https?:\/\//.test(source.url)));
+  return (result.candidates || [])
+    .map((candidate) => ({
+      ...candidate,
+      sources: candidate.sources?.length ? candidate.sources : result.sources || [],
+    }))
+    .filter(
+      (candidate) =>
+        candidate.status === "lyrics_found" &&
+        candidate.text.trim() &&
+        candidate.sources.some((source) => /^https?:\/\//.test(source.url)),
+    );
 }
 
 // DeepSeek organizes a result from a separately configured search provider.

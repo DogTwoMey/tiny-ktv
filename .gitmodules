@@ -1,6 +1,4 @@
 [submodule "vendor/downkyicore"]
 	path = vendor/downkyicore
 	url = https://github.com/DogTwoMey/downkyicore.git
-[submodule "vendor/uvr"]
-	path = vendor/uvr
-	url = https://github.com/DogTwoMey/ultimatevocalremovergui.git
+

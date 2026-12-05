@@ -10,89 +10,116 @@ from packaging.utils import canonicalize_name
 from scripts.build_studio import DOCS, LOCKS, add_core_runtime, add_mac_samplerate, assemble, build, native_rid
 
 
-def write(root, name, text="fixture"):
+def write(root: Path, name: str, text: str = "fixture") -> Path:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
 
 
-def source_tree(root):
-    write(root, "scripts/build_android.py")
-    write(root, "android/AndroidManifest.xml")
-    write(root, "docs/assets/workspace.jpg")
-    for name in (*DOCS, *LOCKS.values(), "requirements-web.lock", "requirements-core.lock", "scripts/build_studio.py"):
+def source_tree(root: Path) -> None:
+    for name in (*DOCS, *LOCKS.values(), "requirements-core.lock", "scripts/build_studio.py", "docs/ARCHITECTURE.md"):
         write(root, name)
-    write(root, "pyproject.toml", '[project]\nversion = "0.5.0"\n')
-    write(root, "start.cmd", '@echo off\nif exist ".venv\\Scripts\\python.exe" taskkill /T /F\n".venv\\Scripts\\pythonw.exe" -m biliktv.server\n')
+    write(root, "pyproject.toml", '[project]\nversion = "0.9.1"\n')
+    write(root, "start.cmd", '@echo off\n".venv\\Scripts\\pythonw.exe" -s -B -X utf8 -m biliktv.server %*\n')
+    write(root, "start.sh", '#!/usr/bin/env sh\nexec .venv/bin/python -s -B -X utf8 -m biliktv.server "$@"\n')
+    write(root, "biliktv/__init__.py", '__version__ = "0.9.1"\n')
     write(root, "biliktv/server.py", "CURRENT_WORKING_SOURCE = True\n")
+    write(root, "biliktv/core/config.py", "SUBPACKAGE_INCLUDED = True\n")
+    write(root, "scripts/archive_utils.py", "ARCHIVE_HELPER = True\n")
+    write(root, "scripts/audit_native.py", "AUDIT_HELPER = True\n")
+    write(root, "packaging/extract_release.ps1", "# extractor\n")
     for name in ("index.html", "assets/app.js", "assets/app.css", "manifest.webmanifest"):
         write(root, "web/dist/" + name)
-    for name in ("package.json", "index.html", "guest.html", "vite.config.ts", "tsconfig.json", "src/main.tsx", "public/icon.svg"):
+    for name in ("package.json", "index.html", "vite.config.ts", "tsconfig.json", "src/main.tsx", "public/icon.svg"):
         write(root, "web/" + name)
     write(root, "web/package-lock.json", json.dumps({"packages": {"": {}, "node_modules/react": {}}}))
     write(root, "web/node_modules/react/LICENSE", "React license")
     write(root, "bridge/Program.cs")
     write(root, "bridge/BiliKtv.Bridge.csproj")
-    for name in ("LICENSE", "README.md", ".editorconfig", "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", "global.json", "version.txt"):
+    for name in (
+        "LICENSE",
+        "README.md",
+        ".editorconfig",
+        "Directory.Build.props",
+        "Directory.Build.targets",
+        "Directory.Packages.props",
+        "global.json",
+        "version.txt",
+    ):
         write(root, "vendor/downkyicore/" + name)
     for folder in ("DownKyi.Core", "src/DownKyi.Application", "src/DownKyi.Domain", "src/DownKyi.Infrastructure"):
         write(root, "vendor/downkyicore/" + folder + "/Source.cs")
     cache = root / "package-cache"
     write(cache, "component/1.0/LICENSE.txt", "NuGet license")
     write(cache, "component/1.0/secret.token", "SECRET_SENTINEL")
-    write(root, "bridge/obj/project.assets.json", json.dumps({"packageFolders": {str(cache): {}},
-          "libraries": {"component/1.0": {"type": "package", "path": "component/1.0"}}}))
+    write(
+        root,
+        "bridge/obj/project.assets.json",
+        json.dumps(
+            {
+                "packageFolders": {str(cache): {}},
+                "libraries": {"component/1.0": {"type": "package", "path": "component/1.0"}},
+            }
+        ),
+    )
 
 
 @pytest.mark.parametrize("rid", LOCKS)
-def test_bundle_allowlist_keeps_working_source_and_excludes_private_state(tmp_path, rid):
+def test_bundle_allowlist_includes_subpackages_and_excludes_private_state(tmp_path, rid):
     source, published, destination = (tmp_path / name for name in ("source", "publish", "bundle"))
     source_tree(source)
-    for name in (".local/access.token", ".models/voice.pt", "output/private.mp4", ".env",
-                 "biliktv/session.dat", "web/dist/private.json", "web/dist/.env", "web/src/private.token",
-                 "bridge/obj/generated.cs", "vendor/downkyicore/DownKyi.Core/bin/private.cs"):
+    for name in (
+        ".local/access.token",
+        ".models/voice.pt",
+        "output/private.mp4",
+        ".env",
+        "biliktv/session.dat",
+        "web/dist/private.json",
+        "web/dist/.env",
+        "web/src/private.token",
+        "bridge/obj/generated.cs",
+        "vendor/downkyicore/DownKyi.Core/bin/private.cs",
+    ):
         write(source, name, "SECRET_SENTINEL")
     apphost = "BiliKtv.Bridge.exe" if rid == "win-x64" else "BiliKtv.Bridge"
     for name in (apphost, "BiliKtv.Bridge.dll", "BiliKtv.Bridge.deps.json", "BiliKtv.Bridge.runtimeconfig.json", "libcoreclr.so"):
         write(published, name)
     for name in ("session.dat", "access.token", "private.json", "debug.pdb"):
         write(published, name, "SECRET_SENTINEL")
+
     assemble(source, published, destination, rid)
     files = [path for path in destination.rglob("*") if path.is_file()]
     assert all(b"SECRET_SENTINEL" not in path.read_bytes() for path in files)
-    assert (destination / "biliktv/server.py").read_text() == "CURRENT_WORKING_SOURCE = True\n"
+    assert (destination / "biliktv/server.py").read_text(encoding="utf-8") == "CURRENT_WORKING_SOURCE = True\n"
+    assert (destination / "biliktv/core/config.py").read_text(encoding="utf-8") == "SUBPACKAGE_INCLUDED = True\n"
     assert (destination / ".build" / apphost).is_file()
-    assert (destination / "licenses/web/react/LICENSE").read_text() == "React license"
-    assert (destination / "licenses/nuget/component/1.0/LICENSE.txt").read_text() == "NuGet license"
+    assert (destination / "licenses/web/react/LICENSE").read_text(encoding="utf-8") == "React license"
+    assert (destination / "licenses/nuget/component/1.0/LICENSE.txt").read_text(encoding="utf-8") == "NuGet license"
     assert (destination / "vendor/downkyicore/DownKyi.Core/Source.cs").is_file()
-    assert (destination / "android/AndroidManifest.xml").is_file()
-    assert (destination / "scripts/build_android.py").is_file()
-    assert (destination / "web/guest.html").is_file()
-    assert (destination / "docs/assets/workspace.jpg").is_file()
-    assert json.loads((destination / "bundle.json").read_text())["kind"] == "source-worker"
+    assert json.loads((destination / "bundle.json").read_text(encoding="utf-8"))["kind"] == "source-worker"
+
     extension = "cmd" if rid == "win-x64" else "sh"
-    installer = (destination / f"install.{extension}").read_text()
-    assert LOCKS[rid] in installer and "requirements-web.lock" in installer
+    installer = (destination / f"install.{extension}").read_text(encoding="utf-8")
+    assert LOCKS[rid] in installer
+    assert "requirements-web.lock" not in installer
     assert "uv pip sync" in installer
-    assert "requirements-core.lock" in (destination / f"install-core.{extension}").read_text()
-    assert (destination / f"install-ai.{extension}").read_text() == installer
-    manifest = json.loads((destination / "bundle.json").read_text())
-    assert manifest["component_bytes"][".build"] > 0
-    assert "biliktv.server" in (destination / f"start.{extension}").read_text()
-    if rid == "win-x64":
-        assert "taskkill /T /F" in (destination / "start.cmd").read_text()
-    assert "Python 3.12" in (destination / "BUNDLE.md").read_text()
+    assert "requirements-core.lock" in (destination / f"install-core.{extension}").read_text(encoding="utf-8")
+    assert "biliktv.server" in (destination / f"start.{extension}").read_text(encoding="utf-8")
+    assert "taskkill" not in (destination / f"start.{extension}").read_text(encoding="utf-8")
 
 
 def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypatch):
     source = tmp_path / "source"
-    write(source, "pyproject.toml", '[project]\nversion = "0.5.0"\n')
-    archive = write(tmp_path, "BiliKTV-Studio-0.5.0-win-x64-source-worker.zip", "existing")
-    monkeypatch.setattr("scripts.build_studio.subprocess.run", lambda *_a, **_k: pytest.fail("Must refuse existing outputs before building"))
+    write(source, "pyproject.toml", '[project]\nversion = "0.9.1"\n')
+    archive = write(tmp_path, "BiliKTV-Studio-0.9.1-win-x64-source-worker.zip", "existing")
+    monkeypatch.setattr(
+        "scripts.build_studio.subprocess.run",
+        lambda *_a, **_k: pytest.fail("Must refuse existing outputs before building"),
+    )
     with pytest.raises(FileExistsError):
-        build("win-x64", tmp_path, source)
-    assert archive.read_text() == "existing"
+        build("win-x64", tmp_path, source, profile="source")
+    assert archive.read_text(encoding="utf-8") == "existing"
 
 
 def test_mac_samplerate_rejects_unverified_library(tmp_path, monkeypatch):
@@ -134,7 +161,7 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid, full_runti
 
     add_core_runtime(bundle, python, site, rid, full_runtime=full_runtime)
 
-    manifest = json.loads((bundle / "bundle.json").read_text())
+    manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
     assert manifest["kind"] == ("runtime-worker" if full_runtime else "core-worker")
     assert manifest["ai_dependencies_included"] is full_runtime
     assert manifest["dependency_lock"] == (LOCKS[rid] if full_runtime else "requirements-core.lock")
@@ -145,14 +172,15 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid, full_runti
     extension = "cmd" if rid == "win-x64" else "sh"
     assert not (bundle / f"install-core.{extension}").exists()
     if rid == "win-x64":
-        assert (bundle / "runtime/python/python.exe").read_text() == "WINDOWS_RUNTIME"
+        assert (bundle / "runtime/python/python.exe").read_text(encoding="utf-8") == "WINDOWS_RUNTIME"
         assert not (bundle / "runtime/python/Scripts").exists()
-        assert "runtime\\python\\python.exe" in (bundle / "start.cmd").read_text()
-        assert "runtime\\python\\pythonw.exe" in (bundle / "start.cmd").read_text()
-        assert ".venv" not in (bundle / "start.cmd").read_text()
+        start_text = (bundle / "start.cmd").read_text(encoding="utf-8")
+        assert "runtime\\python\\pythonw.exe" in start_text
+        assert "PYTHONNOUSERSITE=1" in start_text
+        assert ".venv" not in start_text
     else:
-        assert (bundle / "runtime/python/bin/python3.12").read_text() == "ARM64_RUNTIME"
-        assert "exec runtime/python/bin/python3.12 -m biliktv.server" in (bundle / "start.sh").read_text()
+        assert (bundle / "runtime/python/bin/python3.12").read_text(encoding="utf-8") == "ARM64_RUNTIME"
+        assert "runtime/python/bin/python3.12 -s -B -X utf8 -m biliktv.server" in (bundle / "start.sh").read_text(encoding="utf-8")
 
 
 def test_unknown_host_needs_explicit_target(monkeypatch):
@@ -161,20 +189,31 @@ def test_unknown_host_needs_explicit_target(monkeypatch):
     assert native_rid() is None
 
 
-@pytest.mark.parametrize("rid,system,platform_name,machine", [
-    ("win-x64", "Windows", "win32", "AMD64"),
-    ("linux-x64", "Linux", "linux", "x86_64"),
-    ("osx-arm64", "Darwin", "darwin", "arm64"),
-])
-def test_worker_and_web_locks_agree_for_target(rid, system, platform_name, machine):
+@pytest.mark.parametrize(
+    "rid,system,platform_name,machine",
+    [
+        ("win-x64", "Windows", "win32", "AMD64"),
+        ("linux-x64", "Linux", "linux", "x86_64"),
+        ("osx-arm64", "Darwin", "darwin", "arm64"),
+    ],
+)
+def test_worker_and_core_locks_are_clean_and_consistent(rid, system, platform_name, machine):
     root = Path(__file__).resolve().parents[1]
-    environment = default_environment() | {"sys_platform": platform_name, "platform_system": system,
-        "platform_machine": machine, "python_version": "3.12", "python_full_version": "3.12.0",
-        "os_name": "nt" if system == "Windows" else "posix", "implementation_version": "3.12.0",
-        "implementation_name": "cpython", "platform_python_implementation": "CPython", "extra": ""}
+    environment = default_environment() | {
+        "sys_platform": platform_name,
+        "platform_system": system,
+        "platform_machine": machine,
+        "python_version": "3.12",
+        "python_full_version": "3.12.0",
+        "os_name": "nt" if system == "Windows" else "posix",
+        "implementation_version": "3.12.0",
+        "implementation_name": "cpython",
+        "platform_python_implementation": "CPython",
+        "extra": "",
+    }
 
-    def pins(name):
-        result = {}
+    def pins(name: str) -> dict[str, str]:
+        result: dict[str, str] = {}
         for line in (root / name).read_text(encoding="utf-8").splitlines():
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
@@ -188,11 +227,10 @@ def test_worker_and_web_locks_agree_for_target(rid, system, platform_name, machi
             result[package] = pin
         return result
 
-    worker, web = pins(LOCKS[rid]), pins("requirements-web.lock")
-    shared = worker.keys() & web.keys()
-    assert shared
-    assert {name: worker[name] for name in shared} == {name: web[name] for name in shared}
+    worker = pins(LOCKS[rid])
     core = pins("requirements-core.lock")
     shared = core.keys() & worker.keys()
+    assert {"fastapi", "uvicorn", "pydantic", "av", "numpy", "soundfile"} <= shared
     assert {name: core[name] for name in shared} == {name: worker[name] for name in shared}
-    assert not {"torch", "onnxruntime", "onnxruntime-gpu", "openai-whisper", "audio-separator"} & core.keys()
+    assert not {"pytest", "httpx", "pefile"} & worker.keys()
+    assert not {"pytest", "httpx", "pefile", "torch", "onnxruntime", "onnxruntime-gpu", "openai-whisper"} & core.keys()

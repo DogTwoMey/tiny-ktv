@@ -3,8 +3,8 @@ import copy
 import numpy as np
 import pytest
 
-from biliktv.harmony import validate_analysis
-from biliktv.harmony_structure import acoustic_chords, chord_segments, make_bars, pitch_points
+from biliktv.harmony.analyzer import validate_analysis
+from biliktv.harmony.harmony_structure import acoustic_chords, chord_segments, make_bars, pitch_points
 
 
 def evidence_analysis():

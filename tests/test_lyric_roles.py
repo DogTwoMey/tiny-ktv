@@ -2,7 +2,7 @@
 import copy
 import re
 import pytest
-from biliktv.subtitles import cue_color, export_project, font_path, layout, preview_scene, replace_lyrics, save_project, shift_cues, subtitle_style, validate, write_ass
+from biliktv.lyrics.subtitles import cue_color, export_project, font_path, layout, replace_lyrics, save_project, shift_cues, subtitle_style, validate, write_ass
 
 
 def duet_project():
@@ -41,12 +41,6 @@ def test_export_places_duet_lines_apart_with_role_colors_and_ruby(tmp_path):
     assert "&HFFC878&" in content
     assert "&HC391FF&" in content
     assert len(set(re.findall(r"\\pos\([^,]+,([^)]+)\)", content))) >= 4
-    frame = preview_scene(project, 3, full_frame=True)
-    assert frame.size == (1280, 720)
-    from PIL import ImageChops, Image
-    background = Image.new("RGB", frame.size, "#17202d")
-    assert ImageChops.difference(frame.crop((0, male - 40, 1280, male + 70)), background.crop((0, male - 40, 1280, male + 70))).getbbox()
-    assert ImageChops.difference(frame.crop((0, female - 40, 1280, female + 70)), background.crop((0, female - 40, 1280, female + 70))).getbbox()
 
 
 def test_singer_and_duet_colors_validate_and_export(tmp_path):
@@ -74,7 +68,7 @@ def test_singer_and_duet_colors_validate_and_export(tmp_path):
 
 def test_font_family_is_selected_from_installed_catalog(monkeypatch):
     installed = font_path("zh")
-    monkeypatch.setattr("biliktv.subtitles.font_catalog", lambda: {"Test Family": installed})
+    monkeypatch.setattr("biliktv.lyrics.subtitles.font_catalog", lambda: {"Test Family": installed})
     assert font_path("zh", "Test Family") == installed
     with pytest.raises(ValueError, match="未安装"):
         font_path("zh", "Missing Family")
@@ -87,16 +81,16 @@ def test_font_family_is_selected_from_installed_catalog(monkeypatch):
 def test_alignment_keeps_selected_small_model(tmp_path, monkeypatch):
     import sys
     from types import SimpleNamespace
-    from biliktv import alignment
-    from biliktv.subtitles import save_project, load_project
+    from biliktv.lyrics import alignment
+    from biliktv.lyrics.subtitles import save_project, load_project
     project = duet_project()
     project["transcription_model"] = "small"
     request, target = tmp_path / "source.json", tmp_path / "aligned.json"
     save_project(request, project)
     requested = []
     monkeypatch.setitem(sys.modules, "stable_whisper", SimpleNamespace(__version__="test", load_model=lambda *args, **kwargs: object()))
-    monkeypatch.setattr("biliktv.transcribe.prepare_model", lambda name: (requested.append(name) or tmp_path / name, "digest"))
-    monkeypatch.setattr("biliktv.separate.select_device", lambda: (SimpleNamespace(type="cpu"), "test"))
+    monkeypatch.setattr("biliktv.lyrics.transcribe.prepare_model", lambda name: (requested.append(name) or tmp_path / name, "digest"))
+    monkeypatch.setattr("biliktv.media.separate.select_device", lambda: (SimpleNamespace(type="cpu"), "test"))
     monkeypatch.setattr(alignment, "align_with_retry", lambda *args: ([], 100))
     monkeypatch.setattr(alignment, "repair_trailing_outliers", lambda *args: ([], 0))
     monkeypatch.setattr(alignment, "apply_alignment", lambda data, segments: data)
@@ -116,7 +110,7 @@ def test_replacing_duet_reference_preserves_overlapping_singer_lanes():
 def test_real_backup_project_export_with_nested_audio_and_two_singer_colors(tmp_path):
     import av
     import numpy as np
-    from biliktv.runtime import Runner
+    from biliktv.core.config import Runner
     folder = tmp_path / "duet"
     (folder / "stems-new").mkdir(parents=True)
     runner = Runner()
@@ -133,7 +127,7 @@ def test_real_backup_project_export_with_nested_audio_and_two_singer_colors(tmp_
     assert np.count_nonzero((blue > red + 25) & (blue > green + 10)) > 5
     assert np.count_nonzero((red > green + 25) & (blue > green + 10)) > 5
     assert backup.exists() and not list(folder.glob(".subtitle-*.ass"))
-    from biliktv.studio import Studio
+    from biliktv.core.studio import Studio
     studio = Studio(tmp_path / "studio")
     try:
         job = studio.import_asset(backup)

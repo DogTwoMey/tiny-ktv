@@ -1,11 +1,11 @@
 import copy
 import pytest
-from biliktv.alignment import apply_alignment, reference_project
-from biliktv.one_play import TapTiming
+from biliktv.lyrics.alignment import apply_alignment, reference_project
+from biliktv.lyrics.timing import TapTiming
 
 
 def test_timing_quality_catches_gaps_and_missing_boundaries_despite_good_average():
-    from biliktv.alignment import timing_quality
+    from biliktv.lyrics.alignment import timing_quality
     words = [{"word": c, "start": i, "end": i + .4, "probability": .9} for i, c in enumerate("春风来")]
     assert not timing_quality(words)["uncertain"]
     words[-1].update(start=14, end=14.4, probability=.1)
@@ -21,7 +21,7 @@ def test_tail_repair_requires_local_acoustic_support(monkeypatch, retry_probabil
     import numpy as np
     import whisper
     from types import SimpleNamespace
-    from biliktv.alignment import repair_trailing_outliers
+    from biliktv.lyrics.alignment import repair_trailing_outliers
     words = [{"word": c, "start": a, "end": b, "probability": p}
              for c, a, b, p in [("春", 1, 1.4, .9), ("风", 1.4, 1.8, .9), ("来", 14, 14.4, .1)]]
     segments = [{"text": "春风来", "start": 1, "end": 14.4, "words": words}]
@@ -82,7 +82,7 @@ def test_trusted_master_retains_lower_confidence_acoustic_boundaries(trusted, pr
 
 
 def test_partial_alignment_preserves_lyrics_and_valid_anchors():
-    from biliktv.subtitles import cue_text, cue_warning, validate
+    from biliktv.lyrics.subtitles import cue_text, cue_warning, validate
     data = reference_project(project(), "晨光\n照着远方\n春风\n归来\n晨光")
     segments = [{"text": cue_text(c), "start": a, "end": b, "words": []}
                 for c, (a, b) in zip(data["cues"], [(0, 0), (3, 5), (5, 5), (8, 10), (15, 15)])]
@@ -96,7 +96,7 @@ def test_partial_alignment_preserves_lyrics_and_valid_anchors():
 
 @pytest.mark.parametrize("timings", [[(0, 0), (0, 0)], [(2, 4), (3, 5)], [(14, 20), (20, 20)]])
 def test_unusable_model_boundaries_produce_ordered_review_draft(timings):
-    from biliktv.subtitles import cue_text, validate
+    from biliktv.lyrics.subtitles import cue_text, validate
     data = reference_project(project(), "晨光\n春风")
     result = apply_alignment(data, [{"text": cue_text(c), "start": a, "end": b, "words": []}
                                     for c, (a, b) in zip(data["cues"], timings)])
@@ -108,7 +108,7 @@ def test_unusable_model_boundaries_produce_ordered_review_draft(timings):
 @pytest.mark.parametrize("retry_fails", [False, True])
 def test_alignment_retries_collapsed_pass_without_losing_lyrics(retry_fails):
     from types import SimpleNamespace
-    from biliktv.alignment import align_with_retry
+    from biliktv.lyrics.alignment import align_with_retry
     data = reference_project(project(), "晨光\n春风")
     calls = []
     def align(source, text, **options):
@@ -157,7 +157,7 @@ def test_one_play_rejects_backward_duplicate_and_incomplete_marks():
 
 def test_alignment_serializes_native_model_scalars(tmp_path):
     import numpy as np
-    from biliktv.subtitles import save_project, load_project
+    from biliktv.lyrics.subtitles import save_project, load_project
     data = reference_project(project(), "晨光")
     result = apply_alignment(data, [{"text": " 晨光", "start": np.float64(3), "end": np.float64(4),
         "words": [{"word": "晨光", "start": np.float64(3), "end": np.float64(4), "probability": np.float64(.1)}]}])
@@ -166,7 +166,7 @@ def test_alignment_serializes_native_model_scalars(tmp_path):
 
 
 def test_local_alignment_uses_singer_stem_and_leaves_other_lyrics_unchanged(tmp_path, monkeypatch):
-    from biliktv import alignment
+    from biliktv.lyrics import alignment
     data = reference_project(project(), "晨光\n春风\n归来")
     for cue, bounds in zip(data["cues"], [(1, 3), (5, 7), (10, 12)]):
         cue.update(start=bounds[0], end=bounds[1], role="male", reviewed=True)
@@ -199,7 +199,7 @@ def test_local_alignment_uses_singer_stem_and_leaves_other_lyrics_unchanged(tmp_
 def test_alignment_reclassifies_auto_singers_at_new_lyric_times(tmp_path, monkeypatch):
     import numpy as np
     import soundfile as sf
-    from biliktv import alignment
+    from biliktv.lyrics import alignment
     data = reference_project(project(), "晨光\n春风")
     data["duration"] = 10
     for cue, start in zip(data["cues"], (0, 2)):
@@ -228,7 +228,7 @@ def test_alignment_reclassifies_auto_singers_at_new_lyric_times(tmp_path, monkey
 
 
 def test_alignment_regions_split_around_untouched_lyrics_and_support_overlap():
-    from biliktv.alignment import alignment_regions
+    from biliktv.lyrics.alignment import alignment_regions
     data = reference_project(project(), "晨光\n春风\n归来")
     assert [region["indices"] for region in alignment_regions(data, [0, 2])] == [[0], [2]]
     data["cues"][0].update(role="male", start=1, end=4)
@@ -241,7 +241,7 @@ def test_alignment_regions_split_around_untouched_lyrics_and_support_overlap():
 
 
 def test_adjacent_auto_aligned_roles_share_one_gap_boundary():
-    from biliktv.alignment import alignment_regions
+    from biliktv.lyrics.alignment import alignment_regions
 
     data = reference_project(project(), "春风\n归来")
     data["cues"][0].update(start=2, end=4, role="duet")
@@ -253,8 +253,8 @@ def test_adjacent_auto_aligned_roles_share_one_gap_boundary():
 
 
 def test_adjacent_role_alignment_can_fill_both_regions_without_overlap(tmp_path, monkeypatch):
-    from biliktv import alignment
-    from biliktv.subtitles import validate
+    from biliktv.lyrics import alignment
+    from biliktv.lyrics.subtitles import validate
 
     data = reference_project(project(), "春风\n归来")
     data["cues"][0].update(start=2, end=4, role="duet")
@@ -281,8 +281,8 @@ def test_missing_lines_retry_between_reliable_anchors(monkeypatch, retry_fails):
     import sys
     import numpy as np
     from types import SimpleNamespace
-    from biliktv import alignment
-    from biliktv.subtitles import cue_text
+    from biliktv.lyrics import alignment
+    from biliktv.lyrics.subtitles import cue_text
 
     data = reference_project(project(), "晨光\n只说给你呢\n你可还记得\n归来")
     segments = [{"text": cue_text(cue), "start": start, "end": end, "words": []}
@@ -318,7 +318,7 @@ def test_missing_line_character_retry_keeps_collapsed_words_flagged(monkeypatch)
     import sys
     import numpy as np
     from types import SimpleNamespace
-    from biliktv import alignment
+    from biliktv.lyrics import alignment
 
     data = reference_project(project(), "晨光\n虎虎生威\n归来")
     segments = [{"text": text, "start": start, "end": end, "words": []}
@@ -348,7 +348,7 @@ def test_missing_line_retry_propagates_gpu_failure(monkeypatch):
     import sys
     import numpy as np
     from types import SimpleNamespace
-    from biliktv import alignment
+    from biliktv.lyrics import alignment
 
     data = reference_project(project(), "晨光")
     monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_audio=lambda _: np.zeros(15 * 16000)))
@@ -365,7 +365,7 @@ def test_trusted_retry_realigns_neighbor_that_clipped_the_missing_phrase(monkeyp
     import sys
     import numpy as np
     from types import SimpleNamespace
-    from biliktv import alignment
+    from biliktv.lyrics import alignment
 
     data = reference_project(project(), "晨光\n春风\n归来\n晚风")
     data["reference"] = {"text": "晨光\n春风\n归来\n晚风", "sources": [], "reviewed": True}
@@ -394,7 +394,7 @@ def test_trusted_retry_realigns_neighbor_that_clipped_the_missing_phrase(monkeyp
 @pytest.mark.parametrize("boundary", ["auto", "manual", "selected"])
 def test_full_trusted_retry_uses_context_across_automatic_role_boundaries(tmp_path, monkeypatch, boundary):
     from types import SimpleNamespace
-    from biliktv import alignment
+    from biliktv.lyrics import alignment
 
     data = reference_project(project(), "晨光\n春风\n归来")
     data["reference"] = {"text": "晨光\n春风\n归来", "sources": [], "reviewed": True}

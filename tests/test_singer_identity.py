@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from biliktv.singer_identity import analyze_identities, cue_events, load_library, match_embeddings, match_settings
+from biliktv.media.singer_identity import analyze_identities, cue_events, load_library, match_embeddings, match_settings
 
 
 def library(tmp_path):
@@ -62,7 +62,7 @@ def test_null_alignment_is_unannotated_but_other_nondictionary_values_are_reject
 
 
 def test_cli_uses_shared_model_cache_and_protects_the_selected_checkpoint(tmp_path, monkeypatch):
-    from biliktv import singer_identity
+    from biliktv.media import singer_identity
 
     manifest = library(tmp_path)
     model = tmp_path / "shared-model-cache/byol/model.ts"
@@ -156,7 +156,7 @@ def test_worker_invocation_records_fingerprints_and_detects_reference_mutation(t
 
 
 def test_scripted_worker_uses_44100_audio_and_does_not_retry_cuda_errors(tmp_path, monkeypatch):
-    from biliktv import singer_identity_worker as worker
+    from biliktv.media import singer_identity_worker as worker
 
     manifest = library(tmp_path)
     reference = load_library(manifest)

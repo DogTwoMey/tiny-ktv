@@ -1,14 +1,14 @@
 from types import SimpleNamespace
 import pytest
 import torch
-from biliktv.separate import select_device, verify_model_device
+from biliktv.media.separate import select_device, verify_model_device
 
 
 def test_selected_role_model_runs_both_stages_for_accompaniment(tmp_path, monkeypatch):
     import json
     import numpy as np
     import soundfile as sf
-    import biliktv.separate as worker
+    from biliktv.media import separate as worker
     source = tmp_path / "source.wav"
     sf.write(source, np.zeros((100, 2)), 44100, subtype="FLOAT")
     for name in (worker.VOCAL_MODEL, worker.GENDER_MODEL):

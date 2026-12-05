@@ -4,7 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from biliktv import credentials, lyrics_api, runtime
+from biliktv.media import credentials
+from biliktv.lyrics import lyrics_api
+from biliktv.core import config as runtime
 
 
 class MemoryKeyring:

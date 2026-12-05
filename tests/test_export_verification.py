@@ -4,7 +4,7 @@ import zipfile
 import numpy as np
 import soundfile as sf
 
-from biliktv.runtime import Runner
+from biliktv.core.config import Runner
 from scripts.verify_exports import verify_exports
 
 

@@ -2,32 +2,46 @@ import type { Asset, Job } from "./types";
 import type { WorkspaceRoute } from "./workspace";
 
 export function jobTitle(job: Job, assets: Asset[]) {
-  return job.operation === "import" ? assets.find(asset => asset.id === job.asset_id)?.title || "工程包导入" : job.title || "新建创作任务";
+  return job.operation === "import"
+    ? assets.find((asset) => asset.id === job.asset_id)?.title || "工程包导入"
+    : job.title || "歌曲处理任务";
 }
 
 export function jobDestination(job: Job, assets: Asset[]): { label: string; route: WorkspaceRoute } | undefined {
-  const source = assets.find(asset => asset.id === (job.project_id || job.source_asset_id || job.asset_id)) || assets.find(asset => asset.id === job.asset_id);
+  const source =
+    assets.find((asset) => asset.id === (job.project_id || job.source_asset_id || job.asset_id)) ||
+    assets.find((asset) => asset.id === job.asset_id);
   if (!source) return undefined;
+  const project = projectAsset(source, assets);
   const operation = job.operation || "";
-  if (operation.startsWith("harmony")) return { label: "查看和声", route: { page: "harmony", assetId: source.id } };
-  if (source.kind === "project") {
-    if (operation.startsWith("practice_")) return { label: "继续练习", route: { page: "library", assetId: source.id, tab: "practice" } };
-    if (["produce", "preview_mix", "separate", "stem", "export"].includes(operation)) return { label: "继续混音", route: { page: "library", assetId: source.id, tab: "mix" } };
-    return { label: "查看歌词", route: { page: "library", assetId: source.id, tab: "lyrics" } };
+  if (operation.startsWith("harmony") || operation.startsWith("practice_")) {
+    return { label: "打开练唱与和弦", route: { page: "studio", assetId: project.id, tab: "practice" } };
   }
-  return { label: source.kind === "bundle" ? "返回曲库" : "查看作品", route: { page: "library", assetId: source.id } };
+  if (["produce", "export"].includes(operation)) {
+    return { label: "查看导出结果", route: { page: "studio", assetId: project.id, tab: "export" } };
+  }
+  if (["preview_mix", "separate", "stem"].includes(operation)) {
+    return { label: "打开音轨混音", route: { page: "studio", assetId: project.id, tab: "mix" } };
+  }
+  if (project.kind === "project") {
+    return { label: "进入工作台", route: { page: "studio", assetId: project.id, tab: "lyrics" } };
+  }
+  return { label: "返回曲库", route: { page: "library" } };
 }
 
-// Find the running task that currently locks edits to this project.
 export function activeEditorJob(jobs: Job[], assetId: string): Job | undefined {
-  return jobs.find(job => (job.project_id || job.source_asset_id || job.asset_id) === assetId && (job.status === "queued" || job.status === "running"));
+  return jobs.find(
+    (job) =>
+      (job.project_id || job.source_asset_id || job.asset_id) === assetId &&
+      (job.status === "queued" || job.status === "running"),
+  );
 }
 
 export function projectAsset(asset: Asset, assets: Asset[]): Asset {
   const seen = new Set<string>();
   while (asset.kind !== "project" && !seen.has(asset.id)) {
     seen.add(asset.id);
-    const source = assets.find(item => item.id === (asset.project_id || asset.source_asset_id));
+    const source = assets.find((item) => item.id === (asset.project_id || asset.source_asset_id));
     if (!source) break;
     asset = source;
   }
@@ -35,30 +49,35 @@ export function projectAsset(asset: Asset, assets: Asset[]): Asset {
 }
 
 export function libraryProjects(assets: Asset[]): Asset[] {
-  return assets.filter(asset => projectAsset(asset, assets).id === asset.id);
+  return assets.filter((asset) => projectAsset(asset, assets).id === asset.id);
+}
+
+export function projectExports(projectId: string, assets: Asset[]): Asset[] {
+  return assets.filter((item) => item.id !== projectId && projectAsset(item, assets).id === projectId);
 }
 
 export function processingJobs(jobs: Job[]): Job[] {
-  return jobs.filter(job => ["queued", "running"].includes(job.status) && ["generate", "lyrics", "align", "singers", "separate", "stem", "produce", "preview_mix", "export", "workspace"].includes(job.operation || ""));
+  return jobs.filter((job) => job.status === "queued" || job.status === "running");
 }
 
-// Keep every cancellable job visible alongside the newest completed history.
 export function visibleJobs(jobs: Job[]): Job[] {
-  const active = (job: Job) =>
-    job.status === "queued" || job.status === "running";
+  const active = (job: Job) => job.status === "queued" || job.status === "running";
   const seen = new Set<string>();
-  const history = jobs.filter((job) => !active(job)).filter((job) => {
-    if (job.retryable && ["failed", "cancelled"].includes(job.status)) return false;
-    if (!job.asset_id) return true;
-    const key = `${job.asset_id}:${job.operation || ""}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  }).slice(0, 12).map((job) => job.status === "review"
-    ? { ...job, status: "completed" as const, stage: "工程已就绪" } : job);
+  const history = jobs
+    .filter((job) => !active(job))
+    .filter((job) => {
+      if (job.retryable && ["failed", "cancelled"].includes(job.status)) return false;
+      if (!job.asset_id) return true;
+      const key = `${job.asset_id}:${job.operation || ""}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 12)
+    .map((job) => (job.status === "review" ? { ...job, status: "completed" as const, stage: "工程已就绪" } : job));
   return [
     ...jobs.filter(active),
-    ...jobs.filter(job => job.retryable && ["failed", "cancelled"].includes(job.status)),
+    ...jobs.filter((job) => job.retryable && ["failed", "cancelled"].includes(job.status)),
     ...history,
   ];
 }

@@ -5,7 +5,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from biliktv import casting
+from biliktv.room import casting
 
 
 ADDRESS = '192.168.1.23'

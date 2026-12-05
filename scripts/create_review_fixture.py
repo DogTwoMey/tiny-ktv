@@ -6,9 +6,9 @@ import struct
 import wave
 from pathlib import Path
 
-from biliktv.runtime import Runner
-from biliktv.sources import LocalSource
-from biliktv.subtitles import save_project
+from biliktv.core.config import Runner
+from biliktv.media.sources import LocalSource
+from biliktv.lyrics.subtitles import save_project
 
 
 def create_fixture(folder):

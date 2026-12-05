@@ -1,4 +1,4 @@
-from biliktv.sources import BilibiliSource, lyric_query
+from biliktv.media.sources import BilibiliSource, lyric_query
 
 
 def test_lyric_query_prefers_description_and_falls_back_to_video_title():

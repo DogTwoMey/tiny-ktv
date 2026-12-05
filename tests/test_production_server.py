@@ -11,9 +11,9 @@ import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
-from biliktv.runtime import Runner
+from biliktv.core.config import Runner
 from biliktv.server import create_app
-from biliktv.subtitles import save_project
+from biliktv.lyrics.subtitles import save_project
 
 TOKEN = "production-http-test-token-" + "a" * 24
 
@@ -69,11 +69,11 @@ def test_scoped_output_clock_media_rebinding_and_revocation(studio_client, monke
     endpoint = "/api/output/" + ticket
     initial = client.get(endpoint + "/state", headers=anonymous).json()
     with monkeypatch.context() as patch:
-        patch.setattr("biliktv.output.time.time", lambda: initial["updated_at"] + .5)
+        patch.setattr("biliktv.room.output.time.time", lambda: initial["updated_at"] + .5)
         state = client.get(endpoint + "/state", headers=anonymous).json()
         assert state["time"] == pytest.approx(.8)
         assert state["playing"] and not state["stale"]
-        patch.setattr("biliktv.output.time.time", lambda: initial["updated_at"] + 11)
+        patch.setattr("biliktv.room.output.time.time", lambda: initial["updated_at"] + 11)
         state = client.get(endpoint + "/state", headers=anonymous).json()
         assert state["time"] == 2 and state["stale"] and not state["playing"]
     assert not {"path", "audio", "video", "stems", "revision"} & state["project"].keys()
@@ -240,7 +240,7 @@ def test_edit_layer_bookmarks_bundle_and_export_revision(studio_client):
 
 def test_guest_tasks_and_prerender_are_scoped_cached_and_revocable(studio_client):
     client, studio, identifier, folder = studio_client
-    from biliktv.party import PartyQueue
+    from biliktv.room.party import PartyQueue
     party = PartyQueue(studio)
     session, token = party.create_session()
     guest = {'Authorization': '', 'X-Guest-Token': token, 'X-Guest-ID': 'guest-prerender-client-00000001'}
