@@ -18,6 +18,11 @@ router = APIRouter()
 
 
 # region Worker & runtime system
+@router.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
 @router.get("/worker-proof")
 def worker_proof(request: Request, challenge: str = "", ctx: AppContext = Depends(get_ctx)):
     if (

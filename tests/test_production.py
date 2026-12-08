@@ -94,13 +94,14 @@ def test_cancellation_and_missing_rubberband_publish_nothing(tmp_path, monkeypat
 
 def test_separator_preserves_float_writing_and_records_quality_configuration(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    import audio_separator.separator
+    pytest.importorskip("torch")
+    sep_mod = pytest.importorskip("audio_separator.separator")
     from biliktv.media.separate import create_separator
     captured = {}
     def factory(**kwargs):
         captured.update(kwargs)
         return SimpleNamespace(check_ffmpeg_installed=lambda: None)
-    monkeypatch.setattr(audio_separator.separator, "Separator", factory)
+    monkeypatch.setattr(sep_mod, "Separator", factory)
     create_separator(tmp_path, tmp_path, SimpleNamespace(type="cpu"), "quality")
     assert captured["use_soundfile"] is True
     assert captured["mdx_params"]["enable_denoise"] is True

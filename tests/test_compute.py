@@ -1,7 +1,8 @@
 from types import SimpleNamespace
 import pytest
-import torch
 from biliktv.media.separate import select_device, verify_model_device
+
+torch = pytest.importorskip("torch")
 
 
 def test_selected_role_model_runs_both_stages_for_accompaniment(tmp_path, monkeypatch):

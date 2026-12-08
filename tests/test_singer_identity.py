@@ -156,6 +156,7 @@ def test_worker_invocation_records_fingerprints_and_detects_reference_mutation(t
 
 
 def test_scripted_worker_uses_44100_audio_and_does_not_retry_cuda_errors(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
     from biliktv.media import singer_identity_worker as worker
 
     manifest = library(tmp_path)
@@ -190,6 +191,7 @@ def test_scripted_worker_uses_44100_audio_and_does_not_retry_cuda_errors(tmp_pat
 
 
 def test_worker_supports_3dspeaker_fusion_encoder(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
     from biliktv.media import singer_identity_worker as worker
 
     manifest = library(tmp_path)

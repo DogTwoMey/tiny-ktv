@@ -153,7 +153,8 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
                 ctx.party.guest(request.headers.get("x-guest-token", ""), request.headers.get("x-guest-id", ""))
             except PermissionError as error:
                 return JSONResponse({"detail": str(error)}, status_code=401)
-        if path.startswith("/api/") and not path.startswith("/api/cast/media/") and not output_read and not guest_route:
+        health_read = request.method in ("GET", "HEAD") and path == "/api/health"
+        if path.startswith("/api/") and not health_read and not path.startswith("/api/cast/media/") and not output_read and not guest_route:
             supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
             query_token_ok = request.method in ("GET", "HEAD") and (
                 path == "/api/events"

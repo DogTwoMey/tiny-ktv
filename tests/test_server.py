@@ -20,6 +20,7 @@ def client(tmp_path):
 
 
 def test_auth_origin_host_and_settings_roundtrip(client):
+    assert client.get("/api/health", headers={"Authorization": ""}).json() == {"status": "ok"}
     assert client.get("/api/state", headers={"Authorization": ""}).status_code == 401
     assert client.get("/api/state", headers={"Host": "evil.example"}).status_code == 403
     assert client.post("/api/jobs", json={}, headers={"Origin": "https://evil.example"}).status_code == 403

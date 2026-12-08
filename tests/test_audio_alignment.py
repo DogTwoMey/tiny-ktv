@@ -36,9 +36,9 @@ def test_timing_quality_catches_gaps_and_missing_boundaries_despite_good_average
 @pytest.mark.parametrize("retry_probability,repairs", [(.95, 1), (.2, 0)])
 def test_tail_repair_requires_local_acoustic_support(monkeypatch, retry_probability, repairs):
     import numpy as np
-    import whisper
     from types import SimpleNamespace
     from biliktv.lyrics.alignment import repair_trailing_outliers
+    whisper = pytest.importorskip("whisper")
     words = [{"word": c, "start": a, "end": b, "probability": p}
              for c, a, b, p in [("春", 1, 1.4, .9), ("风", 1.4, 1.8, .9), ("来", 14, 14.4, .1)]]
     segments = [{"text": "春风来", "start": 1, "end": 14.4, "words": words}]
