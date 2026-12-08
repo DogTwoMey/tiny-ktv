@@ -1,11 +1,6 @@
-"""Settings, model preparation, account QR login, online lyrics config, and maintenance endpoints."""
-import base64
+"""Settings, model preparation, media source provider auth, online lyrics config, and maintenance endpoints."""
 import hmac
-import io
 from shutil import which
-import time
-from urllib.parse import urlsplit
-import uuid
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -22,6 +17,7 @@ from .schemas import CleanupInput, LyricsConfigInput, SearchInput
 router = APIRouter()
 
 
+# region Worker & runtime system
 @router.get("/worker-proof")
 def worker_proof(request: Request, challenge: str = "", ctx: AppContext = Depends(get_ctx)):
     if (
@@ -76,8 +72,10 @@ def cleanup(value: CleanupInput, ctx: AppContext = Depends(get_ctx)):
 @router.post("/api/maintenance/restore/{identifier}")
 def restore_cleanup(identifier: str, ctx: AppContext = Depends(get_ctx)):
     return restore_files(ctx.studio, identifier)
+# endregion
 
 
+# region Models & capabilities
 @router.get("/api/capabilities")
 def capabilities(ctx: AppContext = Depends(get_ctx)):
     dependencies = ctx.studio.ai_dependencies()
@@ -89,6 +87,7 @@ def capabilities(ctx: AppContext = Depends(get_ctx)):
     return {
         **snapshot,
         "operations": operation_status(snapshot["models"], dependencies, media_ready),
+        "sources": ctx.sources.descriptors(),
         "compute_policy": "gpu_first",
         "packaged": runtime_config.PACKAGED,
         "dependencies": dependencies,
@@ -122,78 +121,68 @@ def font_file(family: str):
     if path is None:
         raise KeyError(family)
     return FileResponse(path)
+# endregion
+
+
+# region Source provider authentication & online lyrics
+@router.get("/api/providers")
+def list_providers(ctx: AppContext = Depends(get_ctx)):
+    return {"providers": ctx.sources.descriptors()}
+
+
+@router.get("/api/providers/{provider_id}/account")
+def provider_account_status(provider_id: str, ctx: AppContext = Depends(get_ctx)):
+    return ctx.sources.account_status(provider_id)
+
+
+@router.post("/api/providers/{provider_id}/account/qr")
+def provider_account_qr(provider_id: str, ctx: AppContext = Depends(get_ctx)):
+    return ctx.sources.start_login(provider_id)
+
+
+@router.get("/api/providers/{provider_id}/account/qr/{identifier}")
+def provider_account_poll(provider_id: str, identifier: str, ctx: AppContext = Depends(get_ctx)):
+    return ctx.sources.poll_login(identifier, provider_id)
+
+
+@router.delete("/api/providers/{provider_id}/account")
+def provider_logout(provider_id: str, ctx: AppContext = Depends(get_ctx)):
+    return ctx.sources.logout(provider_id)
 
 
 @router.get("/api/account")
-def account_status(ctx: AppContext = Depends(get_ctx)):
-    return ctx.account.call("session")
+def account_status(provider: str | None = None, ctx: AppContext = Depends(get_ctx)):
+    return ctx.sources.account_status(provider)
 
 
 @router.post("/api/account/qr")
-def account_qr(ctx: AppContext = Depends(get_ctx)):
-    import qrcode
-
-    with ctx.qr_lock:
-        result = ctx.account.call("login")
-        ctx.qr_id = uuid.uuid4().hex
-        ctx.qr_created = time.monotonic()
-        buffer = io.BytesIO()
-        qrcode.make(result["qr"]).save(buffer, format="PNG")
-        return {
-            "id": ctx.qr_id,
-            "image": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii"),
-        }
+def account_qr(provider: str | None = None, ctx: AppContext = Depends(get_ctx)):
+    return ctx.sources.start_login(provider)
 
 
 @router.get("/api/account/qr/{identifier}")
-def account_poll(identifier: str, ctx: AppContext = Depends(get_ctx)):
-    with ctx.qr_lock:
-        if identifier != ctx.qr_id or time.monotonic() - ctx.qr_created > 180:
-            return {"authenticated": False, "code": 86038}
-        return ctx.account.call("poll")
+def account_poll(identifier: str, provider: str | None = None, ctx: AppContext = Depends(get_ctx)):
+    return ctx.sources.poll_login(identifier, provider)
 
 
 @router.delete("/api/account")
-def logout(ctx: AppContext = Depends(get_ctx)):
-    with ctx.qr_lock:
-        ctx.qr_id = None
-        return ctx.account.call("logout")
-
-
-def _redacted_lyrics_config() -> dict:
-    config = lyrics_api.load_config()
-    for provider in config["providers"].values():
-        provider["configured"] = bool(provider.get("api-token"))
-        provider["api-token"] = ""
-    return config
+def logout(provider: str | None = None, ctx: AppContext = Depends(get_ctx)):
+    return ctx.sources.logout(provider)
 
 
 @router.get("/api/lyrics/config")
 def get_lyrics_config():
-    return _redacted_lyrics_config()
+    return lyrics_api.redacted_config()
 
 
 @router.put("/api/lyrics/config")
 def save_lyrics_config(value: LyricsConfigInput, ctx: AppContext = Depends(get_ctx)):
-    current = lyrics_api.load_config()
-    current.update(provider=value.provider, search_provider=value.search_provider)
-    for name, patch in value.providers.items():
-        target = current["providers"][name]
-        if patch.endpoint and urlsplit(patch.endpoint).netloc != urlsplit(target["endpoint"]).netloc:
-            target["api-token"] = ""
-        if patch.model:
-            target["model"] = patch.model
-        if patch.endpoint:
-            target["endpoint"] = patch.endpoint
-        if patch.api_token:
-            target["api-token"] = patch.api_token
-        if patch.clear_token:
-            target["api-token"] = ""
-    lyrics_api.save_config(current)
+    saved = lyrics_api.update_config(value.provider, value.search_provider, value.providers)
     ctx.events.publish("state")
-    return _redacted_lyrics_config()
+    return saved
 
 
 @router.post("/api/lyrics/search")
 def search_lyrics(value: SearchInput):
     return lyrics_api.search_reference(lyrics_api.load_config(), value.song, value.artist, version=value.version)
+# endregion

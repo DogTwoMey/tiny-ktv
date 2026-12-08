@@ -16,7 +16,8 @@ def main():
     import onnxruntime as ort
     import onnx
     import soundfile as sf
-    from biliktv.core.config import Bridge, ffmpeg_path
+    from biliktv.core.config import ffmpeg_path
+    from biliktv.media.downkyi import Bridge, bridge_available
 
     for name in ("fastapi", "uvicorn", "av", "librosa", "diffq", "audio_separator.separator",
                  "whisper", "stable_whisper", "transformers", "pykakasi", "keyring"):
@@ -42,11 +43,12 @@ def main():
         audio = Path(temporary) / "audio.wav"
         sf.write(audio, np.zeros(8000, dtype=np.float32), 8000)
         subprocess.run([ffmpeg_path(), "-v", "error", "-i", str(audio), "-f", "null", "-"], check=True)
-    bridge = Bridge()
-    try:
-        assert bridge.call("ping")["ready"] is True
-    finally:
-        bridge.close()
+    if bridge_available(ROOT):
+        bridge = Bridge(ROOT)
+        try:
+            assert bridge.call("ping")["ready"] is True
+        finally:
+            bridge.close()
     assert not (ROOT / ".models").exists()
     result = {"ok": True, "device": device, "torch": torch.__version__, "torchaudio": torchaudio.__version__,
               "onnxruntime": ort.__version__, "models_included": False}

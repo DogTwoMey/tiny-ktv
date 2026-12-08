@@ -1,17 +1,31 @@
-"""Singer labels from retained gender stems and editable project metadata."""
+"""Singer labels from retained gender stems, neural timbre clustering, and editable project metadata."""
 import numpy as np
 import soundfile as sf
 
-from biliktv.media.singers import identify_singers
 from biliktv.lyrics.subtitles import validate, write_ass
+from biliktv.media.singers import identify_singers
+from biliktv.media.timbre import cluster_embeddings, unit_vector
 
 
 def _project(count):
-    return {"version": 1, "title": "角色识别", "language": "zh", "duration": count * 2.5,
-            "key": 0, "video": "video.mp4", "audio": "audio.wav",
-            "cues": [{"start": i * 2.5, "end": (i + 1) * 2.5,
-                      "tokens": [{"text": f"歌词{i}", "ruby": ""}], "reviewed": False}
-                     for i in range(count)]}
+    return {
+        "version": 1,
+        "title": "角色识别",
+        "language": "zh",
+        "duration": count * 2.5,
+        "key": 0,
+        "video": "video.mp4",
+        "audio": "audio.wav",
+        "cues": [
+            {
+                "start": i * 2.5,
+                "end": (i + 1) * 2.5,
+                "tokens": [{"text": f"歌词{i}", "ruby": ""}],
+                "reviewed": False,
+            }
+            for i in range(count)
+        ],
+    }
 
 
 def _tone(rate, frequencies):
@@ -55,12 +69,69 @@ def test_experimental_voices_and_uncertain_lines(tmp_path):
     male_path, female_path = tmp_path / "male.wav", tmp_path / "female.wav"
     sf.write(male_path, male, rate)
     sf.write(female_path, female, rate)
-    result = identify_singers(_project(5), male_path, female_path, "voices")
-    assert result["cues"][0]["singer_id"] == result["cues"][2]["singer_id"]
-    assert result["cues"][1]["singer_id"] == result["cues"][3]["singer_id"]
-    assert result["cues"][0]["singer_id"] != result["cues"][1]["singer_id"]
-    assert result["cues"][4]["role"] == "lead"
-    assert "singer_id" not in result["cues"][4]
+    for encoder in ("spectral", "auto"):
+        result = identify_singers(_project(5), male_path, female_path, "voices", encoder=encoder)
+        assert result["cues"][0]["singer_id"] == result["cues"][2]["singer_id"]
+        assert result["cues"][1]["singer_id"] == result["cues"][3]["singer_id"]
+        assert result["cues"][0]["singer_id"] != result["cues"][1]["singer_id"]
+        assert result["cues"][4]["role"] == "lead"
+        assert "singer_id" not in result["cues"][4]
+        validate(result)
+
+
+def test_upgma_clustering_supports_up_to_eight_singers_and_guards_solo_excursions():
+    rng = np.random.default_rng(42)
+    bases = [unit_vector(rng.normal(size=64)) for _ in range(6)]
+    items = []
+    idx = 0
+    for singer, base in enumerate(bases):
+        # 3 lines in verse 1 + 1 isolated return line in verse 2
+        for _ in range(3):
+            items.append((idx, unit_vector(base + 0.25 * unit_vector(rng.normal(size=64)))))
+            idx += 1
+    for singer, base in reversed(list(enumerate(bases))):
+        items.append((idx, unit_vector(base + 0.75 * unit_vector(rng.normal(size=64)))))
+        idx += 1
+
+    groups = cluster_embeddings(items, distance_threshold=0.47, max_singers=8)
+    assert len(groups) == 6
+    assigned = {line_idx: cluster_no for cluster_no, members in enumerate(groups) for line_idx, _ in members}
+    for singer in range(6):
+        v1 = {assigned[singer * 3 + k] for k in range(3)}
+        v2 = assigned[18 + (5 - singer)]
+        assert len(v1) == 1 and v2 in v1
+
+    # Single-singer guard: 20 main-style lines + 2 moderately shifted high-register lines stay 1 singer
+    solo_base = unit_vector(np.eye(1, 32, 0).ravel())
+    shifted = unit_vector(0.45 * solo_base + np.sqrt(1 - 0.45 ** 2) * np.eye(1, 32, 1).ravel())
+    solo_items = [(i, solo_base) for i in range(20)] + [(20, shifted), (21, shifted)]
+    solo_groups = cluster_embeddings(solo_items, distance_threshold=0.47, max_singers=8)
+    assert len(solo_groups) == 1
+    assert len(solo_groups[0]) == 22
+
+
+def test_vocals_stem_preferred_when_opposite_gender_bleed_is_low(tmp_path, monkeypatch):
+    from biliktv.media import singers
+
+    rate = 16000
+    a = _tone(rate, (220, 440))
+    male_path, female_path, vocals_path = tmp_path / "male.wav", tmp_path / "female.wav", tmp_path / "vocals.wav"
+    sf.write(male_path, np.zeros_like(a).repeat(2), rate)
+    sf.write(female_path, np.concatenate([a, a]), rate)
+    sf.write(vocals_path, np.concatenate([a * 1.5, a * 1.5]), rate)
+
+    seen_peaks = []
+
+    def fake_extract(samples, sample_rate, encoder, **_kwargs):
+        seen_peaks.append(round(float(np.max(np.abs(samples))), 3))
+        return np.array([1.0, 0.0, 0.0])
+
+    monkeypatch.setattr(singers, "available_encoder", lambda _enc: "3dspeaker-fusion")
+    monkeypatch.setattr(singers, "extract_timbre_embedding", fake_extract)
+    result = identify_singers(_project(2), male_path, female_path, "voices", vocals_path=vocals_path)
+    assert result["singer_analysis"]["identity_method"] == "3dspeaker-fusion-upgma"
+    assert [cue["singer_id"] for cue in result["cues"]] == ["female-1", "female-1"]
+    assert all(peak > 0.16 for peak in seen_peaks)
     validate(result)
 
 
@@ -70,8 +141,12 @@ def test_estimated_lyrics_do_not_create_voice_identities(tmp_path):
     sf.write(male_path, np.concatenate([_tone(rate, (220, 440)), _tone(rate, (650, 1300))]), rate)
     sf.write(female_path, np.zeros(rate * 5), rate)
     project = _project(2)
-    project["cues"][1].update(role="male", role_source="auto", singer_id="male-2",
-                              alignment={"estimated": True, "uncertain": True, "probability": 0})
+    project["cues"][1].update(
+        role="male",
+        role_source="auto",
+        singer_id="male-2",
+        alignment={"estimated": True, "uncertain": True, "probability": 0},
+    )
     result = identify_singers(project, male_path, female_path, "voices")
     assert result["cues"][0]["role"] == "male"
     assert result["cues"][1]["role"] == "male"
@@ -90,8 +165,10 @@ def test_reanalysis_updates_stale_auto_roles_and_marks_shared_vocals_as_duet(tmp
     project = _project(3)
     project["cues"][0].update(role="female", role_source="auto", singer_id="female-1")
     project["cues"][1].update(role="male", role_source="auto", singer_id="male-1")
-    project["singers"] = {"male-1": {"display_name": "阿明", "color": "#12AB34"},
-                          "female-1": {"display_name": "阿兰", "color": "#ABCDEF"}}
+    project["singers"] = {
+        "male-1": {"display_name": "阿明", "color": "#12AB34"},
+        "female-1": {"display_name": "阿兰", "color": "#ABCDEF"},
+    }
     result = identify_singers(project, male_path, female_path)
     assert [cue["role"] for cue in result["cues"]] == ["male", "duet", "female"]
     assert [cue.get("singer_id") for cue in result["cues"]] == ["male-1", None, "female-1"]

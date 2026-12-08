@@ -1,22 +1,23 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Chip, CircularProgress, Stack, Tab, Tabs, Typography } from "@mui/material";
 import {
   ArrowBackRounded,
   CheckCircleOutlineRounded,
+  FileDownloadOutlined,
   GraphicEqRounded,
-  MicExternalOnRounded,
   MicRounded,
-  MovieCreationOutlined,
+  QueueMusicRounded,
   SubtitlesOutlined,
 } from "@mui/icons-material";
 import { api } from "../../api";
 import type { Preflight } from "../../capabilities";
+import { projectExports } from "../../jobs";
 import type { Asset, Job, Project, Settings, StudioCapabilities } from "../../types";
 import type { EditActions, StudioTab, WorkspaceTask } from "../../workspace";
-import ExportWorkbench from "./ExportWorkbench";
+import ExportDialog from "./ExportDialog";
+import HarmonyPanel from "./HarmonyPanel";
 import LyricsWorkbench from "./LyricsWorkbench";
 import MixWorkbench from "./MixWorkbench";
-import PracticeHarmonyWorkbench from "./PracticeHarmonyWorkbench";
 
 interface Props {
   asset: Asset;
@@ -63,10 +64,24 @@ export default function SongStudio({
   const [project, setProject] = useState<Project>();
   const [error, setError] = useState("");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "dirty" | "error">("saved");
+  const [exportOpen, setExportOpen] = useState(initialTask === "output");
   const loadSeq = useRef(0);
   const seenCompletedJobRef = useRef<string | undefined>(undefined);
   const saveStatusRef = useRef(saveStatus);
+  const localActionsRef = useRef<EditActions | undefined>(undefined);
   saveStatusRef.current = saveStatus;
+
+  const registerActions = useCallback(
+    (actions: EditActions) => {
+      localActionsRef.current = actions;
+      onActions?.(actions);
+    },
+    [onActions],
+  );
+
+  useEffect(() => {
+    if (initialTask === "output") setExportOpen(true);
+  }, [initialTask, asset.id]);
 
   const loadProject = async () => {
     const seq = ++loadSeq.current;
@@ -122,12 +137,20 @@ export default function SongStudio({
         ) : (
           <div className="loading">
             <CircularProgress />
-            <Typography color="text.secondary">正在打开「{asset.title}」制作工作台…</Typography>
+            <Typography color="text.secondary">正在打开「{asset.title}」…</Typography>
           </div>
         )}
       </Stack>
     );
   }
+
+  const activeExportJob = jobs.find(
+    (j) =>
+      (j.project_id || j.source_asset_id || j.asset_id) === asset.id &&
+      ["produce", "export"].includes(j.operation || "") &&
+      (j.status === "queued" || j.status === "running"),
+  );
+  const exportCount = projectExports(asset.id, assets).length;
 
   return (
     <div className="song-studio page-enter">
@@ -141,7 +164,7 @@ export default function SongStudio({
               <Typography variant="h5" noWrap title={project.title || asset.title}>
                 {project.title || asset.title}
               </Typography>
-              <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 0.25 }}>
+              <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 0.25, flexWrap: "wrap" }}>
                 <Chip
                   size="small"
                   icon={<CheckCircleOutlineRounded />}
@@ -152,14 +175,24 @@ export default function SongStudio({
                 <Typography variant="caption" color="text.secondary">
                   {project.cues.length} 句歌词 ·{" "}
                   {project.stems && (project.stems.instrumental || project.stems.vocals) ? "已分离伴奏" : "原声媒体"}
+                  {project.harmony?.analysis?.segments?.length ? " · 含和弦谱" : ""}
                 </Typography>
               </Stack>
             </div>
           </Stack>
 
-          <Button variant="contained" startIcon={<MicRounded />} onClick={() => onSing(asset)}>
-            去欢唱房开唱
-          </Button>
+          <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexShrink: 0 }}>
+            <Button
+              variant="outlined"
+              startIcon={activeExportJob ? <CircularProgress size={16} /> : <FileDownloadOutlined />}
+              onClick={() => setExportOpen(true)}
+            >
+              {activeExportJob ? "正在导出…" : exportCount > 0 ? `导出 (${exportCount})` : "导出"}
+            </Button>
+            <Button variant="contained" startIcon={<MicRounded />} onClick={() => onSing(asset)}>
+              去欢唱
+            </Button>
+          </Stack>
         </div>
 
         <Tabs
@@ -169,10 +202,9 @@ export default function SongStudio({
           scrollButtons="auto"
           className="studio-tabs"
         >
-          <Tab value="mix" icon={<GraphicEqRounded fontSize="small" />} iconPosition="start" label="1. 音轨与混音" />
-          <Tab value="lyrics" icon={<SubtitlesOutlined fontSize="small" />} iconPosition="start" label="2. 歌词与时间轴" />
-          <Tab value="practice" icon={<MicExternalOnRounded fontSize="small" />} iconPosition="start" label="3. 练唱与和弦" />
-          <Tab value="export" icon={<MovieCreationOutlined fontSize="small" />} iconPosition="start" label="4. 导出与成片" />
+          <Tab value="mix" icon={<GraphicEqRounded fontSize="small" />} iconPosition="start" label="伴奏与混音" />
+          <Tab value="lyrics" icon={<SubtitlesOutlined fontSize="small" />} iconPosition="start" label="歌词与打轴" />
+          <Tab value="harmony" icon={<QueueMusicRounded fontSize="small" />} iconPosition="start" label="和弦谱面" />
         </Tabs>
       </header>
 
@@ -186,7 +218,7 @@ export default function SongStudio({
             onProjectChange={setProject}
             onSaveStatus={setSaveStatus}
             onDirty={onDirty}
-            onActions={onActions}
+            onActions={registerActions}
             onJob={onJob}
             preflight={preflight}
           />
@@ -202,44 +234,52 @@ export default function SongStudio({
             onProjectChange={setProject}
             onSaveStatus={setSaveStatus}
             onDirty={onDirty}
-            onActions={onActions}
+            onActions={registerActions}
             onJob={onJob}
             onOpenSettings={onOpenSettings}
             preflight={preflight}
           />
         )}
-        {tab === "practice" && (
-          <PracticeHarmonyWorkbench
+        {tab === "harmony" && (
+          <HarmonyPanel
             asset={asset}
             project={project}
-            assets={assets}
-            settings={settings}
-            jobs={jobs}
             initialTask={initialTask}
-            onProjectChange={setProject}
-            onRefreshProject={() => void loadProject()}
-            onDirty={onDirty}
-            onActions={onActions}
-            onJob={onJob}
-            onSwitchTab={onTabChange}
-            onBackToLibrary={onBack}
-            preflight={preflight}
-          />
-        )}
-        {tab === "export" && (
-          <ExportWorkbench
-            asset={asset}
-            project={project}
-            assets={assets}
             jobs={jobs}
-            onProjectChange={setProject}
             onJob={onJob}
-            onSing={onSing}
-            onSwitchTab={onTabChange}
+            onDirty={(dirty) => {
+              onDirty(dirty);
+              setSaveStatus(dirty ? "dirty" : "saved");
+            }}
+            onSaved={() => {
+              setSaveStatus("saved");
+              void loadProject();
+            }}
+            onActions={registerActions}
+            onSettings={(model) => {
+              void preflight([{ id: "harmony", model_id: model }]).catch((c) => setError((c as Error).message));
+            }}
             preflight={preflight}
           />
         )}
       </div>
+
+      <ExportDialog
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        asset={asset}
+        project={project}
+        assets={assets}
+        jobs={jobs}
+        onProjectChange={setProject}
+        onFlushPendingSave={
+          saveStatus === "dirty" && localActionsRef.current ? () => localActionsRef.current!.save() : undefined
+        }
+        onJob={onJob}
+        onSing={onSing}
+        onSwitchTab={onTabChange}
+        preflight={preflight}
+      />
     </div>
   );
 }

@@ -333,7 +333,7 @@ def test_project_analysis_survives_zip_and_retains_original_pitch(workspace, mon
     archive = Path(studio.get("asset", job["asset_id"])["path"])
     with zipfile.ZipFile(archive) as bundle:
         record = json.loads(bundle.read("project.json"))["harmony"]
-        assert studio.harmony_audio_name(record) in bundle.namelist()
+        assert studio.harmony_service.audio_name(record) in bundle.namelist()
         assert record["analysis"]["segments"] == result["analysis"]["segments"]
         assert set(json.loads(bundle.read("project.json"))["harmony_records"]) == set(MODEL_LABELS)
     imported = client.post("/api/assets/import", json={"path": str(archive)})
@@ -579,7 +579,7 @@ def test_resolved_internal_audio_redirection_is_rejected(workspace, monkeypatch)
                            "video": source.name, "audio": source.name, "stems": {"source": source.name}})
     asset = studio.register(project)
     record = {"binding": {"fingerprint": "a" * 64}}
-    expected = folder / studio.harmony_audio_name(record)
+    expected = folder / studio.harmony_service.audio_name(record)
     resolve = Path.resolve
 
     def redirected(path, *args, **kwargs):
@@ -587,7 +587,7 @@ def test_resolved_internal_audio_redirection_is_rejected(workspace, monkeypatch)
 
     monkeypatch.setattr(Path, "resolve", redirected)
     with pytest.raises(ValueError, match="试听音轨"):
-        studio.harmony_audio_path(asset, record)
+        studio.harmony_service.audio_path(asset, record)
 
 
 def test_harmony_waveform_uses_bound_stereo_audio_and_checks_revision_before_cache(workspace, monkeypatch):
@@ -661,8 +661,8 @@ def test_structure_preview_and_save_preserve_raw_evidence_and_reject_stale_sourc
     identifier = studio.register(source)['id']
     original = corrected_analysis()
     correction = original.pop('structure_correction')
-    _, _, _, _, revision = studio.harmony_context(identifier)
-    studio.store_harmony(identifier, {'analysis': original, 'binding': {'selector': 'media', 'fingerprint': studio.source_fingerprint(source)}}, revision)
+    _, _, _, _, revision = studio.harmony_service.context(identifier)
+    studio.harmony_service.store(identifier, {'analysis': original, 'binding': {'selector': 'media', 'fingerprint': studio.source_fingerprint(source)}}, revision)
     endpoint = f'/api/assets/{identifier}/harmony'
     snapshot = client.get(endpoint).json()
     request = {'revision': snapshot['revision'], 'analysis': {'structure_correction': correction}}

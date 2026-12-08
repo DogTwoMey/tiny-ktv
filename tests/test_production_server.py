@@ -289,3 +289,68 @@ def test_guest_tasks_and_prerender_are_scoped_cached_and_revocable(studio_client
     assert client.delete('/api/party/sessions/' + session['id']).status_code == 204
     assert client.get('/api/party/guest/jobs', headers=guest).status_code == 401
     assert client.post(endpoint, json=body, headers=guest).status_code == 401
+
+
+def test_separate_with_split_voices_chains_multi_singer_identification_in_single_job(tmp_path, monkeypatch):
+    import copy
+    from biliktv.api.schemas import SeparationInput
+    from biliktv.core.studio import Studio
+
+    studio = Studio(tmp_path / "studio")
+    try:
+        folder = tmp_path / "song"
+        folder.mkdir()
+        runner = Runner()
+        runner.ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=320x180:r=25:d=2", "-f", "lavfi", "-i",
+                      "sine=frequency=440:duration=2", "-c:v", "libx264", "-c:a", "aac", folder / "source.mp4")
+        runner.ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-ac", "2", "-ar", "44100",
+                      "-c:a", "pcm_f32le", folder / "audio.wav")
+        runner.ffmpeg("-i", folder / "audio.wav", "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", folder / "review.wav")
+        shutil.copy2(folder / "source.mp4", folder / "preview.mp4")
+        project = {"version": 1, "title": "Band rehearsal", "language": "en", "duration": 2, "key": 0,
+                   "video": "source.mp4", "audio": "audio.wav", "stems": {"source": "audio.wav"},
+                   "cues": [{"start": .2, "end": 1.5, "tokens": [{"text": "La", "ruby": ""}], "reviewed": True}]}
+        save_project(folder / "project.json", project)
+        asset = studio.register(folder / "project.json")
+        identifier = asset["id"]
+        monkeypatch.setattr(studio, "require_ai", lambda *_: None)
+
+        parsed = SeparationInput.model_validate({"mode": "all", "split_voices": True})
+        assert parsed.split_voices is True
+
+        with pytest.raises(ValueError, match="男女声分离"):
+            studio.separate(identifier, "all", "standard", "vocal", split_voices=True)
+
+        seen = {}
+
+        def fake_separate_project(proj, target_folder, mode, _runner, _progress, **options):
+            seen["separate_options"] = options
+            result = copy.deepcopy(proj)
+            for name in ("instrumental", "vocals", "male", "female"):
+                shutil.copy2(target_folder / "audio.wav", target_folder / f"{name}.wav")
+            result["stems"] = {**result.get("stems", {}), **{n: f"{n}.wav" for n in ("instrumental", "vocals", "male", "female")}}
+            return result
+
+        def fake_identify_singers(proj, male_path, female_path, mode, **kwargs):
+            seen["singer_call"] = (Path(male_path).name, Path(female_path).name, mode, Path(kwargs["vocals_path"]).name)
+            result = copy.deepcopy(proj)
+            result["cues"][0].update(role="female", role_source="auto", singer_id="female-1", singer_score=0.95)
+            result["singers"] = {"female-1": {"display_name": "女声 1", "color": "#FF91C3"}}
+            return result
+
+        monkeypatch.setattr("biliktv.media.production.separate_project", fake_separate_project)
+        monkeypatch.setattr("biliktv.media.singers.identify_singers", fake_identify_singers)
+
+        job = studio.separate(identifier, parsed.mode, parsed.quality, parsed.model_id, parsed.split_voices)
+        done = wait_job(studio, job["id"], 30)
+        assert done["status"] == "completed", done
+        assert studio.get("recipe", job["id"])["split_voices"] is True
+        assert seen["separate_options"]["model_id"] == "gender"
+        assert seen["singer_call"] == ("male.wav", "female.wav", "voices", "vocals.wav")
+
+        updated = studio.project(identifier)
+        assert updated["singer_mode"] == "voices"
+        assert updated["cues"][0]["singer_id"] == "female-1"
+        assert updated["singers"]["female-1"]["display_name"] == "女声 1"
+    finally:
+        studio.close()

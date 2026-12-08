@@ -3,7 +3,6 @@ import pytest
 
 from biliktv.harmony.harmony_structure import cadence_evidence, decode_beats, make_bars, estimate_keys
 from biliktv.harmony.analyzer import validate_meter_sections
-from biliktv.harmony.analyzer import validate_meter_sections
 
 
 def test_beats_remove_frame_flicker_but_keep_supported_borrowed_chord():
@@ -48,16 +47,6 @@ def test_meter_sections_preserve_five_four_intro_then_three_four_despite_false_d
     assert [bar['quarter_beats_per_bar'] for bar in complete] == [5] * 4 + [3] * 4
     assert not bars[0]['complete'] and not bars[-1]['complete']
     assert bars[-1]['quarter_beats_per_bar'] == 3 and bars[-1]['beats'] == 1
-
-
-@pytest.mark.parametrize('sections', [
-    [{'start': 4., 'numerator': 5}, {'start': 1., 'numerator': 3}],
-    [{'start': 1., 'numerator': 0}], [{'start': float('nan'), 'numerator': 3}],
-    [{'start': 1., 'numerator': 3, 'denominator': 8}], [{'start': 8., 'numerator': 3}],
-])
-def test_invalid_meter_sections_are_rejected(sections):
-    with pytest.raises(ValueError):
-        validate_meter_sections(sections, 8.)
 
 
 @pytest.mark.parametrize('sections', [

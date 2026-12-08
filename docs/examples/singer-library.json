@@ -1,8 +1,9 @@
 {
   "version": 1,
   "settings": {
-    "threshold": 0.8,
-    "margin": 0.08,
+    "encoder": "3dspeaker-fusion",
+    "threshold": 0.45,
+    "margin": 0.04,
     "calibration_id": "example-unvalidated",
     "min_seconds": 1,
     "window_seconds": 4,

@@ -4,10 +4,10 @@ import threading
 
 from fastapi import Request
 
-from ..core.config import Bridge
 from ..core.events import EventBus
 from ..core.models import ModelDownloads
 from ..core.studio import Studio
+from ..media.sources import SourceRegistry
 from ..room.casting import CastController
 from ..room.output import OutputSessions
 from ..room.party import PartyQueue
@@ -18,7 +18,7 @@ class AppContext:
     studio: Studio
     events: EventBus
     token: str
-    account: Bridge
+    sources: SourceRegistry
     caster: CastController
     outputs: OutputSessions
     party: PartyQueue
@@ -27,9 +27,6 @@ class AppContext:
     cast_url: str | None = None
     tickets: dict[str, dict] = field(default_factory=dict)
     ticket_lock: threading.Lock = field(default_factory=threading.Lock)
-    qr_lock: threading.Lock = field(default_factory=threading.Lock)
-    qr_id: str | None = None
-    qr_created: float = 0.0
 
 
 def get_ctx(request: Request) -> AppContext:

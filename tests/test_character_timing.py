@@ -7,7 +7,25 @@ from types import SimpleNamespace
 import numpy as np
 
 from biliktv.lyrics.alignment import (alignment_model_cached, apply_alignment,
-                               reference_project, refine_character_segments)
+                               refine_character_segments)
+from biliktv.lyrics.subtitles import annotate
+
+
+def reference_project(data, text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    duration = float(data["duration"])
+    step = duration / max(1, len(lines))
+    updated = copy.deepcopy(data)
+    updated["cues"] = [
+        {
+            "start": round(index * step, 3),
+            "end": round((index + 1) * step, 3) if index + 1 < len(lines) else duration,
+            "tokens": annotate(line, data["language"]),
+            "reviewed": False,
+        }
+        for index, line in enumerate(lines)
+    ]
+    return updated
 
 
 def project():
@@ -94,7 +112,7 @@ def test_failed_character_retry_keeps_line_timing_and_continues(monkeypatch):
 
 
 def test_default_transcription_retries_chinese_characters(tmp_path, monkeypatch):
-    from biliktv.lyrics import transcribe
+    from biliktv.lyrics import alignment as transcribe
 
     segments = [{"text": "春风", "start": 1, "end": 3, "words": [
         {"word": "春风", "start": 1.2, "end": 2.1, "probability": .9}]}]

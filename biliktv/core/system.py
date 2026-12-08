@@ -44,6 +44,10 @@ def diagnostic_report(studio, outputs) -> dict:
         "capabilities": {
             "separation": importlib.util.find_spec("audio_separator") is not None,
             "transcription": importlib.util.find_spec("whisper") is not None,
+            "sources": [
+                {"id": item["id"], "available": item["available"]}
+                for item in studio.sources.descriptors()
+            ],
         },
         "library_counts": dict(Counter(asset["kind"] for asset in library)),
         "jobs": [

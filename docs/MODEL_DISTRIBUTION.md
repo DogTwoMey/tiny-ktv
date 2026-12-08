@@ -10,12 +10,18 @@
 | --- | --- | --- |
 | `vocal` | 人声与伴奏分离 | 约 66.8 MB 权重及固定版本的下载目录、MDX / VR 配置 |
 | `gender` | 男女声分离 | 包含 `vocal`，另加约 527 MB 权重与 RoFormer YAML；已有文件复用 |
+| `3dspeaker-timbre` | 同性别多演唱者音色区分（默认推荐） | 约 99.7 MB 双 ONNX 权重（`ERes2NetV2` + `CAM++`），用于同性别盲聚类与多参考声线匹配 |
 | `small` | 轻量歌词识别与对齐 | Whisper Small，约 484 MB |
 | `turbo` | 默认歌词识别与对齐 | Whisper Turbo，约 1.62 GB |
 | `large-v3` | 大型歌词识别与对齐 | Whisper Large v3，约 3.09 GB |
 | `kana` | 原生高级字幕工具的日语声学校验 | 约 632 MB 权重及编码器配置 |
+| `sony-singer-identity` | 多参考声线匹配备选（BYOL） | 约 39.0 MB 44.1 kHz TorchScript 权重 |
 
-界面以 MiB / GiB 显示实际字节数，表格使用十进制 MB / GB。文件清单、上游 URL、字节数和 SHA-256 集中在 `biliktv/model_catalog.py`；声线研究配置位于 `biliktv/research_models.py`，由主清单统一导入。现有“增强分离”改变推理参数，使用相同权重。
+界面以 MiB / GiB 显示实际字节数，表格使用十进制 MB / GB。文件清单、主备下载源 URL、字节数和 SHA-256 集中在 `biliktv/core/models.py`。对于托管于 Hugging Face 固定 Commit 的模型（含 `3dspeaker-timbre`、`kana`、`sony-singer-identity`），下载器内置 `huggingface.co` 官方直链与 `hf-mirror.com` 镜像自动故障切换（同时支持通过环境变量 `BILIKTV_HF_ENDPOINT` 指定自定义 HTTPS 镜像前缀），所有候选源均强制执行相同的字节长度与 SHA-256 完整性校验。发布前可执行以下命令一键巡检全部远端下载源可用性：
+
+```powershell
+.\.venv\Scripts\python.exe -m biliktv.core.models verify-sources
+```
 
 “已缓存，待校验”只表示文件大小匹配；点击“校验文件”后才核对全部 SHA-256 并显示“已校验”。重启后可重新校验。校验失败时从固定上游重新下载，完整文件只在校验成功后原子替换。界面总缓存大小对共享文件去重，单项大小则包含该功能所需的全部模型与配置。
 

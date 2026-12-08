@@ -2,7 +2,7 @@ import copy
 import re
 import pytest
 from biliktv.core.config import Runner
-from biliktv.lyrics.subtitles import export_text, layout, shift_cues, subtitle_style, validate, write_ass
+from biliktv.lyrics.subtitles import export_text, layout, subtitle_style, validate, write_ass
 
 
 def sample():
@@ -21,18 +21,6 @@ def sample():
             {"start": 5, "end": 7, "tokens": [{"text": "下一句在这里", "ruby": ""}], "reviewed": True},
         ],
     }
-
-
-def test_timing_edits_are_atomic():
-    project = sample()
-    before = copy.deepcopy(project)
-    shifted = shift_cues(project, [0, 1], 0.1)
-    assert [(c["start"], c["end"]) for c in shifted["cues"]] == [(2.1, 4.1), (5.1, 7.1)]
-    assert not any(c["reviewed"] for c in shifted["cues"])
-    for indices, offset in (([0], 2), ([0, 1], -3), ([1], 2)):
-        with pytest.raises(ValueError):
-            shift_cues(project, indices, offset)
-    assert project == before
 
 
 def test_style_validation_and_subtitle_formats(tmp_path):

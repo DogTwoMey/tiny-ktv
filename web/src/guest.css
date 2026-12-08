@@ -46,7 +46,4 @@
 .guest-status.completed { color: #295c42; background: #e9f3ed; }
 .guest-footer { text-align: center; margin-top: 32px; }
 .guest-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.guest-join { display: grid; gap: 20px; }
-.guest-join ol { padding-left: 22px; color: #536b77; }
-.guest-join li { padding-bottom: 12px; }
 @media (max-width: 360px) { .guest-page { padding-inline: 12px; } .guest-song-number { display: none; } .guest-order { padding: 16px; } }

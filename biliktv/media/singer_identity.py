@@ -9,11 +9,12 @@ from pathlib import Path
 
 import numpy as np
 
-from ..core.models import model_path
 from ..core.config import Runner
+from ..core.models import model_path
 
 SCORE_TYPE = "uncalibrated_cosine_similarity"
 STATUSES = {"known_identity", "unknown_identity", "overlap_detected", "insufficient_evidence"}
+ENCODERS = ("sony-byol", "3dspeaker-fusion", "3dspeaker-eres2netv2", "3dspeaker-campplus")
 
 
 # region Reference library
@@ -44,7 +45,11 @@ def match_settings(value):
     top_k = value.get("top_k", 5)
     if type(top_k) is not int or not 1 <= top_k <= 64:
         raise ValueError("top_k 须为 1–64 的整数")
-    settings.update(top_k=top_k, calibration_status="user_configured",
+    encoder = value.get("encoder", "3dspeaker-fusion")
+    if encoder not in ENCODERS:
+        raise ValueError("不支持的身份编码器配置")
+    settings.update(top_k=top_k, encoder=encoder, encoder_explicit="encoder" in value,
+                    calibration_status="user_configured",
                     calibration_id=str(value.get("calibration_id", ""))[:200])
     return settings
 
@@ -215,6 +220,33 @@ def model_file(model_root):
     raise ValueError("唱声身份模型尚未准备：请将官方 44.1 kHz TorchScript model.ts 放入模型目录")
 
 
+def _select_runtime_encoder(settings, model_root):
+    encoder = settings.get("encoder", "3dspeaker-fusion")
+    if settings.get("encoder_explicit") or model_root is None:
+        return encoder
+    # Preserve compatibility when a custom model_root explicitly supplies a Sony TorchScript file.
+    root = Path(model_root).resolve()
+    default_root = model_path("singer-identity/byol/model.ts").parent.parent.resolve()
+    if root != default_root and any((root / rel).is_file() for rel in ("model.ts", "byol/model.ts")):
+        return "sony-byol"
+    return encoder
+
+
+def model_files(model_root, encoder="3dspeaker-fusion"):
+    if encoder == "sony-byol":
+        return [model_file(model_root)]
+    from .timbre import CAMPPLUS_FILE, ERES2NETV2_FILE
+    needed = (
+        (ERES2NETV2_FILE, CAMPPLUS_FILE) if encoder == "3dspeaker-fusion" else
+        (ERES2NETV2_FILE,) if encoder == "3dspeaker-eres2netv2" else
+        (CAMPPLUS_FILE,)
+    )
+    resolved = [model_path(name) for name in needed]
+    if any(not path.is_file() for path in resolved):
+        raise ValueError("同性别音色模型尚未准备，请在设置页一键下载「同性别音色区分」模型")
+    return [path.resolve() for path in resolved]
+
+
 def analyze_identities(project, vocals, manifest_path, model_root=None, runner=None,
                        progress=lambda text: None, *, reference_root=None):
     runner = runner or Runner()
@@ -225,9 +257,21 @@ def analyze_identities(project, vocals, manifest_path, model_root=None, runner=N
     library_digest = file_digest(manifest_path, runner)
     library = load_library(manifest_path, reference_root)
     events = cue_events(project)
-    root = model_root or os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT") or model_path("singer-identity/byol/model.ts").parent.parent
-    model = model_file(root)
-    paths = {vocals, manifest_path, model, *(Path(item["path"]) for item in library["references"])}
+    explicit_root = model_root or os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT")
+    encoder = _select_runtime_encoder(library["settings"], explicit_root)
+    public_settings = {k: v for k, v in library["settings"].items() if k != "encoder_explicit"}
+    public_settings["encoder"] = encoder
+    default_root = model_path("singer-identity/byol/model.ts").parent.parent
+    root = explicit_root or default_root
+    if not os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT") and Path(root).resolve() == default_root.resolve():
+        from ..core.models import CATALOG, prepare
+
+        catalog_id = "sony-singer-identity" if encoder == "sony-byol" else "3dspeaker-timbre"
+        if not all(model_path(f[0]).is_file() for f in CATALOG[catalog_id]["files"]):
+            progress("准备本地声纹匹配模型…")
+            prepare(catalog_id, check=runner.check)
+    weights = model_files(root, encoder)
+    paths = {vocals, manifest_path, *weights, *(Path(item["path"]) for item in library["references"])}
     progress("核验身份参考库与人声音轨…")
     hashes = {str(path): file_digest(path, runner) for path in paths}
     if hashes[str(manifest_path)] != library_digest:
@@ -236,8 +280,11 @@ def analyze_identities(project, vocals, manifest_path, model_root=None, runner=N
     worker = Path(__file__).with_name("singer_identity_worker.py")
     with tempfile.TemporaryDirectory(prefix="biliktv-identity-") as temporary:
         request, target = Path(temporary) / "request.json", Path(temporary) / "result.json"
-        request.write_text(json.dumps({**library, "events": events, "vocals": str(vocals),
-                                      "duration": project["duration"], "model": str(model)}), encoding="utf-8")
+        payload = {**library, "settings": public_settings, "events": events, "vocals": str(vocals),
+                   "duration": project["duration"], "model": str(weights[0])}
+        if encoder != "sony-byol":
+            payload.update(models=[str(item) for item in weights], encoder=encoder)
+        request.write_text(json.dumps(payload), encoding="utf-8")
         progress("使用本地唱声身份编码器匹配多参考片段…")
         runner.run([python, str(worker), str(request), str(target)], cwd=Path(temporary))
         runner.check()
@@ -255,8 +302,11 @@ def analyze_identities(project, vocals, manifest_path, model_root=None, runner=N
                 raise ValueError("身份分析期间音轨、模型或参考库已改变，请重新分析")
     result["version"] = 1
     result["identities"] = library["identities"]
+    model_sha = hashes[str(weights[0])] if len(weights) == 1 else hashlib.sha256(
+        ",".join(hashes[str(item)] for item in weights).encode("ascii")
+    ).hexdigest()
     result["receipt"].update(library_sha256=hashes[str(manifest_path)], vocals_sha256=hashes[str(vocals)],
-                             model_sha256=hashes[str(model)], settings=library["settings"],
+                             model_sha256=model_sha, settings=public_settings,
                              score_type=SCORE_TYPE, score_is_probability=False,
                              aggregation="mean_top_2_reference_cosine; mean_query_windows; max_reference_windows",
                              overlap_method="lyric_intervals_or_existing_annotation",
@@ -274,8 +324,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     library = load_library(args.library)
-    root = args.model_root or os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT") or model_path("singer-identity/byol/model.ts").parent.parent
-    protected = [args.project, args.vocals, args.library, model_file(root),
+    explicit_root = args.model_root or os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT")
+    encoder = _select_runtime_encoder(library["settings"], explicit_root)
+    root = explicit_root or model_path("singer-identity/byol/model.ts").parent.parent
+    protected = [args.project, args.vocals, args.library,
+                 *model_files(root, encoder),
                  *(Path(item["path"]) for item in library["references"])]
     if any(args.output.resolve() == path.resolve() or (args.output.exists() and args.output.samefile(path))
            for path in protected):

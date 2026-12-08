@@ -104,7 +104,7 @@ def test_generate_retry_uses_original_pitch(client, tmp_path, monkeypatch):
                           "request": {"upload_id": "retry-source", "mode": "none", "lyrics_source": "none", "key": -5}})
     captured = {}
 
-    def make_ktv(_bridge, _link, _page, _mode, key, *_args, **_kwargs):
+    def make_ktv(_page, _mode, key, *_args, **_kwargs):
         captured["pipeline_key"] = key
         return tmp_path / "source.mp4"
 

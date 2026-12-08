@@ -12,9 +12,19 @@ function key(value: string, overrides: Record<string, unknown> = {}) {
 it("maps playback keys and leaves focused controls alone", () => {
   expect(playbackShortcut(key("ArrowLeft"))).toBe(-5);
   expect(playbackShortcut(key("ArrowRight"))).toBe(5);
+  expect(playbackShortcut(key("ArrowLeft", { shiftKey: true }))).toBe(-1);
+  expect(playbackShortcut(key("ArrowRight", { shiftKey: true }))).toBe(1);
   expect(playbackShortcut(key(" "))).toBe("toggle");
+  expect(playbackShortcut(key(" ", { shiftKey: true }))).toBeNull();
   expect(playbackShortcut(key(" ", { repeat: true }))).toBeNull();
   expect(playbackShortcut(key("ArrowLeft", { target: { closest: () => ({}) } }))).toBeNull();
+  expect(
+    playbackShortcut(
+      key(" ", {
+        target: { closest: (sel: string) => (sel.includes("button:not([data-playback-passthrough])") ? null : {}) },
+      }),
+    ),
+  ).toBe("toggle");
   expect(playbackShortcut(key("ArrowRight", { defaultPrevented: true }))).toBeNull();
 });
 

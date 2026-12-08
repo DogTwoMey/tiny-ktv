@@ -10,9 +10,12 @@ import {
   shiftCues,
   validateCues,
   replaceCue,
+  retuneCue,
   singerTimelineColor,
   timingWarning,
   alignmentHighlight,
+  confirmCue,
+  cueNeedsReview,
   alignedReferenceCues,
   lyricCoverage,
   lyricHighlightColor,
@@ -21,8 +24,10 @@ import {
   adjustTimingBlock,
   reflowCues,
   cueText,
+  formatCueRange,
 } from "./lyrics";
 import type { Cue, Project } from "./types";
+import { nextReviewIndex } from "./workspace";
 
 const cue: Cue = {
   start: 1,
@@ -220,5 +225,101 @@ describe("lyric playback and edits", () => {
     expect(alignmentHighlight({ ...cue, alignment: { estimated: true, uncertain: true } })).toBe("unmatched");
     expect(alignmentHighlight({ ...cue, alignment: { uncertain: true } })).toBe("uncertain");
     expect(alignmentHighlight(cue)).toBe("");
+  });
+  it("clears uncertain, estimated, and unavailable alignment warnings when confirming a cue", () => {
+    // Reproduces a cue that already had reviewed=true while retaining uncertain=true ("对齐待试听").
+    const staleUncertain: Cue = {
+      ...cue,
+      reviewed: true,
+      alignment: { uncertain: true, probability: 0.28 },
+    };
+    expect(cueNeedsReview(staleUncertain)).toBe(true);
+    expect(timingWarning(staleUncertain)).toBe("对齐待试听");
+    expect(alignmentHighlight(staleUncertain)).toBe("uncertain");
+    expect(nextReviewIndex([cue, staleUncertain], 0, cueNeedsReview)).toBe(1);
+
+    const confirmedUncertain = confirmCue(staleUncertain);
+    expect(cueNeedsReview(confirmedUncertain)).toBe(false);
+    expect(confirmedUncertain.reviewed).toBe(true);
+    expect(confirmedUncertain.alignment).toEqual({ uncertain: false, probability: 0.28 });
+    expect(timingWarning(confirmedUncertain)).toBe("");
+    expect(alignmentHighlight(confirmedUncertain)).toBe("");
+
+    const provisional: Cue = {
+      ...cue,
+      words: undefined,
+      reviewed: false,
+      alignment: { estimated: true, uncertain: true, probability: 0 },
+    };
+    const confirmedEstimated = confirmCue(provisional);
+    expect(cueNeedsReview(confirmedEstimated)).toBe(false);
+    expect(confirmedEstimated.alignment).toBeUndefined();
+    expect(alignmentHighlight(confirmedEstimated)).toBe("");
+    expect(timingWarning(confirmedEstimated)).toBe("行级时间");
+
+    const wordUnavailable: Cue = {
+      ...cue,
+      words: undefined,
+      reviewed: false,
+      alignment: { uncertain: false, probability: 0.8, word_detail: "unavailable" },
+    };
+    const confirmedWordUnavailable = confirmCue(wordUnavailable);
+    expect(cueNeedsReview(confirmedWordUnavailable)).toBe(false);
+    expect(timingWarning(confirmedWordUnavailable)).toBe("行级时间");
+  });
+  it("retunes single cue boundaries and nudges while trimming touching same-role neighbors", () => {
+    const c1: Cue = { start: 10, end: 14, tokens: [{ text: "第一句", ruby: "" }], words: [{ text: "第一句", start: 10.2, end: 13.4 }], reviewed: true, role: "female" };
+    const c2: Cue = { start: 14, end: 16, tokens: [{ text: "第二句", ruby: "" }], words: [{ text: "第二句", start: 14.2, end: 15.6 }], reviewed: false, role: "female" };
+    const c3: Cue = { start: 16, end: 19, tokens: [{ text: "第三句", ruby: "" }], reviewed: false, role: "female" };
+    const project: Project = { version: 1, title: "Retune", language: "zh", video: "v", audio: "a", duration: 24, key: 0, cues: [c1, c2, c3] };
+
+    const markedStart = retuneCue(project, 1, { start: 13.6 });
+    expect(markedStart.value.cues[0].end).toBe(13.6);
+    expect(markedStart.value.cues[0].words).toEqual(c1.words);
+    expect(markedStart.value.cues[1].start).toBe(13.6);
+    expect(markedStart.value.cues[1].reviewed).toBe(true);
+
+    const markedEnd = retuneCue(markedStart.value, 1, { end: 16.4 });
+    expect(markedEnd.value.cues[1].end).toBe(16.4);
+    expect(markedEnd.value.cues[2].start).toBe(16.4);
+
+    const nudged = retuneCue(project, 1, { shift: -0.1 });
+    expect(nudged.value.cues[0].end).toBe(13.9);
+    expect(nudged.value.cues[1].start).toBe(13.9);
+    expect(nudged.value.cues[1].end).toBe(15.9);
+    expect(nudged.value.cues[1].words).toEqual([{ text: "第二句", start: 14.1, end: 15.5 }]);
+  });
+  it("formats sub-second cue ranges with tenths and shows calm harmony status instead of red errors", () => {
+    expect(formatCueRange(24.72, 24.96)).toBe("0:24.7 — 0:25.0");
+    expect(formatCueRange(20.46, 24.72)).toBe("0:20 — 0:24");
+    const harmony: Cue = {
+      start: 24.72,
+      end: 24.96,
+      tokens: [{ text: "(Bora sana, Bora sana)", ruby: "" }],
+      reviewed: false,
+      alignment: { uncertain: true, estimated: true, probability: 0 },
+    };
+    expect(timingWarning(harmony)).toContain("和声防重叠");
+    expect(alignmentHighlight(harmony)).toBe("");
+  });
+  it("keeps harmony cues on an independent timing lane without shrinking overlapping regular lyrics", () => {
+    const regular1: Cue = { start: 20.46, end: 24.72, role: "female", tokens: [{ text: "进土壤 长成了愿望和新故乡", ruby: "" }], reviewed: true };
+    const harmony: Cue = { start: 22.72, end: 24.92, tokens: [{ text: "(Bora sana, Bora sana)", ruby: "" }], reviewed: false };
+    const regular2: Cue = { start: 24.96, end: 26.56, role: "female", tokens: [{ text: "我的朋友", ruby: "" }], reviewed: true };
+    validateCues([regular1, harmony, regular2], 30);
+    expect(() =>
+      validateCues([regular1, harmony, { start: 24.1, end: 24.95, tokens: [{ text: "(Echo)", ruby: "" }], reviewed: false }, regular2], 30),
+    ).toThrow("重叠");
+
+    const project: Project = {
+      version: 1, title: "HarmonyLane", language: "zh", video: "v", audio: "a", duration: 30, key: 0,
+      cues: [regular1, harmony, regular2],
+    };
+    const retuned = retuneCue(project, 1, { start: 22.3, end: 25.1 });
+    expect([retuned.value.cues[0].start, retuned.value.cues[0].end]).toEqual([20.46, 24.72]);
+    expect([retuned.value.cues[1].start, retuned.value.cues[1].end]).toEqual([22.3, 25.1]);
+    expect([retuned.value.cues[2].start, retuned.value.cues[2].end]).toEqual([24.96, 26.56]);
+    expect(singerTimelineColor(harmony, project)).toBe("#B39DDB");
+    expect(lyricHighlightColor(harmony, project)).toBe("#DFD2FF");
   });
 });

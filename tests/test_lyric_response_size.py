@@ -39,6 +39,7 @@ def test_qwen_search_accepts_long_stream_with_small_sourced_result(monkeypatch):
 
     monkeypatch.setattr(lyrics_api.requests, "post", fake_post)
     monkeypatch.setattr(lyrics_api, "moegirl_reference", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lyrics_api, "lrclib_reference", lambda *args, **kwargs: None)
     config = lyrics_api.default_config()
     config["providers"]["Qwen"].update({
         "model": "qwen3.8-flash", "api-token": "synthetic-token",

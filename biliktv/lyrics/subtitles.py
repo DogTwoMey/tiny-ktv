@@ -13,13 +13,15 @@ from bisect import bisect_left, bisect_right
 
 MAX_PROJECT_BYTES = 10_000_000
 MODELS = ("turbo", "large-v3", "small")
-LANGUAGES = {"自动": None, "日语": "ja", "中文": "zh", "英语": "en", "韩语": "ko", "法语": "fr", "西班牙语": "es", "德语": "de", "俄语": "ru", "意大利语": "it", "葡萄牙语": "pt", "泰语": "th"}
 ROLES = ("lead", "male", "female", "duet")
 ROLE_COLORS = {"male": "#78C8FF", "female": "#FF91C3", "duet": "#C9A1FF"}
-SINGER_PALETTES = {"male": ("#78C8FF", "#69D5C5", "#9CAEFF", "#6CB7E6"),
-                   "female": ("#FF91C3", "#F4AD83", "#DCA5F0", "#F1BE77")}
+SINGER_PALETTES = {
+    "male": ("#78C8FF", "#69D5C5", "#9CAEFF", "#6CB7E6", "#5EEAD4", "#818CF8", "#38BDF8", "#A5B4FC"),
+    "female": ("#FF91C3", "#F4AD83", "#DCA5F0", "#F1BE77", "#FB7185", "#C084FC", "#FDBA74", "#F472B6"),
+}
 STYLE_DEFAULTS = {"mode": "static", "font_size": 48, "color": "#FFD54F", "bottom": 110,
                   "next_line": False, "countdown": False, "font_family": "", "layout": "ktv", "show_chords": False}
+HARMONY_LEAD_SECONDS = 2.0
 
 
 def save_project(path, project, *, validated=False):
@@ -97,6 +99,7 @@ def validate(project, reviewed=False):
         raise ValueError("字幕行数无效")
     previous = 0
     lane_ends = {role: 0 for role in ROLES}
+    harmony_end = 0
     for cue in cues:
         if not isinstance(cue, dict):
             raise ValueError("字幕行格式无效")
@@ -116,11 +119,17 @@ def validate(project, reviewed=False):
             score = cue.get(field)
             if score is not None and (type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 1):
                 raise ValueError("演唱者匹配分数无效")
-        conflicts = ROLES if role in ("lead", "duet") else ("lead", "duet", role)
-        if not 0 <= start < end <= duration + 0.05 or start < previous or any(start < lane_ends[r] for r in conflicts):
-            raise ValueError("字幕须按开始时间排列且在视频时长内；仅男声与女声歌词可互相重叠")
-        previous = start
-        lane_ends[role] = end
+        if is_harmony_cue(cue):
+            if not 0 <= start < end <= duration + 0.05 or start < previous or start < harmony_end:
+                raise ValueError("字幕须按开始时间排列且在视频时长内；和声歌词之间不可互相重叠")
+            previous = start
+            harmony_end = end
+        else:
+            conflicts = ROLES if role in ("lead", "duet") else ("lead", "duet", role)
+            if not 0 <= start < end <= duration + 0.05 or start < previous or any(start < lane_ends[r] for r in conflicts):
+                raise ValueError("字幕须按开始时间排列且在视频时长内；仅男声与女声歌词可互相重叠")
+            previous = start
+            lane_ends[role] = end
         tokens = cue.get("tokens")
         if not isinstance(tokens, list) or not tokens or len(tokens) > 500:
             raise ValueError("字幕行必须包含文字")
@@ -181,6 +190,133 @@ def validate(project, reviewed=False):
 def cue_text(cue):
     """Join the visible lyric text independently of ruby readings."""
     return "".join(t["text"] for t in cue["tokens"])
+
+
+_HARMONY_PREFIX_RE = re.compile(
+    r"^[\[\【\(（\s]*(?:和声|合音|伴唱|背景音?|垫音|回声|backing(?:\s+vocals?)?|harmony|ad-?lib)\s*[:：\]\】\)）]\s*",
+    re.IGNORECASE,
+)
+_PAREN_GROUP_RE = re.compile(r"\([^()]*\)|（[^（）]*）")
+
+
+def is_harmony_text(text):
+    """Check whether a lyric line is parenthesized or tagged as background harmony."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if _HARMONY_PREFIX_RE.match(stripped):
+        return True
+    if stripped[0] in "(（" and stripped[-1] in ")）":
+        return not any(char.isalnum() for char in _PAREN_GROUP_RE.sub("", stripped))
+    return False
+
+
+def is_harmony_cue(cue):
+    """Check whether a cue represents background harmony or ad-lib vocals."""
+    tokens = cue.get("tokens") if isinstance(cue, dict) else None
+    if not isinstance(tokens, list) or not tokens or any(not isinstance(t, dict) or not isinstance(t.get("text"), str) for t in tokens):
+        return False
+    return is_harmony_text(cue_text(cue))
+
+
+def strip_harmony_markup(text):
+    """Extract sung text inside harmony wrappers for local gap alignment."""
+    cleaned = _HARMONY_PREFIX_RE.sub("", text.strip())
+    while len(cleaned) >= 2 and (
+        (cleaned[0] == "(" and cleaned[-1] == ")") or (cleaned[0] == "（" and cleaned[-1] == "）")
+    ):
+        inner = cleaned[1:-1].strip()
+        if not inner:
+            break
+        cleaned = inner
+    return cleaned
+
+
+def place_harmony_cues_in_gaps(primary_cues, all_lines, harmony_flags, duration, language, aligned_overrides=None):
+    """Place harmony cues on their independent lane without trimming regular lyrics."""
+    aligned_overrides = aligned_overrides or {}
+    cues = []
+    p_cursor = 0
+    total = len(all_lines)
+    idx = 0
+    last_harmony_end = 0.0
+    while idx < total:
+        if not harmony_flags[idx]:
+            cues.append(primary_cues[p_cursor])
+            p_cursor += 1
+            idx += 1
+            continue
+        run_start = idx
+        while idx < total and harmony_flags[idx]:
+            idx += 1
+        run_indices = list(range(run_start, idx))
+        count = len(run_indices)
+
+        left_cue = primary_cues[p_cursor - 1] if p_cursor > 0 else None
+        right_cue = primary_cues[p_cursor] if p_cursor < len(primary_cues) else None
+        gap_start = left_cue["end"] if left_cue is not None else 0.0
+        gap_end = right_cue["start"] if right_cue is not None else float(duration)
+        min_allowed_start = max(last_harmony_end, left_cue["start"] if left_cue is not None else 0.0)
+        max_allowed_end = min(float(duration), gap_end)
+
+        # NOTE: Bound estimated harmony duration so unaligned chants do not span long interludes.
+        line_texts = [cue_text(all_lines[i]) if isinstance(all_lines[i], dict) else all_lines[i] for i in run_indices]
+        weights = [
+            max(0.6, min(2.2, 0.18 * max(1, sum(c.isalnum() for c in strip_harmony_markup(txt)))))
+            for txt in line_texts
+        ]
+        weight_sum = sum(weights)
+        free_start = max(gap_start, last_harmony_end)
+        if max_allowed_end - free_start >= 0.35 * count:
+            win_start = free_start
+            win_end = max_allowed_end
+        elif left_cue is not None and max_allowed_end > min_allowed_start + 0.05 * count:
+            lead_pad = min(0.4, (left_cue["end"] - left_cue["start"]) * 0.25)
+            win_end = max_allowed_end
+            win_start = max(min_allowed_start, round(left_cue["start"] + lead_pad, 3), round(win_end - weight_sum, 3))
+        else:
+            win_start = max(last_harmony_end, min(free_start, float(duration) - 0.02 * count))
+            win_end = min(float(duration), max(max_allowed_end, win_start + 0.02 * count))
+
+        avail = max(0.001 * count, win_end - win_start)
+        span = min(avail, weight_sum)
+        cursor_time = win_start
+        for offset, (line_idx, w) in enumerate(zip(run_indices, weights)):
+            override = aligned_overrides.get(line_idx)
+            if (
+                override is not None
+                and override["start"] >= max(last_harmony_end, min_allowed_start)
+                and override["end"] <= max_allowed_end + 1e-6
+                and override["start"] < override["end"]
+            ):
+                cues.append(override)
+                last_harmony_end = override["end"]
+                cursor_time = max(cursor_time, override["end"])
+                continue
+            rem_weight = sum(weights[offset:])
+            rem_span = min(max(0.001 * (count - offset), win_end - cursor_time), span * (rem_weight / weight_sum))
+            piece = rem_span * (w / rem_weight)
+            c_start = round(max(last_harmony_end, cursor_time), 3)
+            c_end = round(min(float(duration), max(c_start + 0.02, min(win_end, c_start + piece))), 3)
+            raw_entry = all_lines[line_idx]
+            tokens = copy.deepcopy(raw_entry["tokens"]) if isinstance(raw_entry, dict) else annotate(raw_entry, language)
+            item = {
+                "start": c_start,
+                "end": c_end,
+                "tokens": tokens,
+                "reviewed": False,
+                "alignment": {"uncertain": True, "estimated": True, "probability": 0.0},
+            }
+            if isinstance(raw_entry, dict) and raw_entry.get("role_source") == "manual" and raw_entry.get("role"):
+                item["role"] = raw_entry["role"]
+                item["role_source"] = "manual"
+                if raw_entry.get("singer_id"):
+                    item["singer_id"] = raw_entry["singer_id"]
+            cues.append(item)
+            last_harmony_end = c_end
+            cursor_time = c_end
+    cues.sort(key=lambda c: (c["start"], 1 if is_harmony_cue(c) else 0))
+    return cues
 
 
 def validate_words(cue):
@@ -267,19 +403,9 @@ def annotate(text, language):
             for item in items if item["orig"]]
 
 
-def replace_lyrics(project, text):
-    """Preserve reference lines and estimate their times from aligned ASR intervals."""
-    validate(project)
-    if not project["cues"]:
-        raise ValueError("请先生成带时间轴的字幕，再整首替换歌词")
-    if (project.get("reference") or {}).get("status", "lyrics_found") != "lyrics_found":
-        raise ValueError("当前检索结果尚未取得歌词，请先导入正确版本的歌词")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+def _map_reference_lines(project, lines):
+    """Map sequential lyric lines onto existing cue intervals via character alignment."""
     text = "\n".join(lines)
-    if not text or len(text) > 10000:
-        raise ValueError("母本需要包含歌词，整首最多 10000 字")
-    if any(len(line) > 500 for line in lines):
-        raise ValueError("母本单行超过 500 字，请先在歌词母本中换行")
 
     def units(value):
         return [(index, char) for index, original in enumerate(value)
@@ -316,6 +442,7 @@ def replace_lyrics(project, text):
         cursor += len(line) + 1
     timings = [None] * len(lines)
     roles = [set() for _ in lines]
+    manual_roles = [False] * len(lines)
     for cue, start, end in zip(project["cues"], boundaries, boundaries[1:]):
         if end <= start:
             continue
@@ -329,10 +456,11 @@ def replace_lyrics(project, text):
             b = cue["start"] + (cue["end"] - cue["start"]) * elapsed / total
             timings[i] = (min(timings[i][0], a), max(timings[i][1], b)) if timings[i] else (a, b)
             roles[i].add(cue.get("role", "lead"))
+            if cue.get("role_source") == "manual":
+                manual_roles[i] = True
 
-    result = copy.deepcopy(project)
-    result["cues"] = []
-    for line, timing, singers in zip(lines, timings, roles):
+    mapped = []
+    for line, timing, singers, is_manual in zip(lines, timings, roles, manual_roles):
         if timing is None or round(timing[0], 3) >= round(timing[1], 3):
             raise ValueError("母本分行过密，无法分配有效时间，请合并短行后重试")
         cue = {"start": round(timing[0], 3), "end": round(timing[1], 3),
@@ -340,14 +468,38 @@ def replace_lyrics(project, text):
         role = next(iter(singers)) if len(singers) == 1 else "duet"
         if role != "lead":
             cue["role"] = role
-        result["cues"].append(cue)
+            cue["role_source"] = "manual" if is_manual else "auto"
+        mapped.append(cue)
+    return mapped, matcher.ratio()
+
+
+def replace_lyrics(project, text):
+    """Preserve reference lines and estimate their times without letting harmony lines split regular cues."""
+    validate(project)
+    if not project["cues"]:
+        raise ValueError("请先生成带时间轴的字幕，再整首替换歌词")
+    if (project.get("reference") or {}).get("status", "lyrics_found") != "lyrics_found":
+        raise ValueError("当前检索结果尚未取得歌词，请先导入正确版本的歌词")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    text = "\n".join(lines)
+    if not text or len(text) > 10000:
+        raise ValueError("母本需要包含歌词，整首最多 10000 字")
+    if any(len(line) > 500 for line in lines):
+        raise ValueError("母本单行超过 500 字，请先在歌词母本中换行")
+
+    harmony_flags = [is_harmony_text(line) for line in lines]
+    old_primary = [cue for cue in project["cues"] if not is_harmony_cue(cue)]
+    result = copy.deepcopy(project)
+    if any(harmony_flags) and not all(harmony_flags) and old_primary:
+        primary_lines = [line for line, is_h in zip(lines, harmony_flags) if not is_h]
+        primary_cues, ratio = _map_reference_lines({**project, "cues": old_primary}, primary_lines)
+        result["cues"] = place_harmony_cues_in_gaps(
+            primary_cues, lines, harmony_flags, project["duration"], project["language"]
+        )
+    else:
+        result["cues"], ratio = _map_reference_lines(project, lines)
     validate(result)
-    return result, matcher.ratio()
-
-
-def notation(tokens):
-    """Format ruby groups as editable text such as {漢字|かんじ}."""
-    return "".join("{" + t["text"] + "|" + t["ruby"] + "}" if t.get("ruby") else t["text"] for t in tokens)
+    return result, ratio
 
 
 def imported_cues(text, duration, language, format="txt"):
@@ -487,21 +639,25 @@ def load_font(path, size):
 def layout(cue, width=1280, height=720, language="ja", style=None):
     """Lay out centered lyric groups with readings directly above each group."""
     style = style or STYLE_DEFAULTS
-    size = style["font_size"]
+    harmony = is_harmony_cue(cue)
+    size = max(18, round(style["font_size"] * 0.75)) if harmony else style["font_size"]
+    max_ratio = 0.88 if harmony else (0.82 if style["layout"] == "ktv" else 0.92)
     while size >= 16:
         base = load_font(font_path(language, style.get("font_family", "")), size)
         ruby = load_font(font_path(language, style.get("font_family", "")), max(9, size // 2))
         widths = [max(base.getlength(t["text"]), ruby.getlength(t.get("ruby", ""))) + 3 for t in cue["tokens"]]
-        if sum(widths) <= width * (0.82 if style["layout"] == "ktv" else 0.92):
+        if sum(widths) <= width * max_ratio:
             break
         size -= 2
-    if sum(widths) > width * (0.82 if style["layout"] == "ktv" else 0.92):
+    if sum(widths) > width * max_ratio:
         raise ValueError("字幕行过长，请拆分为多行并调整时间")
     gap = max(80, style["font_size"] + 40) if style["next_line"] else 0
-    if cue.get("role") == "male":
+    if harmony:
+        gap += max(76, round(style["font_size"] * 1.55))
+    elif cue.get("role") == "male":
         gap += max(100, round(style["font_size"] * 1.8))
     x = (width - sum(widths)) / 2
-    if style["layout"] == "ktv":
+    if style["layout"] == "ktv" and not harmony:
         x = width * .05 if style.get("_side", "left") == "left" else width * .95 - sum(widths)
     y = height - max(style["bottom"], size + 30) - gap
     return base, ruby, [(t, (x := x + w) - w / 2, y) for t, w in zip(cue["tokens"], widths)]
@@ -517,6 +673,8 @@ def chord_label(segment):
 
 def cue_color(project, cue, style):
     """Resolve a singer's lyric color consistently for preview and export."""
+    if is_harmony_cue(cue) and cue.get("role_source") != "manual":
+        return "#DFD2FF"
     role = cue.get("role", "lead")
     singer_id = cue.get("singer_id")
     singer = project.get("singers", {}).get(singer_id, {}) if singer_id else {}
@@ -551,31 +709,6 @@ def gap_countdown_start(cues, index):
     next_start = cues[index]["start"]
     previous_end = max(cue["end"] for cue in cues[:index])
     return next_start - 3 if next_start - previous_end > 20 else None
-
-
-def cue_warning(cue):
-    """Describe timing/readability risks that deserve a listening pass."""
-    from .kana_check import check_status
-    length = len(cue_text(cue).replace(" ", ""))
-    duration = cue["end"] - cue["start"]
-    alignment = cue.get("alignment") or {}
-    return "、".join(label for yes, label in ((alignment.get("uncertain"), "时间待打点" if alignment.get("estimated") else "对齐待核"),
-                       (bool(cue.get("kana_check")) and check_status(cue) != "读音已听审", "读音待核"),
-                       (duration < .6, "过短"), (length > 45, "长句"), (length / max(duration, .001) > 12, "偏快")) if yes)
-
-
-def shift_cues(project, indices, seconds):
-    """Move selected timings atomically, preserving gaps and word timing."""
-    result = copy.deepcopy(project)
-    for index in indices:
-        cue = result["cues"][index]
-        cue.update(start=round(cue["start"] + seconds, 3), end=round(cue["end"] + seconds, 3), reviewed=False)
-        for word in [*cue.get("words", []), *cue.get("timing_blocks", [])]:
-            word.update(start=round(word["start"] + seconds, 3), end=round(word["end"] + seconds, 3))
-        cue.pop("alignment", None)
-    result["cues"].sort(key=lambda c: c["start"])
-    validate(result)
-    return result
 
 
 def export_text(project, path):
@@ -645,18 +778,25 @@ def write_ass(project, path):
              "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     def event(start, end, text, tags, layer=0, markup=False):
         lines.append(f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{{{tags}}}" + (text if markup else ass_text(text)))
+    regular_indices = [i for i, item in enumerate(project["cues"]) if not is_harmony_cue(item)]
+    regular_rank = {idx: pos for pos, idx in enumerate(regular_indices)}
+    harmony_indices = [i for i, item in enumerate(project["cues"]) if is_harmony_cue(item)]
     for index, cue in enumerate(project["cues"]):
+        harmony = is_harmony_cue(cue)
         rgb = cue_color(project, cue, style)[1:]
         color = "&H" + rgb[4:6] + rgb[2:4] + rgb[:2] + "&"
-        side = cue_side(cue, index, style)
+        side = "center" if harmony else cue_side(cue, regular_rank[index], style)
         base, ruby, groups = layout(cue, language=project["language"], style={**style, "_side": side})
         left, right = lyric_bounds(base, ruby, groups)
         singer_id = cue.get("singer_id")
         singer = project.get("singers", {}).get(singer_id, {}) if singer_id else {}
-        if singer:
-            x = max(40, left) if side == "left" else min(1240, right)
-            anchor = 7 if side == "left" else 9
-            top = max(20, groups[0][2] - ruby.size - (90 if style["show_chords"] else 35))
+        if harmony and cue.get("role_source") != "manual":
+            top = max(20, groups[0][2] - ruby.size - 28)
+            event(cue["start"], cue["end"], "和声", f"\\an8\\pos(640,{top:.0f})\\fs22\\1c{color}", 2)
+        elif singer:
+            x = 640 if harmony else (max(40, left) if side == "left" else min(1240, right))
+            anchor = 8 if harmony else (7 if side == "left" else 9)
+            top = max(20, groups[0][2] - ruby.size - (90 if style["show_chords"] and not harmony else 35))
             event(cue["start"], cue["end"], singer["display_name"],
                   f"\\an{anchor}\\pos({x:.0f},{top:.0f})\\fs26\\1c{color}", 2)
         milliseconds = round((cue["end"] - cue["start"]) * 1000)
@@ -670,13 +810,13 @@ def write_ass(project, path):
                     tags = f"\\an8\\pos({x:.2f},{top})\\fs{size}"
                     timed = style["mode"] == "karaoke" and bool(cue.get("words")) and font is base
                     content = karaoke_text(cue, offset, len(text)) if timed else text
-                    role_color = (cue.get("role", "lead") != "lead" or "lead" in project.get("role_colors", {})) and (style["mode"] == "static" or style["mode"] == "karaoke" and not cue.get("words"))
+                    role_color = (harmony or cue.get("role", "lead") != "lead" or "lead" in project.get("role_colors", {})) and (style["mode"] == "static" or style["mode"] == "karaoke" and not cue.get("words"))
                     event(cue["start"], cue["end"], content, tags + (f"\\1c{color}\\2c&HFFFFFF&" if timed else f"\\1c{color}" if role_color else ""), markup=timed)
                     if style["mode"] == "sweep":
                         sweep = f"\\1c{color}\\clip({int(left)},0,{int(left)},720)\\t(0,{milliseconds},\\clip({int(left)},0,{math.ceil(right)},720))"
                         event(cue["start"], cue["end"], text, tags + sweep, 1)
             offset += len(token["text"])
-        if style["show_chords"]:
+        if style["show_chords"] and not harmony:
             for item in (project.get("harmony") or {}).get("analysis", {}).get("segments", []):
                 label = chord_label(item)
                 start, end = max(cue["start"], item["start"]), min(cue["end"], item["end"])
@@ -684,19 +824,37 @@ def write_ass(project, path):
                     x = max(40, left)
                     top = max(20, groups[0][2] - ruby.size - 55)
                     event(start, end, label, f"\\an8\\pos({x:.0f},{top:.0f})\\fs32\\1c&H9BE2FF&")
-        lead = max(project["cues"][index - 1]["start"] if index else 0, cue["start"] - 3)
-        if style["next_line"] and lead < cue["start"]:
+        prev_harmony = next((project["cues"][i] for i in reversed(harmony_indices) if i < index), None)
+        harm_lead = max(0.0, prev_harmony["end"] if prev_harmony else 0.0, cue["start"] - HARMONY_LEAD_SECONDS)
+        est_placeholder = (cue.get("alignment") or {}).get("estimated") and cue["end"] - cue["start"] < 0.5
+        if harmony and not est_placeholder and harm_lead < cue["start"]:
+            if cue.get("role_source") != "manual":
+                top = max(20, groups[0][2] - ruby.size - 28)
+                event(harm_lead, cue["start"], "和声", f"\\an8\\pos(640,{top:.0f})\\fs22\\1c&HCAB9AC&\\1a&H38&\\fad(220,0)", 2)
+            elif singer:
+                top = max(20, groups[0][2] - ruby.size - 35)
+                event(harm_lead, cue["start"], singer["display_name"],
+                      f"\\an8\\pos(640,{top:.0f})\\fs26\\1c&HCAB9AC&\\1a&H38&\\fad(220,0)", 2)
+            for token, x, y in groups:
+                for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
+                    if text:
+                        size = sum(font.getmetrics())
+                        top -= font.getbbox(text)[1]
+                        event(harm_lead, cue["start"], text,
+                              f"\\an8\\pos({x:.2f},{top})\\fs{size}\\1c&HCAB9AC&\\1a&H38&\\fad(220,0)")
+        prev_regular = next((project["cues"][i] for i in reversed(regular_indices) if i < index), None)
+        lead = max(prev_regular["start"] if prev_regular else 0, cue["start"] - 3)
+        if not harmony and style["next_line"] and lead < cue["start"]:
             base, ruby, groups = layout(cue, language=project["language"],
                                         style={**style, "font_size": 32, "next_line": False, "_side": side})
             preview_left, preview_right = lyric_bounds(base, ruby, groups)
             preview_ranges = [(lead, cue["start"])]
-            if style["layout"] == "ktv" and index:
-                previous = project["cues"][index - 1]
-                previous_end = min(previous["end"], cue["start"])
+            if style["layout"] == "ktv" and prev_regular is not None:
+                previous_end = min(prev_regular["end"], cue["start"])
                 if previous_end >= lead:
-                    preview_ranges = [(previous["start"], cue["start"])]
-                elif previous["start"] < previous_end:
-                    preview_ranges.insert(0, (previous["start"], previous_end))
+                    preview_ranges = [(prev_regular["start"], cue["start"])]
+                elif prev_regular["start"] < previous_end:
+                    preview_ranges.insert(0, (prev_regular["start"], previous_end))
             for start, end in preview_ranges:
                 if singer:
                     x = max(40, preview_left) if side == "left" else min(1240, preview_right)
@@ -719,26 +877,3 @@ def write_ass(project, path):
                 top = 720 - style["bottom"] - 80 - font.getbbox(dots)[1]
                 event(start, end, dots, f"\\an8\\pos({x:.0f},{top})\\fs{sum(font.getmetrics())}\\1c{countdown_color}")
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
-
-
-def export_project(path, runner):
-    """Burn approved subtitles into a new MP4 while preserving project assets."""
-    from ..media.pipeline import render
-    project = load_project(path)
-    validate(project)
-    folder = Path(path).resolve().parent
-    assets = []
-    for name in ("video", "audio"):
-        asset = (folder / project[name]).resolve()
-        if not asset.is_relative_to(folder) or asset == folder or not asset.is_file():
-            raise ValueError("字幕工程媒体缺失或路径不在工程目录中")
-        assets.append(asset)
-    ass = folder / f".subtitle-{uuid.uuid4().hex}.ass"
-    try:
-        write_ass(project, ass)
-        target = folder.parent / f"{folder.name}_{uuid.uuid4().hex[:8]}.mp4"
-        family = subtitle_style(project)["font_family"]
-        options = {"fontsdir": font_path(project["language"], family).parent} if family else {}
-        return render(*assets, target, project["key"], runner, subtitles=ass, **options)
-    finally:
-        ass.unlink(missing_ok=True)

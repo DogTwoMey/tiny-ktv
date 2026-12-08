@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from biliktv.lyrics import lyrics_api
+from biliktv.media import downkyi
 from biliktv import server
 
 
@@ -93,7 +94,8 @@ def test_replaced_and_logged_out_qr_sessions_cannot_poll_old_login(client, monke
         if operation == 'poll': return {'authenticated': False, 'code': 86101}
         return {'authenticated': False}
 
-    monkeypatch.setattr(server.Bridge, 'call', call)
+    monkeypatch.setattr(downkyi, 'bridge_available', lambda: True)
+    monkeypatch.setattr(downkyi.Bridge, 'call', call)
     first = client.post('/api/account/qr').json()['id']
     second = client.post('/api/account/qr').json()['id']
     assert first != second
@@ -117,7 +119,8 @@ def test_qr_login_and_logout_serialize_bridge_mutations(client, monkeypatch):
             return {'qr': 'https://example.invalid/synthetic-qr'}
         return {'authenticated': False}
 
-    monkeypatch.setattr(server.Bridge, 'call', call)
+    monkeypatch.setattr(downkyi, 'bridge_available', lambda: True)
+    monkeypatch.setattr(downkyi.Bridge, 'call', call)
     with ThreadPoolExecutor(max_workers=2) as pool:
         login = pool.submit(client.post, '/api/account/qr')
         assert entered.wait(2)

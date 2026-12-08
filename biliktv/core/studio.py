@@ -1,4 +1,5 @@
 """Workspace library, project concurrency, and cancellable media job orchestrator."""
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
@@ -7,7 +8,7 @@ import json
 import logging
 import math
 import os
-import re
+from pathlib import Path
 import shutil
 import tempfile
 import threading
@@ -15,14 +16,13 @@ import time
 import uuid
 import wave
 import zipfile
-from pathlib import Path
 
+from ..harmony.analyzer import validate_analysis
 from ..harmony.service import HarmonyService
 from ..lyrics import subtitles as _subtitles
 from ..lyrics.subtitles import (
     annotate,
     cue_text,
-    export_project,
     imported_cues,
     invalidate_word_timing,
     load_project,
@@ -31,8 +31,9 @@ from ..lyrics.subtitles import (
     validate,
     validate_words,
 )
-from ..media.pipeline import make_ktv, render, safe_name
-from .config import Bridge, BridgeError, Cancelled, Runner, media_environment, separator_command
+from ..media.pipeline import export_project, make_ktv, render, safe_name
+from ..media.sources import SourceProviderError, SourceRegistry, lyric_query
+from .config import Cancelled, Runner, media_environment, separator_command
 from .events import EventBus
 from .models import dependency_blockers
 from .preferences import JobRequest, Preferences
@@ -75,7 +76,7 @@ _IMMUTABLE_PROJECT_FIELDS = (
 class Studio:
     """Coordinate persistent song projects, exports, and bounded GPU/media workers."""
 
-    def __init__(self, directory: str | Path, events: EventBus | None = None):
+    def __init__(self, directory: str | Path, events: EventBus | None = None, sources: SourceRegistry | None = None):
         self.root = Path(directory).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.output = self.root / "library"
@@ -88,11 +89,12 @@ class Studio:
         self.media_executor: ThreadPoolExecutor | None = None
         self.runners: dict[str, Runner] = {}
         self.futures: dict[str, tuple] = {}
-        self.bridges: dict[str, Bridge] = {}
+        self.closers: dict[str, Callable[[], None]] = {}
         self.busy_assets: set[str] = set()
         self._fingerprints: dict[tuple, str] = {}
         self.summary_cache = ProjectSummaryCache()
         self.events = events or EventBus()
+        self.sources = sources if sources is not None else SourceRegistry()
         self.harmony_service = HarmonyService(self)
         self._worker_lock = acquire_worker_lock(self.root / "worker.lock")
         try:
@@ -193,7 +195,6 @@ class Studio:
             "separation": ("torch", "audio_separator", "onnxruntime"),
             "transcription": ("torch", "whisper", "stable_whisper"),
             "alignment": ("torch", "stable_whisper"),
-            "kana": ("torch", "transformers"),
         }
         return {kind: all(importlib.util.find_spec(name) is not None for name in names) for kind, names in groups.items()}
 
@@ -301,7 +302,7 @@ class Studio:
 
             def action(runner, progress, job_id):
                 path = make_ktv(
-                    None, None, 1, "none", 0, self.output, progress, runner,
+                    1, "none", 0, self.output, progress, runner,
                     local_video=asset["path"], compatible=True, keep_project=True,
                 )
                 project = load_project(path)
@@ -323,6 +324,13 @@ class Studio:
                 )
             }
 
+    def write_project_file(self, path: Path, project: dict, *, validated: bool = False) -> None:
+        if path.is_file():
+            shutil.copy2(path, path.with_suffix(".backup.json"))
+        project.pop("revision", None)
+        project.pop("source_fingerprint", None)
+        save_project(path, project, validated=validated)
+        self.summary_cache.invalidate(path)
     def check_revision(self, identifier: str, expected: str) -> None:
         if self.project(identifier)["revision"] != expected:
             raise Conflict("工程在处理期间已被修改，请重新载入后再重试任务")
@@ -413,13 +421,11 @@ class Studio:
             validate(updated)
             asset = self.get("asset", identifier)
             path = Path(asset["path"])
-            shutil.copy2(path, path.with_suffix(".backup.json"))
             if self.identity_cue_digest(updated) != self.identity_cue_digest(current):
                 updated.pop("singer_identity", None)
-            save_project(path, updated, validated=True)
+            self.write_project_file(path, updated, validated=True)
             if asset["title"] != updated["title"]:
                 self.put("asset", {**asset, "title": updated["title"]})
-            self.summary_cache.invalidate(path)
             saved = self.project(identifier)
         self.notify("state")
         return saved
@@ -638,19 +644,25 @@ class Studio:
                         job["title"] = asset["title"][:200]
                 except Cancelled:
                     job.update(status="cancelled", stage="已取消")
-                except (ValueError, Conflict, BridgeError) as error:
-                    job.update(status="failed", stage="处理失败", error=str(error)[:300])
+                except (ValueError, Conflict, SourceProviderError) as error:
+                    if runner.cancelled.is_set():
+                        job.update(status="cancelled", stage="已取消")
+                    else:
+                        job.update(status="failed", stage="处理失败", error=str(error)[:300])
                 except Exception as error:
-                    logger.exception("Media job %s (%s) failed: %s", identifier, job.get("operation"), type(error).__name__)
-                    job.update(status="failed", stage="处理失败", error="媒体处理失败，请检查组件、模型、网络及可用空间")
+                    if runner.cancelled.is_set():
+                        job.update(status="cancelled", stage="已取消")
+                    else:
+                        logger.exception("Media job %s (%s) failed: %s", identifier, job.get("operation"), type(error).__name__)
+                        job.update(status="failed", stage="处理失败", error="媒体处理失败，请检查组件、模型、网络及可用空间")
                 finally:
                     with self.lock:
                         self.put("job", job)
                         self.runners.pop(identifier, None)
                         self.futures.pop(identifier, None)
-                        bridge = self.bridges.pop(identifier, None)
-                        if bridge:
-                            bridge.close()
+                        closer = self.closers.pop(identifier, None)
+                        if closer:
+                            closer()
                         self.busy_assets.discard(asset_id)
                         if asset_id:
                             try:
@@ -673,8 +685,6 @@ class Studio:
         return snapshot
 
     def generate(self, request: JobRequest) -> dict:
-        from ..media.links import parse_share, resolve_short_link
-
         request = request.model_copy(update={"key": 0})
         if bool(request.link) == bool(request.upload_id):
             raise ValueError("请选择一个链接或一个已上传的视频")
@@ -683,7 +693,10 @@ class Studio:
             raise ValueError("工程包请使用工程导入")
         if request.lyrics_format and (request.lyrics_source != "import" or not request.lyrics_text.strip()):
             raise ValueError("导入歌词需要选择歌词来源并提供文字")
-        link = parse_share(request.link, resolve_short_link) if not upload else None
+        source_label = ""
+        if not upload:
+            source_label, probe_session = self.sources.prepare(request.link)
+            probe_session.close()
         if request.mode != "none" or request.lyrics_source == "transcribe":
             from ..media.separate import separation_model
 
@@ -697,9 +710,11 @@ class Studio:
         preferences = self.settings()
 
         def action(runner, progress, identifier):
-            bridge = Bridge()
-            with self.lock:
-                self.bridges[identifier] = bridge
+            source_session = None
+            if not upload:
+                _, source_session = self.sources.prepare(request.link)
+                with self.lock:
+                    self.closers[identifier] = source_session.close
             runner.check()
             options = (
                 None
@@ -712,8 +727,6 @@ class Studio:
                 }
             )
             path = make_ktv(
-                bridge,
-                link,
                 request.page,
                 request.mode,
                 request.key,
@@ -721,6 +734,7 @@ class Studio:
                 progress,
                 runner,
                 local_video=upload["path"] if upload else None,
+                source_provider=source_session,
                 subtitle_options=options,
                 compatible=True,
                 keep_project=True,
@@ -746,12 +760,7 @@ class Studio:
                     from ..lyrics.lyrics_api import load_config, search_reference
 
                     progress("正在搜索歌词…")
-                    title = (
-                        request.lyrics_song.strip()
-                        or re.sub(r"^(?:[【\[].+?[】\]]\s*)+", "", project["title"]).strip()
-                        or project["title"]
-                    )
-                    title = re.sub(r"(?<=[^\x00-\x7f])\s+(?=[^\x00-\x7f])", "", title)
+                    title = request.lyrics_song.strip() or lyric_query(project["title"])["song"] or project["title"]
                     artist = request.lyrics_artist.strip()
                     try:
                         found = search_reference(load_config(), title, artist, check=runner.check)
@@ -760,18 +769,7 @@ class Studio:
                         if not lyric and found.get("status") == "lyrics_found" and found.get("sources"):
                             lyric = found.get("text", "")
                         if lyric.strip():
-                            lines = [line.strip() for line in lyric.splitlines() if line.strip()]
-                            duration = project["duration"] / len(lines)
-                            project["cues"] = [
-                                {
-                                    "start": round(i * duration, 3),
-                                    "end": round((i + 1) * duration, 3),
-                                    "tokens": annotate(line, project["language"]),
-                                    "reviewed": False,
-                                    "alignment": {"uncertain": True, "estimated": True, "probability": 0},
-                                }
-                                for i, line in enumerate(lines)
-                            ]
+                            project["cues"] = imported_cues(lyric, project["duration"], project["language"], "txt")
                             project["reference"] = {
                                 "text": lyric,
                                 "sources": found.get("sources", []),
@@ -819,10 +817,98 @@ class Studio:
             return asset
 
         return self.submit(
-            upload["title"] if upload else (request.resolved_title or "").strip() or link.id,
+            upload["title"] if upload else (request.resolved_title or "").strip() or source_label,
             action,
             recipe={"operation": "generate", "request": request.model_dump()},
         )
+
+    def create_example(self) -> dict:
+        import numpy as np
+        import soundfile as sf
+
+        def action(runner, progress, _):
+            progress("生成离线练习示例…")
+            with tempfile.TemporaryDirectory(prefix=".example-", dir=self.output) as temporary:
+                folder = Path(temporary)
+                rate = 22050
+                t = np.arange(rate * 4) / rate
+                chords = [(0, [0, 4, 7]), (9, [0, 3, 7]), (5, [0, 4, 7]), (7, [0, 4, 7, 10])]
+                chunks = []
+                for root, intervals in chords:
+                    frequencies = 440 * 2 ** ((48 + root + np.array(intervals) - 69) / 12)
+                    signal = sum(np.sin(2 * np.pi * f * t) for f in frequencies) * 0.1
+                    signal[:220] *= np.linspace(0, 1, 220)
+                    signal[-220:] *= np.linspace(1, 0, 220)
+                    chunks.append(signal)
+                sf.write(folder / "audio.wav", np.concatenate(chunks), rate, subtype="PCM_16")
+                shutil.copy2(folder / "audio.wav", folder / "review.wav")
+                runner.ffmpeg(
+                    "-f", "lavfi", "-i", "color=c=0x20333c:s=640x360:r=25:d=16",
+                    "-i", folder / "audio.wav", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", folder / "video.mp4",
+                )
+                shutil.copy2(folder / "video.mp4", folder / "preview.mp4")
+                analysis = validate_analysis({
+                    "version": 1,
+                    "duration": 16.0,
+                    "hop_seconds": 0.2,
+                    "method": "spectral-example",
+                    "key": {"root": 0, "mode": "major", "confidence": 1.0, "reviewed": True},
+                    "segments": [
+                        {
+                            "start": float(i * 4),
+                            "end": float((i + 1) * 4),
+                            "root": root,
+                            "quality": quality,
+                            "confidence": 1.0,
+                            "reviewed": True,
+                        }
+                        for i, ((root, _), quality) in enumerate(zip(chords, ("maj", "min", "maj", "7")))
+                    ],
+                    "chroma": [],
+                    "warnings": ["合成示例和弦由生成器定义，可修改练习。"],
+                })
+                fingerprint = self.source_fingerprint(folder / "audio.wav")
+                record = {"analysis": analysis, "binding": {"selector": "source", "fingerprint": fingerprint}}
+                (folder / "harmony").mkdir()
+                shutil.copy2(folder / "audio.wav", folder / HarmonyService.audio_name(record))
+                save_project(
+                    folder / "project.json",
+                    {
+                        "version": 1,
+                        "title": "离线练习示例",
+                        "language": "zh",
+                        "duration": 16.0,
+                        "key": 0,
+                        "video": "video.mp4",
+                        "audio": "audio.wav",
+                        "stems": {"source": "audio.wav"},
+                        "harmony": record,
+                        "practice_bookmarks": [
+                            {
+                                "id": "example-loop",
+                                "name": "第二句循环",
+                                "start": 4.0,
+                                "end": 8.0,
+                                "rate": 1.0,
+                                "repeats": 3,
+                                "count_in": 4,
+                                "bpm": 120.0,
+                                "rest": 1.0,
+                            }
+                        ],
+                        "cues": [
+                            {"start": float(i * 4), "end": float(i * 4 + 3), "tokens": [{"text": text, "ruby": ""}], "reviewed": True}
+                            for i, text in enumerate(("从这一句开始练习", "选中第二句循环试听", "保存歌词再检查和弦", "导出之后继续编辑"))
+                        ],
+                    },
+                )
+                runner.check()
+                target = self.output / ("example_" + uuid.uuid4().hex[:12])
+                folder.rename(target)
+            return self.register(target / "project.json", example_license="CC0-1.0")
+
+        return self.submit("离线练习示例", action, recipe={"operation": "example"})
 
     def export(self, identifier: str) -> dict:
         with self.lock:
@@ -879,19 +965,15 @@ class Studio:
                 runner.check()
                 with self.lock:
                     self.check_revision(identifier, project["revision"])
-                    shutil.copy2(path, path.with_suffix(".backup.json"))
-                    result.pop("revision", None)
-                    result.pop("source_fingerprint", None)
-                    save_project(path, result, validated=True)
-                    self.summary_cache.invalidate(path)
+                    self.write_project_file(path, result, validated=True)
                 return self.get("asset", identifier)
 
             return self.submit(project["title"] + " · 歌词对齐", action, identifier, {"operation": "align", "asset_id": identifier, "options": options})
 
     def match_singers(self, identifier: str) -> dict:
         from ..core.models import model_path
+        from ..media import singer_identity
         from ..media.production import stem_paths
-        from ..media.singer_identity import analyze_identities
 
         with self.lock:
             project = self.project(identifier)
@@ -907,7 +989,7 @@ class Studio:
 
             def action(runner, progress, _):
                 digest = self.source_fingerprint(vocals, runner, refresh=True)
-                result = analyze_identities(project, vocals, library, model_root, runner, progress, reference_root=folder)
+                result = singer_identity.analyze_identities(project, vocals, library, model_root, runner, progress, reference_root=folder)
                 result["binding"] = {"vocals_sha256": digest, "cues_sha256": self.identity_cue_digest(project)}
                 if self.source_fingerprint(vocals, runner, refresh=True) != digest:
                     raise Conflict("人声音轨在身份匹配期间改变，请重新匹配")
@@ -915,12 +997,8 @@ class Studio:
                     runner.check()
                     self.check_revision(identifier, project["revision"])
                     updated = copy.deepcopy(project)
-                    updated.pop("revision", None)
-                    updated.pop("source_fingerprint", None)
                     updated["singer_identity"] = result
-                    shutil.copy2(path, path.with_suffix(".backup.json"))
-                    save_project(path, updated)
-                    self.summary_cache.invalidate(path)
+                    self.write_project_file(path, updated)
                 return self.get("asset", identifier)
 
             return self.submit(project["title"] + " · 参考身份匹配", action, identifier, {"operation": "singers", "asset_id": identifier, "mode": "references"})
@@ -972,8 +1050,19 @@ class Studio:
                                 shutil.copy2(stem_src, destination / stem_src.name)
                                 result.setdefault("stems", {})[name] = (destination.relative_to(folder) / stem_src.name).as_posix()
                             paths = {**paths, "male": destination / "male.wav", "female": destination / "female.wav"}
-                    progress("判断每行演唱角色…" if mode == "gender" else "判断演唱角色并聚类音色…")
-                    result = identify_singers(result, paths["male"], paths["female"], mode)
+                    if mode == "voices" and getattr(identify_singers, "__module__", "") == "biliktv.media.singers":
+                        from ..media.timbre import CAMPPLUS_FILE, ERES2NETV2_FILE, ensure_timbre_models
+                        from ..core.models import model_path
+
+                        if not (model_path(ERES2NETV2_FILE).is_file() and model_path(CAMPPLUS_FILE).is_file()):
+                            progress("正在准备同性别音色区分模型…")
+                            try:
+                                ensure_timbre_models(check=runner.check)
+                            except Exception:
+                                runner.check()
+                    progress("判断每行演唱角色…" if mode == "gender" else "判断演唱角色并按音色区分同性别演唱者…")
+                    extra = {"vocals_path": paths["vocals"]} if mode == "voices" and "vocals" in paths else {}
+                    result = identify_singers(result, paths["male"], paths["female"], mode, **extra)
                     result["singer_mode"] = mode
                     runner.check()
                     result.pop("revision", None)
@@ -981,9 +1070,7 @@ class Studio:
                     validate(result)
                     with self.lock:
                         self.check_revision(identifier, project["revision"])
-                        shutil.copy2(path, path.with_suffix(".backup.json"))
-                        save_project(path, result, validated=True)
-                        self.summary_cache.invalidate(path)
+                        self.write_project_file(path, result, validated=True)
                     return self.get("asset", identifier)
                 except BaseException:
                     if destination and destination.resolve().parent == folder and destination.name.startswith("stems-singers-"):
@@ -1002,8 +1089,7 @@ class Studio:
             if operation == "generate":
                 return self.generate(JobRequest.model_validate(recipe["request"]))
             if operation == "example":
-                from ..media.example import create_example
-                return create_example(self)
+                return self.create_example()
             if operation == "export":
                 return self.export(recipe["asset_id"])
             if operation == "workspace":
@@ -1018,7 +1104,14 @@ class Studio:
             if operation == "produce":
                 return self.produce(recipe["asset_id"], recipe["request"])
             if operation == "separate":
-                return self.separate(recipe["asset_id"], recipe["mode"], recipe.get("quality", "standard"), recipe.get("model_id"))
+                return self.separate(
+                    recipe["asset_id"],
+                    recipe["mode"],
+                    recipe.get("quality", "standard"),
+                    recipe.get("model_id"),
+                    recipe.get("split_voices", False),
+                    recipe.get("split_harmony", False),
+                )
             if operation == "import":
                 return self.import_asset(recipe["path"])
             if operation == "stem":
@@ -1051,25 +1144,6 @@ class Studio:
 
     def harmony_audio(self, identifier: str, revision: str | None = None) -> Path:
         return self.harmony_service.listening_audio(identifier, revision)
-
-    def harmony_context(self, identifier: str):
-        return self.harmony_service.context(identifier)
-
-    def harmony_source(self, asset: dict, project: dict | None, source: str = "auto"):
-        return self.harmony_service.resolve_source(asset, project, source)
-
-    def harmony_auxiliary_path(self, asset: dict, project: dict | None, selector: str) -> Path:
-        return self.harmony_service.auxiliary_path(asset, project, selector)
-
-    def store_harmony(self, identifier: str, record: dict, expected: str) -> None:
-        self.harmony_service.store(identifier, record, expected)
-
-    def harmony_audio_path(self, asset: dict, record: dict) -> Path:
-        return self.harmony_service.audio_path(asset, record)
-
-    @staticmethod
-    def harmony_audio_name(record: dict) -> str:
-        return HarmonyService.audio_name(record)
     # endregion
 
     # region Portable bundles & production exports
@@ -1306,12 +1380,27 @@ class Studio:
                 {"operation": "preview_mix", "asset_id": identifier, "mix": settings.model_dump(), "start": start},
             )
 
-    def separate(self, identifier: str, mode: str, quality: str = "standard", model_id: str | None = None) -> dict:
-        from ..media.production import separate_project
+    def separate(
+        self,
+        identifier: str,
+        mode: str,
+        quality: str = "standard",
+        model_id: str | None = None,
+        split_voices: bool = False,
+        split_harmony: bool = False,
+    ) -> dict:
+        from ..media.production import separate_project, stem_paths
         from ..media.separate import separation_model
 
-        separation_model(mode, model_id)
-        if mode not in ("all", "male", "female") or quality not in ("standard", "quality"):
+        if split_voices and model_id in ("vocal", "karaoke"):
+            raise ValueError("拆分男女多角色声线需要使用男女声分离引擎")
+        effective_model = (
+            "gender"
+            if split_voices and model_id is None
+            else ("karaoke" if (split_harmony or mode == "harmony") and model_id is None and mode in ("all", "harmony") else model_id)
+        )
+        separation_model(mode, effective_model)
+        if mode not in ("all", "male", "female", "harmony") or quality not in ("standard", "quality"):
             raise ValueError("分离模式或质量无效")
         with self.lock:
             project = self.project(identifier)
@@ -1319,15 +1408,40 @@ class Studio:
             path = Path(self.get("asset", identifier)["path"])
 
             def action(runner, progress, _):
-                options = {"quality": quality, **({"model_id": model_id} if model_id else {})}
-                result = separate_project(project, path.parent, mode, runner, progress, **options)
+                folder = path.parent.resolve()
+                options = {
+                    "quality": quality,
+                    **({"model_id": effective_model} if effective_model else {}),
+                    **({"split_harmony": True} if split_harmony else {}),
+                }
+                result = separate_project(project, folder, mode, runner, progress, **options)
                 runner.check()
+                if split_voices and result.get("cues"):
+                    from ..media.singers import identify_singers
+
+                    new_paths = stem_paths(result, folder)
+                    if "male" in new_paths and "female" in new_paths:
+                        if getattr(identify_singers, "__module__", "") == "biliktv.media.singers":
+                            from ..core.models import model_path
+                            from ..media.timbre import CAMPPLUS_FILE, ERES2NETV2_FILE, ensure_timbre_models
+
+                            if not (model_path(ERES2NETV2_FILE).is_file() and model_path(CAMPPLUS_FILE).is_file()):
+                                progress("正在准备同性别音色区分模型…")
+                                try:
+                                    ensure_timbre_models(check=runner.check)
+                                except Exception:
+                                    runner.check()
+                        progress("正在拆分男女多角色声线…")
+                        extra = {"vocals_path": new_paths["vocals"]} if "vocals" in new_paths else {}
+                        result = identify_singers(result, new_paths["male"], new_paths["female"], "voices", **extra)
+                        result["singer_mode"] = "voices"
+                        runner.check()
                 progress("准备新伴奏预览…")
                 result["preview"] = "preview-" + uuid.uuid4().hex[:12] + ".mp4"
                 render(
                     self.project_media(path, result, "video"),
                     self.project_media(path, result, "audio"),
-                    path.parent / result["preview"],
+                    folder / result["preview"],
                     result["key"],
                     runner,
                     compatible=True,
@@ -1335,18 +1449,22 @@ class Studio:
                 runner.check()
                 with self.lock:
                     self.check_revision(identifier, project["revision"])
-                    shutil.copy2(path, path.with_suffix(".backup.json"))
-                    result.pop("revision", None)
-                    result.pop("source_fingerprint", None)
-                    save_project(path, result)
-                    self.summary_cache.invalidate(path)
+                    self.write_project_file(path, result)
                 return self.get("asset", identifier)
 
             return self.submit(
-                project["title"] + " · 更新分轨",
+                project["title"] + (" · 更新分轨与角色声线" if split_voices else " · 更新分轨"),
                 action,
                 identifier,
-                {"operation": "separate", "asset_id": identifier, "mode": mode, "quality": quality, "model_id": model_id},
+                {
+                    "operation": "separate",
+                    "asset_id": identifier,
+                    "mode": mode,
+                    "quality": quality,
+                    "model_id": effective_model,
+                    "split_voices": split_voices,
+                    "split_harmony": split_harmony,
+                },
             )
 
     def attach_stem(self, identifier: str, upload_id: str, name: str) -> dict:
@@ -1374,9 +1492,7 @@ class Studio:
                     result.pop("source_fingerprint", None)
                     with self.lock:
                         self.check_revision(identifier, project["revision"])
-                        shutil.copy2(path, path.with_suffix(".backup.json"))
-                        save_project(path, result)
-                        self.summary_cache.invalidate(path)
+                        self.write_project_file(path, result)
                     return self.get("asset", identifier)
                 except BaseException:
                     if folder.resolve().parent == path.parent.resolve():
@@ -1419,18 +1535,7 @@ class Studio:
                     for cue in project["cues"]:
                         cue["alignment"] = {"uncertain": True, "estimated": True, "probability": 0}
             else:
-                lines = [line.strip() for line in text.splitlines() if line.strip()]
-                duration = project["duration"] / len(lines)
-                project["cues"] = [
-                    {
-                        "start": round(i * duration, 3),
-                        "end": round((i + 1) * duration, 3),
-                        "tokens": annotate(line, project["language"]),
-                        "reviewed": trust_master,
-                        "alignment": {"uncertain": True, "estimated": True, "probability": 0},
-                    }
-                    for i, line in enumerate(lines)
-                ]
+                project["cues"] = imported_cues(text, project["duration"], project["language"], "txt")
             if trust_master:
                 for cue in project["cues"]:
                     cue["reviewed"] = True
@@ -1452,9 +1557,9 @@ class Studio:
                     self.put("job", job)
                     self.notify("state")
                     return job
-                bridge = self.bridges.get(identifier)
-                if bridge:
-                    bridge.close()
+                closer = self.closers.get(identifier)
+                if closer:
+                    closer()
                 job["stage"] = "正在取消…"
                 self.put("job", job)
         self.notify("jobs", {"job_id": identifier})
@@ -1469,8 +1574,8 @@ class Studio:
                     self._closing = True
                     for runner in self.runners.values():
                         runner.cancelled.set()
-                    for bridge in self.bridges.values():
-                        bridge.close()
+                    for closer in self.closers.values():
+                        closer()
             finally:
                 try:
                     if self.executor is not None:

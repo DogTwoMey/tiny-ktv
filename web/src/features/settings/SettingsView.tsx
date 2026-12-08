@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import {
   Alert,
   Button,
+  Checkbox,
   Chip,
+  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -27,12 +29,16 @@ import {
   TuneRounded,
   VpnKeyOutlined,
 } from "@mui/icons-material";
-import { api, del, post, put } from "../../api";
-import DiagnosticsPanel from "../../DiagnosticsPanel";
+import { api, del, post, put, saveBlob } from "../../api";
 import { searchProviders, selectSearchProvider } from "../../lyricSearch";
-import RuntimePanel from "../../RuntimePanel";
-import StoragePanel from "../../StoragePanel";
-import type { LanguageCode, Settings as Preferences } from "../../types";
+import {
+  LANGUAGE_OPTIONS,
+  type LanguageCode,
+  type Settings as Preferences,
+  type SourceProviderInfo,
+  type StudioCapabilities,
+} from "../../types";
+import RuntimePanel from "./RuntimePanel";
 
 interface ProviderConfig {
   model?: string;
@@ -48,26 +54,307 @@ interface LyricsConfig {
   providers: Record<string, ProviderConfig>;
 }
 
-const LANGUAGES: [LanguageCode, string][] = [
-  ["auto", "自动识别"],
-  ["zh", "中文"],
-  ["ja", "日语"],
-  ["en", "英语"],
-  ["ko", "韩语"],
-  ["fr", "法语"],
-  ["es", "西班牙语"],
-  ["de", "德语"],
-  ["ru", "俄语"],
-  ["it", "意大利语"],
-  ["pt", "葡萄牙语"],
-  ["th", "泰语"],
-];
+interface ProviderAccountState {
+  available?: boolean;
+  authenticated: boolean;
+  name?: string;
+  reason?: string;
+}
 
+interface StorageSnapshot {
+  directories: Record<string, string>;
+  bytes: Record<string, number>;
+  unreadable: Record<string, number>;
+  free_bytes: number;
+  busy: boolean;
+  cleanup_revision: string;
+  candidates: { path: string; bytes: number }[];
+  recoveries: { id: string; created_at: number; status: string }[];
+}
+
+// #region Maintenance Sub-sections
+function StorageSection() {
+  const [snapshot, setSnapshot] = useState<StorageSnapshot>();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const run = async (action?: () => Promise<unknown>) => {
+    setBusy(true);
+    setError("");
+    try {
+      if (action) await action();
+      setSnapshot(await api<StorageSnapshot>("/maintenance/storage"));
+      setSelected([]);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="panel settings-panel">
+      <Typography variant="h6">数据位置与可恢复清理</Typography>
+      <Typography variant="body2" color="text.secondary" sx={{ my: 1 }}>
+        先查看容量与未引用文件。清理会移动到恢复目录；完整歌曲备份可在制作工作台的「导出与成片」页打包工程 ZIP。
+      </Typography>
+      <Button
+        variant="outlined"
+        size="small"
+        startIcon={busy ? <CircularProgress size={15} /> : undefined}
+        disabled={busy}
+        onClick={() => void run()}
+      >
+        {busy ? "正在扫描存储目录…" : "查看容量与清理预览"}
+      </Button>
+      {snapshot && (
+        <>
+          <Typography sx={{ mt: 2 }}>数据盘剩余 {(snapshot.free_bytes / 1024 ** 3).toFixed(1)} GiB</Typography>
+          <Typography variant="caption" color="text.secondary">
+            目录占用为扫描估算，符号链接与 Windows 重解析点不纳入统计。
+          </Typography>
+          <dl>
+            {Object.entries(snapshot.directories).map(([name, path]) => (
+              <div key={name}>
+                <dt>
+                  {name} · {(snapshot.bytes[name] / 1024 ** 2).toFixed(1)} MiB
+                  {snapshot.unreadable[name] > 0 ? ` · ${snapshot.unreadable[name]} 项未能读取` : ""}
+                </dt>
+                <dd style={{ overflowWrap: "anywhere" }}>{path}</dd>
+              </div>
+            ))}
+          </dl>
+          {snapshot.busy ? (
+            <Alert severity="info">有运行中的任务，清理暂不可用。</Alert>
+          ) : (
+            <Stack>
+              {snapshot.candidates.map((file) => (
+                <FormControlLabel
+                  key={file.path}
+                  sx={{ overflowWrap: "anywhere" }}
+                  label={`${file.path} · ${(file.bytes / 1024 ** 2).toFixed(1)} MiB`}
+                  control={
+                    <Checkbox
+                      checked={selected.includes(file.path)}
+                      disabled={busy}
+                      onChange={(_, checked) =>
+                        setSelected((s) => (checked ? [...s, file.path] : s.filter((p) => p !== file.path)))
+                      }
+                    />
+                  }
+                />
+              ))}
+              <Button
+                disabled={busy || !selected.length}
+                onClick={() =>
+                  void run(() => post("/maintenance/cleanup", { revision: snapshot.cleanup_revision, paths: selected }))
+                }
+              >
+                将所选文件移入恢复目录
+              </Button>
+            </Stack>
+          )}
+          {snapshot.recoveries.map((item) => (
+            <Stack key={item.id} direction="row" sx={{ alignItems: "center", flexWrap: "wrap", gap: 1 }}>
+              <Typography>{new Date(item.created_at * 1000).toLocaleString()} · 可恢复清理</Typography>
+              <Button disabled={busy} onClick={() => void run(() => post(`/maintenance/restore/${item.id}`))}>
+                恢复文件
+              </Button>
+            </Stack>
+          ))}
+        </>
+      )}
+      {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
+    </section>
+  );
+}
+
+function DiagnosticsSection() {
+  const [report, setReport] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  return (
+    <section className="panel settings-panel">
+      <Typography variant="h6">运行诊断</Typography>
+      <Typography variant="body2" color="text.secondary" sx={{ my: 1 }}>
+        预览版本、能力、媒体下载源状态、任务错误类别与输出会话数量，可下载后自行分享。
+      </Typography>
+      <Stack direction="row" spacing={1}>
+        <Button
+          variant="outlined"
+          size="small"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            setError("");
+            try {
+              setReport(JSON.stringify(await api("/diagnostics"), null, 2));
+            } catch (cause) {
+              setError((cause as Error).message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          生成诊断预览
+        </Button>
+        {report && (
+          <Button
+            size="small"
+            onClick={() => saveBlob(new Blob([report], { type: "application/json" }), "biliktv-diagnostics.json")}
+          >
+            下载诊断
+          </Button>
+        )}
+      </Stack>
+      {report && <pre style={{ overflowX: "auto", maxHeight: 320, marginTop: 12 }}>{report}</pre>}
+      {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
+    </section>
+  );
+}
+// #endregion
+
+// #region Provider Auth Card
+function ProviderAuthSection({
+  provider,
+  stopped,
+  onError,
+  onMessage,
+}: {
+  provider: SourceProviderInfo;
+  stopped: boolean;
+  onError: (msg: string) => void;
+  onMessage: (msg: string) => void;
+}) {
+  const [account, setAccount] = useState<ProviderAccountState>({ authenticated: false });
+  const [qr, setQr] = useState<{ id: string; image: string }>();
+  const [qrMessage, setQrMessage] = useState(provider.auth?.qr_prompt || "请使用手机客户端扫码登录");
+  const [busy, setBusy] = useState(false);
+
+  const basePath = `/providers/${encodeURIComponent(provider.id)}/account`;
+
+  useEffect(() => {
+    if (!provider.available) return;
+    api<ProviderAccountState>(basePath)
+      .then(setAccount)
+      .catch(() => setAccount({ available: false, authenticated: false }));
+  }, [basePath, provider.available]);
+
+  useEffect(() => {
+    if (!qr || !provider.available) return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const result = await api<{ authenticated: boolean; status?: string }>(`${basePath}/qr/${qr.id}`);
+        if (!active) return;
+        if (result.authenticated || result.status === "authenticated") {
+          setAccount({ available: true, authenticated: true });
+          setQr(undefined);
+          onMessage(`${provider.name} 账号已登录。`);
+        } else if (result.status === "expired") {
+          setQr(undefined);
+          setQrMessage("二维码已过期，请重新生成");
+        } else if (result.status === "scanned") {
+          setQrMessage("扫码成功，请在手机上确认登录");
+        }
+      } catch (cause) {
+        if (active) onError((cause as Error).message);
+      }
+    }, 2500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [qr, basePath, provider.available, provider.name, onError, onMessage]);
+
+  return (
+    <section className="panel settings-panel">
+      <div className="section-heading">
+        <div>
+          <Typography variant="h6">{provider.auth?.title || `${provider.name} 账号登录`}</Typography>
+          <Typography variant="body2" color="text.secondary">
+            {provider.auth?.description || "登录凭证仅加密保存在本机系统凭据库中。"}
+          </Typography>
+        </div>
+        <Chip
+          size="small"
+          color={!provider.available ? "warning" : account.authenticated ? "success" : "default"}
+          label={
+            !provider.available
+              ? "组件未启用"
+              : account.authenticated
+                ? "已登录"
+                : "未登录（使用游客权限）"
+          }
+        />
+      </div>
+
+      {!provider.available ? (
+        <Alert severity="info">
+          {provider.unavailable_reason || `${provider.name} 当前不可用`}。本地音视频上传、AI 分离打轴、工作台与欢唱房不受影响。
+        </Alert>
+      ) : account.authenticated ? (
+        <Button
+          variant="outlined"
+          disabled={busy || stopped}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await del(basePath);
+              setAccount({ available: true, authenticated: false });
+              onMessage(`已退出 ${provider.name} 账号`);
+            } catch (cause) {
+              onError((cause as Error).message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          退出登录
+        </Button>
+      ) : qr ? (
+        <div className="login-qr">
+          <img src={qr.image} alt={`${provider.name} 登录二维码`} />
+          <Typography variant="body2">{qrMessage}</Typography>
+          <Button size="small" onClick={() => setQr(undefined)}>
+            取消扫码
+          </Button>
+        </div>
+      ) : (
+        <Button
+          startIcon={<LoginRounded />}
+          variant="contained"
+          disabled={busy || stopped}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              setQr(await post(`${basePath}/qr`));
+              setQrMessage(provider.auth?.qr_prompt || "请使用手机客户端扫码登录");
+            } catch (cause) {
+              onError((cause as Error).message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          生成登录二维码
+        </Button>
+      )}
+    </section>
+  );
+}
+// #endregion
+
+// #region Main Settings View
 export default function SettingsView({
   settings,
+  capabilities,
   onSave,
 }: {
   settings: Preferences;
+  capabilities?: StudioCapabilities;
   onSave: (settings: Preferences) => void;
 }) {
   const [tab, setTab] = useState<"models" | "accounts" | "preferences" | "system">("models");
@@ -80,12 +367,11 @@ export default function SettingsView({
   const [message, setMessage] = useState("");
   const [shutdownOpen, setShutdownOpen] = useState(false);
   const [stopped, setStopped] = useState(false);
-  const [account, setAccount] = useState<{ authenticated: boolean; name?: string }>({ authenticated: false });
-  const [qr, setQr] = useState<{ id: string; image: string }>();
-  const [qrMessage, setQrMessage] = useState("使用哔哩哔哩手机客户端扫码登录");
   const [lyrics, setLyrics] = useState<LyricsConfig>();
   const [network, setNetwork] = useState<{ lan: boolean; public_url: string | null; connect_url?: string }>();
   const [showConnection, setShowConnection] = useState(false);
+
+  const authProviders = (capabilities?.sources || []).filter((item) => item.auth?.kind === "qr");
 
   const update = <K extends keyof Preferences>(key: K, value: Preferences[K]) =>
     setDraft((prev) => ({ ...prev, [key]: value }));
@@ -104,9 +390,6 @@ export default function SettingsView({
   };
 
   useEffect(() => {
-    api<typeof account>("/account")
-      .then(setAccount)
-      .catch((c) => setError((c as Error).message));
     api<LyricsConfig>("/lyrics/config")
       .then(setLyrics)
       .catch((c) => setError((c as Error).message));
@@ -114,33 +397,6 @@ export default function SettingsView({
       .then(setNetwork)
       .catch(() => {});
   }, []);
-
-  useEffect(() => {
-    if (!qr) return;
-    let active = true;
-    const timer = window.setInterval(async () => {
-      try {
-        const result = await api<{ authenticated: boolean; code: number }>(`/account/qr/${qr.id}`);
-        if (!active) return;
-        if (result.authenticated) {
-          setAccount({ authenticated: true });
-          setQr(undefined);
-          setMessage("哔哩哔哩账号已登录，现可下载大会员或高画质视频流。");
-        } else if (result.code === 86038) {
-          setQr(undefined);
-          setQrMessage("二维码已过期，请重新生成");
-        } else if (result.code === 86090) {
-          setQrMessage("扫码成功，请在手机上点击确认登录");
-        }
-      } catch (cause) {
-        if (active) setError((cause as Error).message);
-      }
-    }, 2500);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [qr]);
 
   const selectedProvider = lyrics?.providers[lyrics.provider] || {};
   const providerField = (key: keyof ProviderConfig, value: string) => {
@@ -160,7 +416,7 @@ export default function SettingsView({
         <div>
           <Typography variant="h4">系统设置与模型中心</Typography>
           <Typography color="text.secondary">
-            管理本地 AI 推理模型、B 站与搜词凭证、默认偏好以及磁盘清理。
+            管理本地 AI 推理模型、媒体下载源与搜词凭据、默认偏好以及磁盘清理。
           </Typography>
         </div>
       </div>
@@ -184,7 +440,7 @@ export default function SettingsView({
         sx={{ mb: 3, borderBottom: 1, borderColor: "divider" }}
       >
         <Tab value="models" icon={<MemoryRounded fontSize="small" />} iconPosition="start" label="本地 AI 模型" />
-        <Tab value="accounts" icon={<VpnKeyOutlined fontSize="small" />} iconPosition="start" label="账号与在线搜词" />
+        <Tab value="accounts" icon={<VpnKeyOutlined fontSize="small" />} iconPosition="start" label="下载源与在线搜词" />
         <Tab value="preferences" icon={<TuneRounded fontSize="small" />} iconPosition="start" label="默认创作与画面" />
         <Tab value="system" icon={<StorageRounded fontSize="small" />} iconPosition="start" label="存储、网络与诊断" />
       </Tabs>
@@ -193,59 +449,21 @@ export default function SettingsView({
 
       {tab === "accounts" && (
         <Stack spacing={3}>
-          <section className="panel settings-panel">
-            <div className="section-heading">
-              <div>
-                <Typography variant="h6">哔哩哔哩账号登录</Typography>
-                <Typography variant="body2" color="text.secondary">
-                  登录后可获取更高清晰度的视频源（如 1080P60 / 4K）。登录凭证仅保存在本机。
-                </Typography>
-              </div>
-              <Chip
-                size="small"
-                color={account.authenticated ? "success" : "default"}
-                label={account.authenticated ? "已登录" : "未登录（使用游客清晰度）"}
-              />
-            </div>
-
-            {account.authenticated ? (
-              <Button
-                variant="outlined"
-                disabled={Boolean(busy) || stopped}
-                onClick={() =>
-                  void run("logout", async () => {
-                    await del("/account");
-                    setAccount({ authenticated: false });
-                    setMessage("已退出哔哩哔哩账号");
-                  })
-                }
-              >
-                退出登录
-              </Button>
-            ) : qr ? (
-              <div className="login-qr">
-                <img src={qr.image} alt="哔哩哔哩登录二维码" />
-                <Typography variant="body2">{qrMessage}</Typography>
-                <Button size="small" onClick={() => setQr(undefined)}>
-                  取消扫码
-                </Button>
-              </div>
-            ) : (
-              <Button
-                startIcon={<LoginRounded />}
-                variant="contained"
-                disabled={Boolean(busy) || stopped}
-                onClick={() =>
-                  void run("qr", async () => {
-                    setQr(await post("/account/qr"));
-                    setQrMessage("请打开哔哩哔哩手机 App 扫码登录");
-                  })
-                }
-              >
-                生成登录二维码
-              </Button>
-            )}
-          </section>
+          {authProviders.map((provider) => (
+            <ProviderAuthSection
+              key={provider.id}
+              provider={provider}
+              stopped={stopped}
+              onError={(msg) => {
+                setMessage("");
+                setError(msg);
+              }}
+              onMessage={(msg) => {
+                setError("");
+                setMessage(msg);
+              }}
+            />
+          ))}
 
           {lyrics && (
             <section className="panel settings-panel">
@@ -253,7 +471,7 @@ export default function SettingsView({
                 <div>
                   <Typography variant="h6">联网搜索歌词 API（可选）</Typography>
                   <Typography variant="body2" color="text.secondary">
-                    本地 AI 自动听写无需任何密钥；若希望联网检索原版歌词文本，可在此填写大模型 API 密钥。
+                    本地 AI 自动听写及公开词库（萌娘百科 / LRCLIB）无需任何密钥；如需大模型联网检索歌词，可在此配置 API Key。
                   </Typography>
                 </div>
                 <Chip
@@ -383,7 +601,7 @@ export default function SettingsView({
                 value={draft.language}
                 onChange={(e) => update("language", e.target.value as LanguageCode)}
               >
-                {LANGUAGES.map(([code, label]) => (
+                {LANGUAGE_OPTIONS.map(([code, label]) => (
                   <MenuItem key={code} value={code}>
                     {label}
                   </MenuItem>
@@ -409,7 +627,7 @@ export default function SettingsView({
               >
                 <MenuItem value="gender">自动区分男声 / 女声</MenuItem>
                 <MenuItem value="off">单人主唱（不拆分）</MenuItem>
-                <MenuItem value="voices">多人音色聚类（实验）</MenuItem>
+                <MenuItem value="voices">区分同性别多名演唱者</MenuItem>
               </TextField>
             </div>
           </section>
@@ -516,7 +734,9 @@ export default function SettingsView({
             </Typography>
             {network?.lan && network.connect_url ? (
               <Stack spacing={1.5} sx={{ mt: 2 }}>
-                <Alert severity="warning">此链接包含完整管理权限，请仅发给自己的设备；朋友点歌请使用欢唱房的「手机扫码点歌台」。</Alert>
+                <Alert severity="warning">
+                  此链接包含完整管理权限，请仅发给自己的设备；朋友点歌请使用欢唱房的「手机扫码点歌台」。
+                </Alert>
                 <Stack direction="row" spacing={1}>
                   <Button variant="outlined" size="small" onClick={() => setShowConnection((v) => !v)}>
                     {showConnection ? "隐藏管理链接" : "显示管理链接"}
@@ -555,8 +775,8 @@ export default function SettingsView({
             )}
           </section>
 
-          <StoragePanel />
-          <DiagnosticsPanel />
+          <StorageSection />
+          <DiagnosticsSection />
 
           <section className="panel settings-panel">
             <Typography variant="h6">关闭后台服务</Typography>
@@ -607,3 +827,4 @@ export default function SettingsView({
     </div>
   );
 }
+// #endregion

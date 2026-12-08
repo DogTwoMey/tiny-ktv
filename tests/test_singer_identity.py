@@ -187,3 +187,31 @@ def test_scripted_worker_uses_44100_audio_and_does_not_retry_cuda_errors(tmp_pat
     with pytest.raises(RuntimeError, match="CUDA out of memory"):
         worker.run(request)
     assert calls == ["cuda"]
+
+
+def test_worker_supports_3dspeaker_fusion_encoder(tmp_path, monkeypatch):
+    from biliktv.media import singer_identity_worker as worker
+
+    manifest = library(tmp_path)
+    value = json.loads(manifest.read_text(encoding="utf-8"))
+    value["settings"]["encoder"] = "3dspeaker-fusion"
+    manifest.write_text(json.dumps(value), encoding="utf-8")
+    reference = load_library(manifest)
+    assert reference["settings"]["encoder"] == "3dspeaker-fusion"
+    w1, w2 = tmp_path / "eres.onnx", tmp_path / "camp.onnx"
+    w1.write_bytes(b"eres")
+    w2.write_bytes(b"camp")
+    request = {
+        **reference,
+        "events": cue_events({"duration": 2, "cues": [{"start": 0, "end": 2}]}),
+        "duration": 2,
+        "vocals": str(tmp_path / "a.wav"),
+        "model": str(w1),
+        "models": [str(w1), str(w2)],
+        "encoder": "3dspeaker-fusion",
+    }
+    monkeypatch.setattr(worker, "_encode_onnx_16k", lambda _chunks, path: np.ones(192) / np.sqrt(192) if path == w1 else np.ones(192) / np.sqrt(192))
+    result = worker.run(request)
+    assert result["events"][0]["status"] == "known_identity"
+    assert result["receipt"]["format"] == "onnx"
+    assert result["receipt"]["embedding_dimension"] == 384

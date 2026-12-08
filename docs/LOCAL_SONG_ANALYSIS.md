@@ -41,7 +41,7 @@ Sony BYOL 使用官方 44.1 kHz TorchScript 权重，缓存项为 `singer-identi
 .\.venv\Scripts\python.exe -m biliktv.singer_identity "D:\Songs\Example\project.json" "D:\Songs\Example\vocals.wav" "D:\Songs\Example\singer-references\library.json" --output "D:\Songs\Example\singer-identity.json"
 ```
 
-该命令输出身份分析 JSON；Web 任务负责把结果绑定到工程修订和人声音轨。输出路径不得覆盖输入工程、模型或参考素材。
+该命令输出身份分析 JSON；Web 任务负责把结果绑定到工程修订和人声音轨。输出路径不得覆盖输入工程、模型或参考素材。参考库 `settings.encoder` 可选 `sony-byol`（默认）或 `3dspeaker-fusion`；同性别盲聚类与双声纹模型融合设计及实测见[同性别音色区分与评估](TIMBRE_DIARIZATION.md)。
 
 ## 和声、节拍与证据
 

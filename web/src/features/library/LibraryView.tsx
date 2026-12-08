@@ -31,12 +31,12 @@ import {
   SearchRounded,
   TuneRounded,
 } from "@mui/icons-material";
-import { api, del, downloadUrl, post } from "../../api";
+import { del, downloadUrl, post, uploadBinary } from "../../api";
 import type { Preflight } from "../../capabilities";
 import { jobDestination, jobTitle, libraryProjects, processingJobs, projectExports, visibleJobs } from "../../jobs";
 import { formatTime } from "../../lyrics";
-import type { Asset, Job, Settings, StudioCapabilities } from "../../types";
-import { songContext, type LibraryView, type StudioTab } from "../../workspace";
+import { hasAvailableSource, type Asset, type Job, type Settings, type StudioCapabilities, type StudioTab, type WorkspaceTask } from "../../types";
+import { songContext, type LibraryFilterState } from "../../workspace";
 import QuickCreateCard from "./QuickCreateCard";
 
 const JOB_STATUS_LABELS: Record<Job["status"], string> = {
@@ -217,10 +217,10 @@ export default function LibraryView({
   jobs: Job[];
   settings: Settings;
   capabilities: StudioCapabilities;
-  view: LibraryView;
-  onView: (view: LibraryView) => void;
+  view: LibraryFilterState;
+  onView: (view: LibraryFilterState) => void;
   onSing: (asset: Asset) => void;
-  onOpenStudio: (asset: Asset, tab?: StudioTab) => void;
+  onOpenStudio: (asset: Asset, tab?: StudioTab, task?: WorkspaceTask) => void;
   onQueue: (asset: Asset) => void;
   onJob: (job: Job) => void;
   onOpenJob: (job: Job) => void;
@@ -297,7 +297,7 @@ export default function LibraryView({
         <div>
           <Typography variant="h5">我的曲库</Typography>
           <Typography variant="body2" color="text.secondary">
-            {projects.length ? `共 ${projects.length} 首歌曲 · 点击「去欢唱」立即开唱，或进「制作工作台」调伴奏与歌词` : "制作完成的歌曲会自动收纳在这里"}
+            {projects.length ? `共 ${projects.length} 首歌曲 · 点击「去欢唱」立即开唱，或点「编辑歌曲」调整伴奏与歌词` : "制作完成的歌曲会自动收纳在这里"}
           </Typography>
         </div>
         <Button startIcon={<FileUploadOutlined />} variant="outlined" size="small" onClick={() => setImportOpen(true)}>
@@ -355,7 +355,9 @@ export default function LibraryView({
             <LibraryMusicRounded sx={{ fontSize: 38, color: "text.secondary" }} />
             <Typography variant="subtitle1">你的私人曲库还是空的</Typography>
             <Typography variant="body2" color="text.secondary">
-              在上方粘贴 B 站视频链接、上传本地音视频，或点击「一键生成 16 秒离线示例曲」即可立即体验。
+              {hasAvailableSource(capabilities)
+                ? "在上方粘贴在线视频链接、上传本地音视频，或点击「一键生成 16 秒离线示例曲」即可立即体验。"
+                : "在上方上传本地音视频，或点击「一键生成 16 秒离线示例曲」即可立即体验。"}
             </Typography>
           </div>
         )
@@ -463,7 +465,7 @@ export default function LibraryView({
                         startIcon={<TuneRounded />}
                         onClick={() => leave(asset, () => onOpenStudio(asset))}
                       >
-                        制作工作台
+                        编辑歌曲
                       </Button>
                     ) : (
                       <Button
@@ -506,7 +508,7 @@ export default function LibraryView({
             onClick={() => {
               const target = menuAnchor!.asset;
               setMenuAnchor(null);
-              leave(target, () => onOpenStudio(target, "export"));
+              leave(target, () => onOpenStudio(target, "mix", "output"));
             }}
           >
             <DownloadRounded fontSize="small" sx={{ mr: 1 }} /> 导出 MP4 / WAV / 分轨包
@@ -591,14 +593,7 @@ export default function LibraryView({
               setError("");
               void (async () => {
                 try {
-                  const uploaded = await api<{ id: string }>("/uploads/project", {
-                    method: "POST",
-                    headers: {
-                      "X-Filename": encodeURIComponent(selected.name),
-                      "Content-Type": "application/octet-stream",
-                    },
-                    body: selected,
-                  });
+                  const uploaded = await uploadBinary<{ id: string }>(selected, selected.name, "project");
                   const job = await post<Job>("/assets/import-upload", { upload_id: uploaded.id });
                   onJob(job);
                   setImportOpen(false);

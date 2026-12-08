@@ -197,7 +197,16 @@ def test_authenticated_api_prepares_without_ai_and_shutdown_cancels(catalog, tmp
 
 
 def test_catalog_hashes_and_paths_are_fixed():
-    assert set(CATALOG.keys()) == {"vocal", "gender", "small", "turbo", "large-v3", "kana", "sony-singer-identity"}
+    assert set(CATALOG.keys()) == {
+        "vocal",
+        "karaoke",
+        "gender",
+        "small",
+        "turbo",
+        "large-v3",
+        "3dspeaker-timbre",
+        "sony-singer-identity",
+    }
     for spec in CATALOG.values():
         assert spec.get("runtime_status", "integrated") == "integrated"
         for name, url, size, digest in spec["files"]:

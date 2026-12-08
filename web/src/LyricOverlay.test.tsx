@@ -101,3 +101,61 @@ it("renders saved Japanese readings during karaoke playback in a mixed-language 
   expect(frame).toContain("<ruby><span");
   expect(frame).toContain("<rt>ひそ</rt></ruby>");
 });
+
+it("skips ultra-short estimated harmony placeholders when previewing the next KTV line", () => {
+  const project: Project = {
+    version: 1, title: "HarmonyPreview", language: "zh", video: "video.mp4", audio: "audio.wav",
+    duration: 30, key: 0,
+    subtitle_style: { mode: "static", layout: "ktv", font_size: 48, color: "#FFD54F",
+      bottom: 110, next_line: true, countdown: false },
+    cues: [
+      { start: 20.46, end: 24.72, role: "female", tokens: [{ text: "进土壤 长成了愿望和新故乡", ruby: "" }], reviewed: false },
+      { start: 24.72, end: 24.96, role: "female", tokens: [{ text: "(Bora sana, Bora sana)", ruby: "" }], reviewed: false,
+        alignment: { uncertain: true, estimated: true, probability: 0 } },
+      { start: 24.96, end: 26.56, role: "female", tokens: [{ text: "我的朋友", ruby: "" }], reviewed: false },
+    ],
+  };
+  const frame = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={22.5} />);
+  expect(frame).toContain("进土壤 长成了愿望和新故乡");
+  expect(frame).toContain("我的朋友");
+  expect(frame).not.toContain("(Bora sana, Bora sana)");
+});
+
+it("renders active harmony cues centered above alternating KTV lines and hides them at their exact end time", () => {
+  const project: Project = {
+    version: 1, title: "CenteredHarmony", language: "zh", video: "video.mp4", audio: "audio.wav",
+    duration: 30, key: 0,
+    subtitle_style: { mode: "static", layout: "ktv", font_size: 48, color: "#FFD54F",
+      bottom: 110, next_line: true, countdown: false },
+    cues: [
+      { start: 20.46, end: 24.72, role: "female", tokens: [{ text: "进土壤 长成了愿望和新故乡", ruby: "" }], reviewed: true },
+      { start: 22.72, end: 25.08, tokens: [{ text: "(Bora sana, Bora sana)", ruby: "" }], reviewed: true },
+      { start: 25.2, end: 26.8, role: "female", tokens: [{ text: "我的朋友", ruby: "" }], reviewed: true },
+    ],
+  };
+  const beforeLeadIn = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={20.5} />);
+  expect(beforeLeadIn).not.toContain("(Bora sana, Bora sana)");
+
+  const leadIn = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={21.2} />);
+  expect(leadIn).toContain("harmony-tier");
+  expect(leadIn).toContain("current-lyric harmony-lyric lyric-side-center harmony-upcoming");
+  expect(leadIn).toContain("(Bora sana, Bora sana)");
+
+  const duringBoth = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={23.5} />);
+  expect(duringBoth).toContain("harmony-tier");
+  expect(duringBoth).toContain("current-lyric harmony-lyric lyric-side-center harmony-active");
+  expect(duringBoth).toContain("harmony-label\" style=\"color:#DFD2FF\">和声</span>");
+  expect(duringBoth).toContain("current-lyric singer-female lyric-side-left");
+  // Next regular line stays on the opposite right KTV side despite the intervening harmony cue at index 1
+  expect(duringBoth).toContain("next-lyric lyric-side-right");
+  expect(duringBoth).toContain("我的朋友");
+
+  const tailOnly = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={24.9} />);
+  expect(tailOnly).toContain("(Bora sana, Bora sana)");
+  expect(tailOnly).toContain("harmony-main-spacer");
+  expect(tailOnly).not.toContain("进土壤 长成了愿望和新故乡");
+
+  const vanished = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={25.08} />);
+  expect(vanished).not.toContain("(Bora sana, Bora sana)");
+  expect(vanished).toContain("next-lyric lyric-side-right");
+});

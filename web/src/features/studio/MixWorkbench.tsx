@@ -3,7 +3,6 @@ import {
   Alert,
   Button,
   Checkbox,
-  Chip,
   CircularProgress,
   FormControlLabel,
   IconButton,
@@ -23,12 +22,22 @@ import {
   PlayArrowRounded,
   SaveOutlined,
 } from "@mui/icons-material";
-import { api, mediaUrl, post, put } from "../../api";
-import type { Preflight } from "../../capabilities";
+import { api, mediaUrl, post, put, uploadBinary } from "../../api";
+import type { OperationRequest, Preflight } from "../../capabilities";
 import { formatTime } from "../../lyrics";
 import Player from "../../Player";
-import type { Asset, Job, MixMarker, MixSettings, Project, Settings } from "../../types";
-import { songContext, type EditActions } from "../../workspace";
+import type {
+  Asset,
+  Job,
+  MixMarker,
+  MixSettings,
+  PlaybackClock,
+  PracticeBookmark,
+  Project,
+  Settings,
+} from "../../types";
+import { rememberSong, songContext, type EditActions } from "../../workspace";
+import RecordingReview from "./RecordingReview";
 
 // #region Types
 interface ProductionInfo {
@@ -85,15 +94,31 @@ export default function MixWorkbench({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const [mode, setMode] = useState<"all" | "male" | "female">("all");
-  const [modelId, setModelId] = useState<"vocal" | "gender">("vocal");
-  const [quality, setQuality] = useState<"standard" | "quality">("standard");
+  const [reviewPlaying, setReviewPlaying] = useState(false);
+  const [savingBookmarks, setSavingBookmarks] = useState(false);
+
+  const hasTimedCues = project.cues.some((cue) => !cue.alignment?.estimated && cue.end > cue.start);
+  const defaultSplitGender =
+    Boolean(project.stems?.male || project.stems?.female) ||
+    project.singer_mode === "gender" ||
+    project.singer_mode === "voices" ||
+    settings.singer_mode === "voices";
+  const defaultSplitVoices = project.singer_mode === "voices" || settings.singer_mode === "voices";
+
+  const [splitHarmony, setSplitHarmony] = useState(
+    Boolean(project.stems?.harmony) ||
+      project.cues.some((c) => /^\s*[(（]|^(?:和声|合音|伴唱)/i.test(c.tokens.map((t) => t.text).join(""))),
+  );
+  const [splitGender, setSplitGender] = useState(defaultSplitGender);
+  const [splitVoices, setSplitVoices] = useState(defaultSplitVoices);
+  const [highQualitySep, setHighQualitySep] = useState(false);
   const [stemName, setStemName] = useState("harmony");
   const [previewJobId, setPreviewJobId] = useState("");
   const [previewAssetId, setPreviewAssetId] = useState("");
   const [readyPreset, setReadyPreset] = useState<PreparedPreset>();
 
   const stemInput = useRef<HTMLInputElement>(null);
+  const clock = useRef<PlaybackClock>({ time: 0, playing: false, rate: 1 });
   const dirtyRef = useRef(false);
   const savingRef = useRef(false);
   const latestMixRef = useRef<MixSettings | undefined>(mix);
@@ -159,12 +184,18 @@ export default function MixWorkbench({
       } else {
         if (preset && preset.jobId === finished.id) setReadyPreset(preset);
         await loadProduction();
-        setMessage("新分轨已就绪。");
+        const hasVoiceRoles =
+          freshProject.singer_mode === "voices" && Object.keys(freshProject.singers || {}).length > 0;
+        setMessage(
+          hasVoiceRoles
+            ? "新分轨与多角色声线已就绪，展开男声/女声旁箭头即可单独调节各角色。"
+            : "新分轨已就绪并挂载到混音台。",
+        );
       }
     })();
   }, [jobs, asset.id]);
 
-  // Watch 20-second audition job completion.
+  // Watch 20-second master audition job completion.
   useEffect(() => {
     if (!previewJobId) return;
     const job = jobs.find((item) => item.id === previewJobId);
@@ -186,6 +217,9 @@ export default function MixWorkbench({
   };
 
   const updateMix = (patch: Partial<MixSettings>) => {
+    if (patch.tempo !== undefined && Number.isFinite(patch.tempo)) {
+      rememberSong(asset.id, { rate: patch.tempo }, true);
+    }
     setMix((prev) => {
       if (!prev) return prev;
       const next = { ...prev, ...patch };
@@ -235,6 +269,26 @@ export default function MixWorkbench({
     }
   };
 
+  const saveBookmarks = async (bookmarks: PracticeBookmark[]) => {
+    if (savingBookmarks) return;
+    setSavingBookmarks(true);
+    setError("");
+    try {
+      if (dirtyRef.current) await persistMix();
+      const saved = await put<Project>(`/assets/${asset.id}/edits`, {
+        revision: latestRevisionRef.current,
+        practice_bookmarks: bookmarks,
+      });
+      latestRevisionRef.current = saved.revision;
+      onProjectChange(saved);
+      setMessage("循环练习书签已保存。");
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setSavingBookmarks(false);
+    }
+  };
+
   // Debounced auto-save so adjustments persist without manual commit rituals.
   useEffect(() => {
     if (!dirtyRef.current || activeJob || !mix) return;
@@ -263,10 +317,21 @@ export default function MixWorkbench({
       setBusy("separate");
       setError("");
       try {
-        const separateMode = ids.includes("female") ? "male" : ids.includes("male") ? "female" : "all";
-        const selectedModel = separateMode === "all" ? "vocal" : "gender";
+        const needHarmony = ids.includes("harmony");
+        const separateMode = ids.includes("female")
+          ? "male"
+          : ids.includes("male")
+            ? "female"
+            : needHarmony
+              ? "harmony"
+              : "all";
+        const selectedModel = separateMode === "harmony" ? "karaoke" : separateMode === "all" ? "vocal" : "gender";
+        const reqs: OperationRequest[] = [{ id: "separate", model_id: selectedModel }];
+        if (needHarmony && selectedModel !== "karaoke") {
+          reqs.push({ id: "separate", model_id: "karaoke" });
+        }
         if (
-          !(await preflight([{ id: "separate", model_id: selectedModel }], {
+          !(await preflight(reqs, {
             label: `提取${label}`,
             assetId: asset.id,
             revision: project.revision,
@@ -279,6 +344,7 @@ export default function MixWorkbench({
           mode: separateMode,
           quality: "standard",
           model_id: selectedModel,
+          split_harmony: needHarmony,
         });
         pendingPresetRef.current = { jobId: job.id, ids, label };
         onJob(job);
@@ -295,7 +361,7 @@ export default function MixWorkbench({
     return (
       <div className="loading">
         <CircularProgress size={22} />
-        <Typography color="text.secondary">正在加载音轨与混音台…</Typography>
+        <Typography color="text.secondary">正在加载伴奏与混音台…</Typography>
       </div>
     );
   }
@@ -355,21 +421,206 @@ export default function MixWorkbench({
             project={project}
             settings={settings}
             compact
+            suspended={reviewPlaying}
             seek={seek}
+            initialStems={info.stems}
             onPreparePreset={info.can_separate ? preparePreset : undefined}
             onTime={setTime}
+            onClock={(value) => {
+              clock.current = value;
+            }}
             mixResetKey={mixResetKey}
             initialTime={time}
             mixRecipe={mix}
             onTrackMixChange={(gains, singer_gains, singer_solo) => updateMix({ gains, singer_gains, singer_solo })}
+            onRateChange={(nextRate) => updateMix({ tempo: Math.round(nextRate * 100) / 100 })}
+            onSavePractice={(bookmarks) => void saveBookmarks(bookmarks)}
+            practiceSaving={savingBookmarks}
           />
 
           <section className="panel production-panel">
+            <Typography variant="h6">AI 伴奏与分轨提取</Typography>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+              从原片提取纯伴奏与人声分轨（不覆盖原视频），完成后自动挂载到上方混音台。
+            </Typography>
+
+            <Stack spacing={0.25}>
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    size="small"
+                    checked={splitHarmony}
+                    disabled={Boolean(busy) || Boolean(activeJob)}
+                    onChange={(e) => setSplitHarmony(e.target.checked)}
+                  />
+                }
+                label="提取独立和声 / 伴唱轨（消去主唱时可保留伴唱和声）"
+              />
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    size="small"
+                    checked={splitGender}
+                    disabled={Boolean(busy) || Boolean(activeJob)}
+                    onChange={(e) => setSplitGender(e.target.checked)}
+                  />
+                }
+                label="拆分男声 / 女声分轨（对唱曲可单独静音其中一方）"
+              />
+              {splitGender && (
+                <FormControlLabel
+                  sx={{ pl: 3 }}
+                  control={
+                    <Checkbox
+                      size="small"
+                      checked={splitVoices && hasTimedCues}
+                      disabled={!hasTimedCues || Boolean(busy) || Boolean(activeJob)}
+                      onChange={(e) => setSplitVoices(e.target.checked)}
+                    />
+                  }
+                  label={
+                    hasTimedCues
+                      ? "按歌词声纹进一步细分多名同性别演唱者"
+                      : "按歌词细分多角色（需先在「歌词与打轴」完成时间轴）"
+                  }
+                />
+              )}
+            </Stack>
+
+            <Stack direction="row" spacing={1.5} sx={{ mt: 1.75, alignItems: "center", flexWrap: "wrap" }}>
+              <Button
+                variant="contained"
+                startIcon={<AutoFixHighRounded />}
+                disabled={!info.can_separate || Boolean(busy) || Boolean(activeJob)}
+                onClick={async () => {
+                  setBusy("separate");
+                  setError("");
+                  try {
+                    const willSplitVoices = splitGender && splitVoices && hasTimedCues;
+                    const effectiveModelId = splitGender ? "gender" : splitHarmony ? "karaoke" : "vocal";
+                    const reqs: OperationRequest[] = [{ id: "separate", model_id: effectiveModelId }];
+                    if (splitHarmony && effectiveModelId !== "karaoke") {
+                      reqs.push({ id: "separate", model_id: "karaoke" });
+                    }
+                    if (willSplitVoices) {
+                      reqs.push({ id: "singers", model_id: "3dspeaker-timbre" });
+                    }
+                    if (
+                      !(await preflight(reqs, {
+                        label: willSplitVoices ? "AI 分轨与多角色声线拆分" : "AI 音轨分离",
+                        assetId: asset.id,
+                        revision: project.revision,
+                      }))
+                    ) {
+                      return;
+                    }
+                    if (dirtyRef.current) await persistMix();
+                    const job = await post<Job>(`/assets/${asset.id}/separate`, {
+                      mode: "all",
+                      quality: highQualitySep ? "quality" : "standard",
+                      model_id: effectiveModelId,
+                      split_voices: willSplitVoices,
+                      split_harmony: splitHarmony,
+                    });
+                    onJob(job);
+                    setMessage("已加入分轨提取队列，完成后将自动挂载到混音台。");
+                  } catch (cause) {
+                    setError((cause as Error).message);
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+              >
+                开始提取分轨
+              </Button>
+              {info.inference && (
+                <Typography variant="caption" color="text.secondary">
+                  上次推理：{info.inference.device.toUpperCase()}
+                </Typography>
+              )}
+              {!info.can_separate && (
+                <Typography variant="caption" color="text.secondary">
+                  此工程未包含原始音轨，可在下方导入已有外部声部。
+                </Typography>
+              )}
+            </Stack>
+
+            <details style={{ marginTop: 14 }}>
+              <summary>精细降噪与导入外部乐器分轨</summary>
+              <Stack spacing={1.5} sx={{ mt: 1.5 }}>
+                <FormControlLabel
+                  control={
+                    <Checkbox
+                      size="small"
+                      checked={highQualitySep}
+                      disabled={Boolean(busy) || Boolean(activeJob)}
+                      onChange={(e) => setHighQualitySep(e.target.checked)}
+                    />
+                  }
+                  label="启用高重叠精细降噪提取（耗时更长，适合复杂混响曲目）"
+                />
+                <Stack direction="row" spacing={1.5} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+                  <TextField
+                    select
+                    size="small"
+                    label="外部声部"
+                    value={stemName}
+                    onChange={(e) => setStemName(e.target.value)}
+                    sx={{ minWidth: 150 }}
+                  >
+                    {EXTERNAL_STEMS.map(([value, label]) => (
+                      <MenuItem key={value} value={value}>
+                        {label}
+                      </MenuItem>
+                    ))}
+                  </TextField>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    startIcon={<FileUploadOutlined />}
+                    disabled={Boolean(busy) || Boolean(activeJob)}
+                    onClick={() => stemInput.current?.click()}
+                  >
+                    上传与原曲 0 秒对齐的音频
+                  </Button>
+                  <input
+                    ref={stemInput}
+                    type="file"
+                    hidden
+                    accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg,.opus"
+                    onChange={(event) => {
+                      const selected = event.target.files?.[0];
+                      event.target.value = "";
+                      if (!selected) return;
+                      void (async () => {
+                        setBusy("stem");
+                        setError("");
+                        try {
+                          if (dirtyRef.current) await persistMix();
+                          const uploaded = await uploadBinary<{ id: string }>(selected, selected.name);
+                          onJob(await post<Job>(`/assets/${asset.id}/stems`, { upload_id: uploaded.id, name: stemName }));
+                          setMessage("外部分轨已上传，正在对齐导入。");
+                        } catch (cause) {
+                          setError((cause as Error).message);
+                        } finally {
+                          setBusy("");
+                        }
+                      })();
+                    }}
+                  />
+                </Stack>
+              </Stack>
+            </details>
+          </section>
+        </Stack>
+
+        <Stack spacing={2.5}>
+          <section className="panel production-panel">
             <div className="section-heading">
               <div>
-                <Typography variant="h6">升降调与变速试听</Typography>
+                <Typography variant="h6">升降调与速度</Typography>
                 <Typography variant="body2" color="text.secondary">
-                  上方音轨音量可实时试听；调整升降调或速度后，可生成当前位置 20 秒的高保真处理效果。
+                  播放器实时响应变调变速，自动保存并应用于成片导出。
                 </Typography>
               </div>
               {dirtyRef.current && (
@@ -395,230 +646,9 @@ export default function MixWorkbench({
                   </Button>
                 }
               >
-                已启用按演唱角色独立音量控制，导出时将按歌词角色时段自动混音。
+                已启用按演唱角色独立音量，导出时按歌词角色时段自动混音。
               </Alert>
             )}
-
-            <Stack direction="row" spacing={1.5} sx={{ alignItems: "center", flexWrap: "wrap" }}>
-              <Button
-                variant="outlined"
-                startIcon={previewJobId ? <CircularProgress size={16} /> : <GraphicEqRounded />}
-                disabled={Boolean(previewJobId) || !Object.keys(mix.gains).length || Boolean(activeJob)}
-                onClick={async () => {
-                  setError("");
-                  try {
-                    if (
-                      !(await preflight([{ id: "produce" }], {
-                        label: "生成 20 秒变调混音试听",
-                        assetId: asset.id,
-                        revision: project.revision,
-                      }))
-                    ) {
-                      return;
-                    }
-                    const saved = await persistMix();
-                    const previewStart = time >= project.duration - 1 ? 0 : Math.max(0, time);
-                    const job = await post<Job>(`/assets/${asset.id}/preview-mix`, {
-                      revision: saved.revision,
-                      mix,
-                      start: previewStart,
-                    });
-                    setPreviewJobId(job.id);
-                    setPreviewAssetId("");
-                    onJob(job);
-                  } catch (cause) {
-                    setError((cause as Error).message);
-                  }
-                }}
-              >
-                {previewJobId ? "正在渲染 20 秒试听…" : `从 ${formatTime(time)} 渲染 20 秒变调试听`}
-              </Button>
-              <Chip
-                size="small"
-                variant="outlined"
-                label={`${mix.key === 0 ? "原调" : `${mix.key > 0 ? "+" : ""}${mix.key} 半音`} · ${mix.tempo}× 速度`}
-              />
-            </Stack>
-
-            {previewAssetId && (
-              <audio
-                className="mix-preview-audio"
-                controls
-                autoPlay
-                src={mediaUrl(previewAssetId)}
-                aria-label="变调与混音试听"
-              />
-            )}
-          </section>
-
-          <section className="panel production-panel">
-            <Typography variant="h6">AI 伴奏分离与外部分轨</Typography>
-            <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-              重新提取伴奏或男女声分轨不会覆盖原视频，完成后自动挂载到上方混音台。
-            </Typography>
-
-            <div className="option-grid">
-              <TextField
-                select
-                size="small"
-                label="分离目标"
-                value={mode}
-                onChange={(event) => {
-                  const next = event.target.value as typeof mode;
-                  setMode(next);
-                  setModelId(next === "all" ? "vocal" : "gender");
-                }}
-              >
-                <MenuItem value="all">伴奏 + 完整人声（消原唱常用）</MenuItem>
-                <MenuItem value="male">拆分男声 / 女声（默认保留女声伴唱）</MenuItem>
-                <MenuItem value="female">拆分男声 / 女声（默认保留男声伴唱）</MenuItem>
-              </TextField>
-
-              <TextField
-                select
-                size="small"
-                label="分离引擎"
-                value={modelId}
-                onChange={(event) => setModelId(event.target.value as "vocal" | "gender")}
-              >
-                <MenuItem value="vocal" disabled={mode !== "all"}>
-                  UVR MDX · 伴奏与人声
-                </MenuItem>
-                <MenuItem value="gender">BS-Roformer · 男女声分离</MenuItem>
-              </TextField>
-
-              <TextField
-                select
-                size="small"
-                label="处理精度"
-                value={quality}
-                onChange={(event) => setQuality(event.target.value as "standard" | "quality")}
-              >
-                <MenuItem value="standard">标准速度</MenuItem>
-                <MenuItem value="quality">精细重叠降噪（较慢）</MenuItem>
-              </TextField>
-            </div>
-
-            <Stack direction="row" spacing={1.5} sx={{ mt: 2, alignItems: "center", flexWrap: "wrap" }}>
-              <Button
-                variant="contained"
-                startIcon={<AutoFixHighRounded />}
-                disabled={!info.can_separate || Boolean(busy) || Boolean(activeJob)}
-                onClick={async () => {
-                  setBusy("separate");
-                  setError("");
-                  try {
-                    if (
-                      !(await preflight([{ id: "separate", model_id: modelId }], {
-                        label: "AI 音轨分离",
-                        assetId: asset.id,
-                        revision: project.revision,
-                      }))
-                    ) {
-                      return;
-                    }
-                    if (dirtyRef.current) await persistMix();
-                    const job = await post<Job>(`/assets/${asset.id}/separate`, {
-                      mode,
-                      quality,
-                      model_id: modelId,
-                    });
-                    onJob(job);
-                    setMessage("已加入分轨提取队列，完成后自动刷新音轨。");
-                  } catch (cause) {
-                    setError((cause as Error).message);
-                  } finally {
-                    setBusy("");
-                  }
-                }}
-              >
-                开始提取分轨
-              </Button>
-              {!info.can_separate && (
-                <Typography variant="caption" color="text.secondary">
-                  此工程未包含原始音轨，可从下方直接上传已有伴奏声部。
-                </Typography>
-              )}
-              {info.inference && (
-                <Typography variant="caption" color="text.secondary">
-                  上次推理：{info.inference.device.toUpperCase()}
-                </Typography>
-              )}
-            </Stack>
-
-            <div className="divider-line" />
-
-            <Typography variant="subtitle2" sx={{ mb: 1 }}>
-              上传外部伴奏或乐器分轨
-            </Typography>
-            <Stack direction="row" spacing={1.5} sx={{ alignItems: "center", flexWrap: "wrap" }}>
-              <TextField
-                select
-                size="small"
-                label="声部类型"
-                value={stemName}
-                onChange={(event) => setStemName(event.target.value)}
-                sx={{ minWidth: 160 }}
-              >
-                {EXTERNAL_STEMS.map(([value, label]) => (
-                  <MenuItem key={value} value={value}>
-                    {label}
-                  </MenuItem>
-                ))}
-              </TextField>
-              <Button
-                variant="outlined"
-                startIcon={<FileUploadOutlined />}
-                disabled={Boolean(busy) || Boolean(activeJob)}
-                onClick={() => stemInput.current?.click()}
-              >
-                上传音频文件
-              </Button>
-              <Typography variant="caption" color="text.secondary">
-                请与原曲 0 秒对齐，支持 WAV / FLAC / MP3 / M4A
-              </Typography>
-              <input
-                ref={stemInput}
-                type="file"
-                hidden
-                accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg,.opus"
-                onChange={(event) => {
-                  const selected = event.target.files?.[0];
-                  event.target.value = "";
-                  if (!selected) return;
-                  void (async () => {
-                    setBusy("stem");
-                    setError("");
-                    try {
-                      if (dirtyRef.current) await persistMix();
-                      const uploaded = await api<{ id: string }>("/uploads", {
-                        method: "POST",
-                        headers: {
-                          "X-Filename": encodeURIComponent(selected.name),
-                          "Content-Type": "application/octet-stream",
-                        },
-                        body: selected,
-                      });
-                      onJob(await post<Job>(`/assets/${asset.id}/stems`, { upload_id: uploaded.id, name: stemName }));
-                      setMessage("外部分轨已上传，正在对齐导入。");
-                    } catch (cause) {
-                      setError((cause as Error).message);
-                    } finally {
-                      setBusy("");
-                    }
-                  })();
-                }}
-              />
-            </Stack>
-          </section>
-        </Stack>
-
-        <Stack spacing={2.5}>
-          <section className="panel production-panel">
-            <Typography variant="h6">定调与速度设置</Typography>
-            <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-              修改后自动保存到工程，导出 MP4 / WAV 时同步变速变调并缩放字幕时间轴。
-            </Typography>
 
             <Stack spacing={2.5}>
               <div>
@@ -677,39 +707,61 @@ export default function MixWorkbench({
                 />
               </div>
 
-              <div className="option-grid">
-                <TextField
-                  select
+              <Stack direction="row" spacing={1.5} sx={{ alignItems: "center", flexWrap: "wrap", pt: 0.5 }}>
+                <Button
                   size="small"
-                  label="变调音质算法"
-                  value={mix.quality}
-                  onChange={(event) => updateMix({ quality: event.target.value as MixSettings["quality"] })}
+                  variant="outlined"
+                  startIcon={previewJobId ? <CircularProgress size={15} /> : <GraphicEqRounded />}
+                  disabled={Boolean(previewJobId) || !Object.keys(mix.gains).length || Boolean(activeJob)}
+                  onClick={async () => {
+                    setError("");
+                    try {
+                      if (
+                        !(await preflight([{ id: "produce" }], {
+                          label: "生成 20 秒变调混音试听",
+                          assetId: asset.id,
+                          revision: project.revision,
+                        }))
+                      ) {
+                        return;
+                      }
+                      const saved = await persistMix();
+                      const previewStart = time >= project.duration - 1 ? 0 : Math.max(0, time);
+                      const job = await post<Job>(`/assets/${asset.id}/preview-mix`, {
+                        revision: saved.revision,
+                        mix,
+                        start: previewStart,
+                      });
+                      setPreviewJobId(job.id);
+                      setPreviewAssetId("");
+                      onJob(job);
+                    } catch (cause) {
+                      setError((cause as Error).message);
+                    }
+                  }}
                 >
-                  <MenuItem value="rubberband" disabled={!info.quality.rubberband}>
-                    Rubber Band · 保持人声共振峰
-                  </MenuItem>
-                  <MenuItem value="standard">标准重采样</MenuItem>
-                </TextField>
-                <TextField
-                  select
-                  size="small"
-                  label="导出采样率"
-                  value={mix.sample_rate}
-                  onChange={(event) => updateMix({ sample_rate: Number(event.target.value) as 44100 | 48000 })}
-                >
-                  <MenuItem value={48000}>48 kHz（视频 / DAW 推荐）</MenuItem>
-                  <MenuItem value={44100}>44.1 kHz（纯音乐标准）</MenuItem>
-                </TextField>
-              </div>
+                  {previewJobId ? "正在渲染试听…" : `渲染 ${formatTime(time)} 起 20 秒导出级试听`}
+                </Button>
+              </Stack>
+
+              {previewAssetId && (
+                <audio
+                  className="mix-preview-audio"
+                  controls
+                  autoPlay
+                  src={mediaUrl(previewAssetId)}
+                  aria-label="变调与混音试听"
+                />
+              )}
             </Stack>
           </section>
 
           <section className="panel production-panel">
             <div className="section-heading">
               <div>
-                <Typography variant="h6">排练段落标记与节拍器</Typography>
+                <Typography variant="h6">排练标记与跟唱录音</Typography>
                 <Typography variant="body2" color="text.secondary">
-                  标记主歌、副歌、间奏位置，方便练唱快速跳转与 DAW 分轨定位。
+                  标记主歌、副歌方便一键跳转，也可录制清唱对比原曲音准。
                 </Typography>
               </div>
               <Button
@@ -723,7 +775,7 @@ export default function MixWorkbench({
                   })
                 }
               >
-                在 {formatTime(time)} 添加标记
+                在 {formatTime(time)} 加标记
               </Button>
             </div>
 
@@ -736,19 +788,19 @@ export default function MixWorkbench({
                       type="number"
                       label="秒数"
                       value={marker.time}
-                      sx={{ width: 110 }}
+                      sx={{ width: 105 }}
                       slotProps={{ htmlInput: { min: 0, max: project.duration, step: 0.1 } }}
-                      onChange={(event) => updateMarker(index, { time: Number(event.target.value) })}
+                      onChange={(e) => updateMarker(index, { time: Number(e.target.value) })}
                     />
                     <TextField
                       size="small"
                       label="段落名称"
-                      placeholder="例如：前奏 / 主歌 / 副歌"
+                      placeholder="前奏 / 主歌 / 副歌"
                       value={marker.label}
                       fullWidth
-                      onChange={(event) => updateMarker(index, { label: event.target.value })}
+                      onChange={(e) => updateMarker(index, { label: e.target.value })}
                     />
-                    <Tooltip title="跳到此段落试听">
+                    <Tooltip title="跳到此段落播放">
                       <IconButton size="small" onClick={() => setSeek({ time: marker.time, key: Date.now() })}>
                         <PlayArrowRounded fontSize="small" />
                       </IconButton>
@@ -766,54 +818,20 @@ export default function MixWorkbench({
               </Stack>
             ) : (
               <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 2 }}>
-                暂无段落标记。播放到副歌或间奏处点击右上角即可添加。
+                暂无段落标记。配合左侧播放器的「设 A 起点 / 设 B 终点」即可循环攻克难点段落。
               </Typography>
             )}
 
             <details>
-              <summary>
-                节拍器轨选项（{mix.click ? "导出时混入节拍声" : "默认关闭"}）
-              </summary>
-              <div className="option-grid" style={{ marginTop: 14 }}>
-                <TextField
-                  select
-                  size="small"
-                  label="节拍来源"
-                  value={mix.click_source || "fixed"}
-                  onChange={(event) => updateMix({ click_source: event.target.value as "fixed" | "structure" })}
-                >
-                  <MenuItem value="fixed">手动固定 BPM</MenuItem>
-                  <MenuItem value="structure">使用和弦页已分析的节拍结构</MenuItem>
-                </TextField>
-                <TextField
-                  size="small"
-                  type="number"
-                  label="BPM（曲速）"
-                  value={mix.bpm ?? ""}
-                  slotProps={{ htmlInput: { min: 40, max: 240 } }}
-                  onChange={(event) => updateMix({ bpm: event.target.value === "" ? null : Number(event.target.value) })}
-                />
-                <TextField
-                  size="small"
-                  type="number"
-                  label="每小节拍数"
-                  value={mix.beats_per_bar}
-                  slotProps={{ htmlInput: { min: 2, max: 12 } }}
-                  onChange={(event) => updateMix({ beats_per_bar: Number(event.target.value) })}
-                />
-                <TextField
-                  size="small"
-                  type="number"
-                  label="起拍偏移（秒）"
-                  value={mix.beat_offset}
-                  slotProps={{ htmlInput: { min: 0, step: 0.01 } }}
-                  onChange={(event) => updateMix({ beat_offset: Number(event.target.value) })}
-                />
-              </div>
-              <FormControlLabel
-                sx={{ mt: 1 }}
-                label="在导出混音中加入节拍提示音（DAW 分轨包始终附带独立节拍轨）"
-                control={<Checkbox checked={mix.click} onChange={(_, click) => updateMix({ click })} />}
+              <summary>麦克风跟唱录音与音高曲线对比</summary>
+              <RecordingReview
+                embedded
+                asset={asset}
+                project={project}
+                jobs={jobs}
+                onJob={onJob}
+                clock={clock}
+                onReplay={setReviewPlaying}
               />
             </details>
           </section>

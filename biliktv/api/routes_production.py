@@ -43,7 +43,14 @@ def preview_mix(identifier: str, value: MixPreviewInput, ctx: AppContext = Depen
 
 @router.post("/api/assets/{identifier}/separate", status_code=202)
 def separate(identifier: str, value: SeparationInput, ctx: AppContext = Depends(get_ctx)):
-    return ctx.studio.separate(identifier, value.mode, value.quality, value.model_id)
+    return ctx.studio.separate(
+        identifier,
+        value.mode,
+        value.quality,
+        value.model_id,
+        value.split_voices,
+        value.split_harmony,
+    )
 
 
 @router.post("/api/assets/{identifier}/stems", status_code=202)

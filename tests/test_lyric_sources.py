@@ -1,7 +1,6 @@
 import json
 import pytest
-from biliktv.lyrics.lyric_sources import LyricPage, moegirl_reference
-from biliktv.lyrics.lyrics_api import default_config, search_reference
+from biliktv.lyrics.lyrics_api import LyricPage, default_config, lrclib_reference, moegirl_reference, search_reference
 
 
 HTML = '''<title>测试歌 - 萌娘百科 万物皆可萌</title><div class="poem">介绍文字</div>
@@ -112,3 +111,59 @@ def test_malformed_source_entries_are_ignored_and_plain_stream_text_is_supported
     event = {"output": {"choices": [{"message": {"content": "Plain text"}, "finish_reason": "stop"}]}}
     result = qwen_stream_result(("data:" + json.dumps(event) + "\n\n").encode())
     assert result["output"]["choices"][0]["message"]["content"] == "Plain text"
+
+
+def test_lrclib_source_matches_multi_artist_and_precedes_model(monkeypatch):
+    payload = [
+        {
+            "id": 12248120,
+            "trackName": "Circle of Karma",
+            "artistName": "Ancestry",
+            "albumName": "Other",
+            "instrumental": False,
+            "plainLyrics": "Wrong artist lyrics",
+            "syncedLyrics": "",
+        },
+        {
+            "id": 4446563,
+            "trackName": "Circle of Karma",
+            "artistName": "FUZI feat. MAAS",
+            "albumName": "Circle of Karma",
+            "instrumental": False,
+            "plainLyrics": "I see a whiskey bottle\nFalling down into the circle of Karma",
+            "syncedLyrics": "[00:14.00] I see a whiskey bottle\n[01:15.00] Falling down into the circle of Karma",
+        },
+        {
+            "id": 9999999,
+            "trackName": "Circle of Karma",
+            "artistName": "Fuzi & MAAS",
+            "albumName": "Single",
+            "instrumental": False,
+            "plainLyrics": "",
+            "syncedLyrics": "[00:14.00] Synced only line one\n[00:20.00] Synced only line two",
+        },
+    ]
+
+    class Response:
+        status_code = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def iter_content(self, size): yield json.dumps(payload).encode("utf-8")
+
+    def fake_get(url, **kwargs):
+        assert url == "https://lrclib.net/api/search"
+        assert kwargs["allow_redirects"] is False
+        return Response()
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr("requests.post", lambda *a, **kw: pytest.fail("No model needed when LRCLIB matches"))
+    result = search_reference(default_config(), "Circle of Karma", "FUZI × MAAS")
+    assert result["status"] == "lyrics_found"
+    assert result["provider"] == "LRCLIB"
+    assert result["artist"] == "FUZI feat. MAAS"
+    assert result["artist_match"] == "match"
+    assert "Falling down into the circle of Karma" in result["text"]
+    assert all(c["artist"] != "Ancestry" for c in result["candidates"])
+    assert any("Synced only line one\nSynced only line two" == c["text"] for c in result["candidates"])
+    # Version mismatch must return None so caller falls back to version-aware search
+    assert lrclib_reference("Circle of Karma", "FUZI × MAAS", version="Live") is None

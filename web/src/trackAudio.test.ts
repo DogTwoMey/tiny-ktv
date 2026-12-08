@@ -1,5 +1,15 @@
 import { expect, it, vi } from "vitest";
-import { applyTrackPreset, effectiveTrackVolumes, exportSingerMix, exportTrackGains, singerTracksForProject, syncTrackAudio, type TrackMixState } from "./trackAudio";
+import {
+  applyTrackPreset,
+  effectiveTrackVolumes,
+  exportSingerMix,
+  exportTrackGains,
+  practiceDelay,
+  singerTracksForProject,
+  syncTrackAudio,
+  trackPresets,
+  type TrackMixState,
+} from "./trackAudio";
 
 const tracks: TrackMixState[] = [
   { id: "source", gain: 0.8, muted: false, solo: false },
@@ -229,4 +239,29 @@ it("preserves positive track gain for recipe export and Web Audio playback", () 
   syncTrackAudio(media, { source }, tracks, .5, { setVolume });
   expect(setVolume).toHaveBeenCalledWith(source, expect.closeTo(10 ** (12 / 20) * .5));
   expect(exportTrackGains(tracks, ["source"])).toEqual({ source: 12 });
+});
+
+it("supports an independent harmony stem with individual mute, solo and accompaniment+harmony preset", () => {
+  expect(trackPresets.find((preset) => preset.label === "带和声伴奏")).toEqual({
+    label: "带和声伴奏",
+    ids: ["instrumental", "harmony"],
+  });
+  const mix: TrackMixState[] = [
+    { id: "instrumental", gain: 1, muted: false, solo: false },
+    { id: "harmony", gain: 0.8, muted: false, solo: false },
+    { id: "vocals", gain: 1, muted: true, solo: false },
+  ];
+  expect(effectiveTrackVolumes(mix, 1)).toEqual({ instrumental: 1, harmony: 0.8, vocals: 0 });
+  const harmonyMuted = mix.map((track) => (track.id === "harmony" ? { ...track, muted: true } : track));
+  expect(effectiveTrackVolumes(harmonyMuted, 1)).toEqual({ instrumental: 1, harmony: 0, vocals: 0 });
+  expect(exportTrackGains(harmonyMuted, ["instrumental", "harmony", "vocals"])).toEqual({ instrumental: 0 });
+  const harmonySolo = mix.map((track) => (track.id === "harmony" ? { ...track, solo: true } : track));
+  expect(effectiveTrackVolumes(harmonySolo, 1)).toEqual({ instrumental: 0, harmony: 0.8, vocals: 0 });
+});
+
+it("uses practice tempo for count-in and real seconds for rest", () => {
+  const settings = { count_in: 4, bpm: 120, rate: 0.5, rest: 3 };
+  expect(practiceDelay(settings, true)).toBe(4);
+  expect(practiceDelay(settings, false)).toBe(7);
+  expect(() => practiceDelay({ ...settings, rate: NaN }, true)).toThrow();
 });

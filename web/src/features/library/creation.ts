@@ -1,4 +1,4 @@
-import type { Settings, StudioCapabilities } from "./types";
+import type { Settings, StudioCapabilities } from "../../types";
 
 // Choose a working default lyric source based on actual host readiness.
 export function smartLyricsSource(
@@ -35,8 +35,17 @@ export function mergeCreationDefaults<T extends Record<string, unknown>>(
   ) as T;
 }
 
-export function isCompleteSource(text: string) {
-  return /(?:BV[A-Za-z0-9]{10}|av\d+)(?:\b|$)|https?:\/\/(?:www\.|m\.)?(?:bilibili\.com\/video\/|b23\.tv\/)[^\s]+/i.test(
-    text.trim(),
-  );
+// Detect complete HTTP(S) URLs or recognized shorthand video IDs without coupling exclusively to one platform.
+export function isCompleteSource(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/(?:^|\b)(?:BV[A-Za-z0-9]{10}|av\d+)(?:\b|$)/i.test(trimmed)) return true;
+  const match = trimmed.match(/https?:\/\/([^\s<>"“”‘’【】]+)/i);
+  if (!match) return false;
+  try {
+    const parsed = new URL(match[0].replace(/[。，、；;！!？?）)\]\}]+$/, ""));
+    return Boolean(parsed.hostname && parsed.hostname.includes(".") && parsed.pathname.length > 1);
+  } catch {
+    return false;
+  }
 }

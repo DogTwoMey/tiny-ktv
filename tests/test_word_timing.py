@@ -7,10 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from biliktv.lyrics.alignment import apply_alignment, reference_project
-from biliktv.lyrics.subtitles import (aligned_words, cue_text, export_project, font_path,
-    invalidate_word_timing, load_project, save_project, shift_cues,
+from biliktv.lyrics.alignment import apply_alignment
+from biliktv.lyrics.subtitles import (aligned_words, annotate, cue_text, font_path,
+    invalidate_word_timing, load_project, save_project,
     validate, write_ass)
+from biliktv.media.pipeline import export_project
 
 
 def project():
@@ -42,8 +43,6 @@ def test_manual_timing_blocks_roundtrip_shift_and_invalidation(tmp_path):
     save_project(tmp_path / "blocks.json", data)
     restored = load_project(tmp_path / "blocks.json")
     assert restored == data
-    shifted = shift_cues(restored, [0], .25)
-    assert shifted["cues"][0]["timing_blocks"] == [{"text": "未来へ", "start": 1.15, "end": 3.15}]
     cue["tokens"][0]["text"] = "過去"
     invalidate_word_timing(cue, restored["cues"][0])
     assert "timing_blocks" not in cue and "words" not in cue
@@ -85,11 +84,6 @@ def test_edits_invalidate_acoustics_but_ruby_changes_keep_timing():
     unchanged = copy.deepcopy(original)
     invalidate_word_timing(unchanged, original)
     assert unchanged == original
-    shifted = shift_cues(project(), [0], .1)
-    assert shifted["cues"][0]["words"] == [
-        {**word, "start": round(word["start"] + .1, 3), "end": round(word["end"] + .1, 3)}
-        for word in original["words"]
-    ]
     assert original["words"]
 
 
@@ -122,11 +116,12 @@ def test_alignment_only_keeps_reliable_acoustic_words(probability, has_words):
     provisional = apply_alignment(data, source)
     assert provisional["cues"][0]["alignment"]["estimated"]
     assert "words" not in provisional["cues"][0]
-    assert "words" not in reference_project(data, "未来へ")["cues"][0]
+    fresh = {"start": 0, "end": 4, "tokens": annotate("未来へ", "ja"), "reviewed": False}
+    assert "words" not in fresh
 
 
 def test_transcription_retains_native_model_words_without_model_download(tmp_path, monkeypatch):
-    from biliktv.lyrics import transcribe as worker
+    from biliktv.lyrics import alignment as worker
     observed = []
     segments = [{"text": " Hello world", "start": .5, "end": 3.5,
                  "words": [{"word": " Hello", "start": .8, "end": 1.2, "probability": .9},

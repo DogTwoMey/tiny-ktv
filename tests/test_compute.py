@@ -24,7 +24,7 @@ def test_selected_role_model_runs_both_stages_for_accompaniment(tmp_path, monkey
             for name in custom_output_names.values():
                 sf.write(tmp_path / f"{name}.wav", np.zeros((100, 2)), 44100, subtype="FLOAT")
 
-    monkeypatch.setattr(worker, "prepare_models", lambda mode: prepared.append(mode) or tmp_path)
+    monkeypatch.setattr(worker, "prepare_models", lambda mode, **_kwargs: prepared.append(mode) or tmp_path)
     monkeypatch.setattr(worker, "select_device", lambda: (SimpleNamespace(type="cpu"), None))
     monkeypatch.setattr(worker, "create_separator", lambda *_: Separator())
     monkeypatch.setattr(worker, "verify_model_device", lambda *_: "CPUExecutionProvider")

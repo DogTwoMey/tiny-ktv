@@ -2,7 +2,8 @@
 import copy
 import re
 import pytest
-from biliktv.lyrics.subtitles import cue_color, export_project, font_path, layout, replace_lyrics, save_project, shift_cues, subtitle_style, validate, write_ass
+from biliktv.lyrics.subtitles import cue_color, font_path, layout, replace_lyrics, save_project, subtitle_style, validate, write_ass
+from biliktv.media.pipeline import export_project
 
 
 def duet_project():
@@ -14,19 +15,14 @@ def duet_project():
                      {"start": 2, "end": 5, "role": "female", "tokens": [{"text": "世界", "ruby": "せかい"}], "reviewed": True}]}
 
 
-def test_singer_overlap_validation_and_atomic_word_offset():
+def test_singer_overlap_validation():
     project = duet_project()
     validate(project)
-    shifted = shift_cues(project, [0, 1], .2)
-    assert shifted["cues"][0]["words"][1] == {"text": "好", "start": 2.7, "end": 3.7}
-    assert project["cues"][0]["start"] == 1
     for role in ("male", "lead", "duet", "unknown"):
         invalid = copy.deepcopy(project)
         invalid["cues"][1]["role"] = role
         with pytest.raises(ValueError):
             validate(invalid)
-    with pytest.raises(ValueError):
-        shift_cues(project, [0, 1], -2)
 
 
 def test_export_places_duet_lines_apart_with_role_colors_and_ruby(tmp_path):
@@ -89,7 +85,7 @@ def test_alignment_keeps_selected_small_model(tmp_path, monkeypatch):
     save_project(request, project)
     requested = []
     monkeypatch.setitem(sys.modules, "stable_whisper", SimpleNamespace(__version__="test", load_model=lambda *args, **kwargs: object()))
-    monkeypatch.setattr("biliktv.lyrics.transcribe.prepare_model", lambda name: (requested.append(name) or tmp_path / name, "digest"))
+    monkeypatch.setattr("biliktv.lyrics.alignment.prepare_model", lambda name: (requested.append(name) or tmp_path / name, "digest"))
     monkeypatch.setattr("biliktv.media.separate.select_device", lambda: (SimpleNamespace(type="cpu"), "test"))
     monkeypatch.setattr(alignment, "align_with_retry", lambda *args: ([], 100))
     monkeypatch.setattr(alignment, "repair_trailing_outliers", lambda *args: ([], 0))

@@ -1,7 +1,24 @@
 import copy
 import pytest
-from biliktv.lyrics.alignment import apply_alignment, reference_project
-from biliktv.lyrics.timing import TapTiming
+from biliktv.lyrics.alignment import apply_alignment
+from biliktv.lyrics.subtitles import annotate
+
+
+def reference_project(data, text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    duration = float(data["duration"])
+    step = duration / max(1, len(lines))
+    updated = copy.deepcopy(data)
+    updated["cues"] = [
+        {
+            "start": round(index * step, 3),
+            "end": round((index + 1) * step, 3) if index + 1 < len(lines) else duration,
+            "tokens": annotate(line, data["language"]),
+            "reviewed": False,
+        }
+        for index, line in enumerate(lines)
+    ]
+    return updated
 
 
 def test_timing_quality_catches_gaps_and_missing_boundaries_despite_good_average():
@@ -82,7 +99,7 @@ def test_trusted_master_retains_lower_confidence_acoustic_boundaries(trusted, pr
 
 
 def test_partial_alignment_preserves_lyrics_and_valid_anchors():
-    from biliktv.lyrics.subtitles import cue_text, cue_warning, validate
+    from biliktv.lyrics.subtitles import cue_text, validate
     data = reference_project(project(), "晨光\n照着远方\n春风\n归来\n晨光")
     segments = [{"text": cue_text(c), "start": a, "end": b, "words": []}
                 for c, (a, b) in zip(data["cues"], [(0, 0), (3, 5), (5, 5), (8, 10), (15, 15)])]
@@ -90,7 +107,6 @@ def test_partial_alignment_preserves_lyrics_and_valid_anchors():
     assert [cue_text(c) for c in result["cues"]] == [cue_text(c) for c in data["cues"]]
     assert [(c["start"], c["end"]) for c in result["cues"]] == [(0, 3), (3, 5), (5, 8), (8, 10), (10, 15)]
     assert [bool(c["alignment"].get("estimated")) for c in result["cues"]] == [True, False, True, False, True]
-    assert "时间待打点" in cue_warning(result["cues"][2])
     validate(result, reviewed=True)
 
 
@@ -124,35 +140,6 @@ def test_alignment_retries_collapsed_pass_without_losing_lyrics(retry_fails):
     assert calls == [400, 100]
     assert step == (400 if retry_fails else 100)
     assert bool(apply_alignment(data, segments)["cues"][0]["alignment"].get("estimated")) == retry_fails
-
-
-def test_one_play_intro_transitions_gap_final_and_undo():
-    tap = TapTiming(3, 15)
-    tap.next(3)
-    assert tap.index == 0 and tap.start == 3
-    tap.next(5)
-    tap.gap(7)
-    assert tap.index == 2 and tap.start is None
-    tap.next(10)
-    tap.next(12)
-    assert tap.complete and tap.intervals == [(3, 5), (5, 7), (10, 12)]
-    assert tap.undo() == 12
-    assert not tap.complete and tap.start == 10
-    tap.next(13)
-    updated = tap.apply(reference_project(project(), "晨光\n照着远方\n晨光"))
-    assert updated["cues"][-1]["end"] == 13
-    assert all(not c["reviewed"] for c in updated["cues"])
-
-
-def test_one_play_rejects_backward_duplicate_and_incomplete_marks():
-    tap = TapTiming(2, 15)
-    tap.next(4)
-    for time in (3, 4, float("nan"), 16):
-        with pytest.raises(ValueError):
-            tap.next(time)
-    assert tap.index == 0 and tap.start == 4
-    with pytest.raises(ValueError):
-        tap.apply(reference_project(project(), "晨光\n远方"))
 
 
 def test_alignment_serializes_native_model_scalars(tmp_path):
@@ -419,3 +406,364 @@ def test_full_trusted_retry_uses_context_across_automatic_role_boundaries(tmp_pa
     alignment.align_project(data, tmp_path, runner, indices=[1] if boundary == "selected" else None)
     assert calls == ([["晨光", "春风", "归来"]] if boundary == "auto" else
                      [["春风"]] if boundary == "selected" else [["春风"], ["晨光"], ["归来"]])
+
+
+def test_harmony_cues_do_not_truncate_or_overlap_regular_lyrics():
+    from types import SimpleNamespace
+    from biliktv.lyrics.alignment import align_project_cues, alignment_regions
+    from biliktv.lyrics.subtitles import cue_text, validate
+
+    data = reference_project(
+        project(),
+        "进土壤 长成了愿望和新故乡\n(Bora sana, Bora sana)\n我的朋友\n有没有 成为期待的英雄模样\n(Nzuri Sana)",
+    )
+    data["duration"] = 50.0
+    data["reference"] = {"text": "\n".join(cue_text(c) for c in data["cues"]), "sources": [], "reviewed": True}
+
+    calls = []
+
+    def fake_align(source_or_clip, text, **options):
+        calls.append(text)
+        assert "(Bora sana, Bora sana)" not in text
+        assert "(Nzuri Sana)" not in text
+        if "进土壤" in text:
+            return SimpleNamespace(
+                to_dict=lambda: {
+                    "segments": [
+                        {
+                            "text": "进土壤 长成了愿望和新故乡",
+                            "start": 20.6,
+                            "end": 24.72,
+                            "words": [{"word": ch, "start": round(20.6 + i * 0.3, 3), "end": round(20.9 + i * 0.3, 3), "probability": 0.95}
+                                      for i, ch in enumerate("进土壤长成了愿望和新故乡")],
+                        },
+                        {
+                            "text": "我的朋友",
+                            "start": 25.42,
+                            "end": 26.9,
+                            "words": [{"word": ch, "start": round(25.42 + i * 0.3, 3), "end": round(25.72 + i * 0.3, 3), "probability": 0.92}
+                                      for i, ch in enumerate("我的朋友")],
+                        },
+                        {
+                            "text": "有没有 成为期待的英雄模样",
+                            "start": 31.04,
+                            "end": 35.06,
+                            "words": [{"word": ch, "start": round(31.04 + i * 0.3, 3), "end": round(31.34 + i * 0.3, 3), "probability": 0.94}
+                                      for i, ch in enumerate("有没有成为期待的英雄模样")],
+                        },
+                    ]
+                }
+            )
+        return None
+
+    import sys
+    import numpy as np
+    monkeypatch_whisper = SimpleNamespace(load_audio=lambda _: np.zeros(50 * 16000, dtype=np.float32))
+    old_whisper = sys.modules.get("whisper")
+    sys.modules["whisper"] = monkeypatch_whisper
+    try:
+        aligned, stats = align_project_cues(SimpleNamespace(align=fake_align), "vocals.wav", data)
+    finally:
+        if old_whisper is None:
+            sys.modules.pop("whisper", None)
+        else:
+            sys.modules["whisper"] = old_whisper
+
+    validate(aligned)
+    assert stats["harmony_isolated"] == 2
+    assert (aligned["cues"][0]["start"], aligned["cues"][0]["end"]) == (20.6, 24.72)
+    assert (aligned["cues"][1]["start"], aligned["cues"][1]["end"]) == (24.72, 25.42)
+    assert aligned["cues"][1]["alignment"]["estimated"] is True
+    assert (aligned["cues"][2]["start"], aligned["cues"][2]["end"]) == (25.42, 26.9)
+    assert aligned["cues"][4]["start"] == 35.06
+    assert aligned["cues"][4]["end"] <= 37.5
+
+    # Selected harmony cue searches within its own phrase window without crossing into the next regular lyric.
+    aligned["cues"][0].update(role="female", role_source="manual")
+    aligned["cues"][1].update(role="male", role_source="manual")
+    aligned["cues"][2].update(role="female", role_source="manual")
+    reg = alignment_regions(aligned, indices=[1])
+    assert len(reg) == 1
+    assert reg[0]["start"] >= 20.6 and reg[0]["end"] <= 25.42
+
+
+def test_harmony_acoustic_disappearance_for_simultaneous_and_interlude_vocals():
+    import sys
+    import numpy as np
+    from types import SimpleNamespace
+    from biliktv.lyrics.alignment import align_project_cues
+    from biliktv.lyrics.subtitles import cue_text, validate
+
+    data = reference_project(
+        project(),
+        "进土壤 长成了愿望和新故乡\n(Bora sana, Bora sana)\n我的朋友\n期待的模样\n(Nzuri Sana)\n风 绕啊绕",
+    )
+    data["duration"] = 50.0
+    data["reference"] = {"text": "\n".join(cue_text(c) for c in data["cues"]), "sources": [], "reviewed": True}
+
+    def fake_align(source_or_clip, text, **options):
+        if "进土壤" in text:
+            return SimpleNamespace(
+                to_dict=lambda: {
+                    "segments": [
+                        {
+                            "text": "进土壤 长成了愿望和新故乡",
+                            "start": 20.46,
+                            "end": 24.72,
+                            "words": [{"word": ch, "start": round(20.46 + i * 0.3, 3), "end": round(20.76 + i * 0.3, 3), "probability": 0.95}
+                                      for i, ch in enumerate("进土壤长成了愿望和新故乡")],
+                        },
+                        {
+                            "text": "我的朋友",
+                            "start": 25.2,
+                            "end": 26.6,
+                            "words": [{"word": ch, "start": round(25.2 + i * 0.3, 3), "end": round(25.5 + i * 0.3, 3), "probability": 0.92}
+                                      for i, ch in enumerate("我的朋友")],
+                        },
+                        {
+                            "text": "期待的模样",
+                            "start": 35.24,
+                            "end": 36.04,
+                            "words": [{"word": ch, "start": round(35.24 + i * 0.15, 3), "end": round(35.39 + i * 0.15, 3), "probability": 0.93}
+                                      for i, ch in enumerate("期待的模样")],
+                        },
+                        {
+                            "text": "风 绕啊绕",
+                            "start": 42.56,
+                            "end": 46.2,
+                            "words": [{"word": ch, "start": round(42.56 + i * 0.5, 3), "end": round(43.06 + i * 0.5, 3), "probability": 0.91}
+                                      for i, ch in enumerate("风绕啊绕")],
+                        },
+                    ]
+                }
+            )
+        return None
+
+    sr = 16000
+    wav = np.zeros(50 * sr, dtype=np.float32)
+    t = np.arange(50 * sr, dtype=np.float32) / sr
+    tone = 0.14 * np.sin(2 * np.pi * 260 * t)
+    # Lead + simultaneous Bora sana tail continuing until 25.08s (before 25.20s)
+    wav[int(20.46 * sr):int(25.08 * sr)] = tone[int(20.46 * sr):int(25.08 * sr)]
+    wav[int(25.20 * sr):int(26.60 * sr)] = tone[int(25.20 * sr):int(26.60 * sr)]
+    # Lead + Swahili chant Nzuri Sana continuing from 36.04s until 39.48s, followed by a clear silence valley [39.48, 40.30]
+    wav[int(35.24 * sr):int(39.48 * sr)] = tone[int(35.24 * sr):int(39.48 * sr)]
+    wav[int(40.30 * sr):int(46.20 * sr)] = tone[int(40.30 * sr):int(46.20 * sr)]
+
+    monkeypatch_whisper = SimpleNamespace(load_audio=lambda _: wav)
+    old_whisper = sys.modules.get("whisper")
+    sys.modules["whisper"] = monkeypatch_whisper
+    try:
+        aligned, _ = align_project_cues(SimpleNamespace(align=fake_align), "vocals.wav", data)
+    finally:
+        if old_whisper is None:
+            sys.modules.pop("whisper", None)
+        else:
+            sys.modules["whisper"] = old_whisper
+
+    validate(aligned)
+    # Regular Cue #0 stays untouched while simultaneous harmony overlaps its tail and disappears right around 25.08s
+    assert (aligned["cues"][0]["start"], aligned["cues"][0]["end"]) == (20.46, 24.72)
+    bora = aligned["cues"][1]
+    assert 22.0 <= bora["start"] < 24.72
+    assert 25.0 <= bora["end"] <= 25.16
+    assert not bora["alignment"].get("estimated")
+    # Post-line Swahili chant Nzuri Sana disappears at the 39.48s silence valley instead of cutting off at 37.6s
+    nzuri = aligned["cues"][4]
+    assert nzuri["start"] == 36.04
+    assert 39.4 <= nzuri["end"] <= 39.56
+    assert not nzuri["alignment"].get("estimated")
+
+
+def test_english_alignment_rejects_stretched_hallucinations_and_caps_estimated_tail():
+    from biliktv.lyrics.subtitles import validate
+    base = {
+        "version": 1,
+        "title": "Circle",
+        "language": "en",
+        "duration": 266.0,
+        "key": 0,
+        "video": "video.mp4",
+        "audio": "audio.wav",
+        "reference": {"text": "dummy", "sources": [], "reviewed": True},
+        "cues": [{"start": 0, "end": 266.0, "tokens": [{"text": "init", "ruby": ""}], "reviewed": False}],
+    }
+    lines = [
+        "Falling down into the circle of my life",
+        "It's time of the storm and you were the wind",
+        "You know that I can't sleep, but I'm closing my eyes",
+        "I hear you saying you'll play with your last name",
+    ]
+    data = reference_project(base, "\n".join(lines))
+    data["reference"] = {"text": "\n".join(lines), "sources": [], "reviewed": True}
+    segments = [
+        {
+            "text": lines[0],
+            "start": 75.74,
+            "end": 81.98,
+            "words": [{"word": w, "start": 75.74 + i * 0.7, "end": 75.74 + (i + 1) * 0.7, "probability": 0.64}
+                      for i, w in enumerate(lines[0].split())],
+        },
+        {
+            # Low confidence with a 4s internal word gap -> must be rejected even when trusted=True
+            "text": lines[1],
+            "start": 82.0,
+            "end": 95.0,
+            "words": [
+                {"word": "It's", "start": 82.0, "end": 82.5, "probability": 0.21},
+                {"word": "time", "start": 82.5, "end": 83.0, "probability": 0.21},
+                {"word": "of", "start": 83.0, "end": 83.4, "probability": 0.21},
+                {"word": "the", "start": 83.4, "end": 83.7, "probability": 0.21},
+                {"word": "storm", "start": 83.7, "end": 84.2, "probability": 0.21},
+                {"word": "and", "start": 84.2, "end": 84.6, "probability": 0.21},
+                {"word": "you", "start": 84.6, "end": 85.0, "probability": 0.21},
+                {"word": "were", "start": 85.0, "end": 85.4, "probability": 0.21},
+                {"word": "the", "start": 85.4, "end": 85.8, "probability": 0.21},
+                {"word": "wind", "start": 93.0, "end": 95.0, "probability": 0.21},
+            ],
+        },
+        {
+            # 48s stretched hallucination for an 11-word line -> must be rejected
+            "text": lines[2],
+            "start": 95.0,
+            "end": 143.0,
+            "words": [{"word": w, "start": 95.0 + i * 4.0, "end": 95.0 + (i + 1) * 4.0, "probability": 0.17}
+                      for i, w in enumerate(lines[2].split())],
+        },
+        {
+            "text": lines[3],
+            "start": 143.0,
+            "end": 143.0,
+            "words": [{"word": w, "start": 143.0, "end": 143.0, "probability": 0.01} for w in lines[3].split()],
+        },
+    ]
+    result = apply_alignment(data, segments)
+    validate(result)
+    assert not result["cues"][0]["alignment"].get("estimated")
+    assert all(result["cues"][i]["alignment"].get("estimated") for i in (1, 2, 3))
+    # Estimated trailing cues must not stretch across multi-minute gaps
+    assert all(result["cues"][i]["end"] - result["cues"][i]["start"] <= 10.0 for i in (1, 2, 3))
+
+
+def test_repair_instant_words_recovers_boundary_clamped_tokens():
+    from biliktv.lyrics.alignment import repair_instant_words, timing_quality
+    from biliktv.lyrics.subtitles import aligned_words
+
+    segments = [
+        {
+            "text": "You know that I don't sleep",
+            "start": 100.56,
+            "end": 109.14,
+            "words": [
+                {"word": " You", "start": 100.56, "end": 102.0, "probability": 0.9},
+                {"word": " know", "start": 102.0, "end": 103.5, "probability": 0.9},
+                {"word": " that", "start": 103.5, "end": 105.0, "probability": 0.9},
+                {"word": " I", "start": 105.0, "end": 106.0, "probability": 0.9},
+                {"word": " don't", "start": 106.0, "end": 107.5, "probability": 0.9},
+                {"word": " sleep", "start": 107.5, "end": 109.14, "probability": 0.9},
+            ],
+        },
+        {
+            "text": "I wanna hear your voice",
+            "start": 109.48,
+            "end": 112.0,
+            "words": [
+                {"word": " I", "start": 109.48, "end": 109.48, "probability": 0.6},
+                {"word": " wanna", "start": 109.48, "end": 109.9, "probability": 0.8},
+                {"word": " hear", "start": 109.9, "end": 110.6, "probability": 0.95},
+                {"word": " your", "start": 110.6, "end": 111.1, "probability": 0.9},
+                {"word": " voice", "start": 111.1, "end": 112.0, "probability": 0.98},
+            ],
+        },
+    ]
+    repaired, count = repair_instant_words(segments, 120.0)
+    assert count == 1
+    second = repaired[1]
+    assert not timing_quality(second["words"])["uncertain"]
+    cue = {"start": second["start"], "end": second["end"], "tokens": [{"text": "I wanna hear your voice", "ruby": ""}]}
+    words = aligned_words(cue, second["words"])
+    assert len(words) == 5
+    assert words[0]["start"] < words[0]["end"] == 109.48
+
+
+def test_repair_leading_outliers_rescues_interlude_stranded_prefix():
+    import sys
+    import numpy as np
+    from types import SimpleNamespace
+    from biliktv.lyrics.alignment import repair_leading_outliers
+
+    sr = 16000
+    wav = np.zeros(115 * sr, dtype=np.float32)
+    t = np.arange(115 * sr, dtype=np.float32) / sr
+    tone = 0.12 * np.sin(2 * np.pi * 240 * t)
+    # Previous line ends around 97.44s; brief interlude bleed at 102.1..103.5s, silence valley 103.54..104.42s, true singing 104.46..109.14s
+    wav[int(95.48 * sr):int(97.44 * sr)] = tone[int(95.48 * sr):int(97.44 * sr)]
+    wav[int(102.10 * sr):int(103.50 * sr)] = 0.5 * tone[int(102.10 * sr):int(103.50 * sr)]
+    wav[int(104.46 * sr):int(109.14 * sr)] = tone[int(104.46 * sr):int(109.14 * sr)]
+
+    segments = [
+        {
+            "text": "That I miss you",
+            "start": 95.48,
+            "end": 97.44,
+            "words": [
+                {"word": "That", "start": 95.48, "end": 95.8, "probability": 0.92},
+                {"word": " I", "start": 95.8, "end": 96.1, "probability": 0.95},
+                {"word": " miss", "start": 96.1, "end": 96.7, "probability": 0.96},
+                {"word": " you", "start": 96.7, "end": 97.44, "probability": 0.98},
+            ],
+        },
+        {
+            "text": "You know that I don't sleep but I'm closing my eyes",
+            "start": 100.56,
+            "end": 109.14,
+            "words": [
+                {"word": "You", "start": 100.56, "end": 102.16, "probability": 0.58},
+                {"word": " know", "start": 102.16, "end": 102.54, "probability": 0.62},
+                {"word": " that", "start": 105.16, "end": 105.7, "probability": 0.97},
+                {"word": " I", "start": 105.7, "end": 106.08, "probability": 0.98},
+                {"word": " don't", "start": 106.08, "end": 106.8, "probability": 0.99},
+                {"word": " sleep", "start": 106.8, "end": 107.16, "probability": 0.99},
+                {"word": " but", "start": 107.16, "end": 107.74, "probability": 0.41},
+                {"word": " I'm", "start": 107.74, "end": 107.9, "probability": 0.97},
+                {"word": " closing", "start": 107.9, "end": 108.26, "probability": 0.99},
+                {"word": " my", "start": 108.26, "end": 108.68, "probability": 0.99},
+                {"word": " eyes", "start": 108.68, "end": 109.14, "probability": 0.99},
+            ],
+        },
+    ]
+
+    def fake_align(clip, text, **kwargs):
+        # Clip starts right after the 103.54..104.42s silence valley (~104.38s)
+        tokens = [" You", " know", " that", " I", " don't", " sleep", " but", " I'm", " closing", " my", " eyes"]
+        return SimpleNamespace(
+            to_dict=lambda: {
+                "segments": [
+                    {
+                        "text": text,
+                        "start": 0.08,
+                        "end": 4.76,
+                        "words": [
+                            {"word": tok, "start": round(0.08 + i * 0.42, 3), "end": round(0.08 + (i + 1) * 0.42, 3), "probability": 0.93}
+                            for i, tok in enumerate(tokens)
+                        ],
+                    }
+                ]
+            }
+        )
+
+    old_whisper = sys.modules.get("whisper")
+    sys.modules["whisper"] = SimpleNamespace(load_audio=lambda _: wav)
+    try:
+        repaired, count = repair_leading_outliers(SimpleNamespace(align=fake_align), "vocals.wav", segments, "en")
+    finally:
+        if old_whisper is None:
+            sys.modules.pop("whisper", None)
+        else:
+            sys.modules["whisper"] = old_whisper
+
+    assert count == 1
+    assert repaired[1]["start"] >= 104.35
+    assert repaired[1]["words"][0]["start"] >= 104.35
+    assert repaired[1]["words"][2]["start"] - repaired[1]["words"][1]["end"] < 0.2
+

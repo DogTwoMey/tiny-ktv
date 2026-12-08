@@ -20,10 +20,11 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from ..core.config import DATA_ROOT, ROOT, Bridge
+from ..core.config import DATA_ROOT, ROOT
 from ..core.events import EventBus
 from ..core.models import ModelDownloads
 from ..core.studio import Conflict, Studio, StudioBusy
+from ..media.sources import SourceProviderError, SourceRegistry
 from ..room.casting import CastController
 from ..room.output import OutputSessions
 from ..room.party import GuestAccessDenied, PartyQueue
@@ -74,13 +75,14 @@ def detect_lan_ipv4() -> str | None:
 
 
 # region App factory & security middleware
-def create_app(directory=None, token=None, public_url=None, static_dir=None, cast_url=None) -> FastAPI:
+def create_app(directory=None, token=None, public_url=None, static_dir=None, cast_url=None, sources: SourceRegistry | None = None) -> FastAPI:
     root = Path(directory or (DATA_ROOT / ".local" / "studio")).resolve()
     root.mkdir(parents=True, exist_ok=True)
     public_url = client_origin(public_url) if public_url else None
     cast_url = private_url(cast_url) if cast_url else (public_url if public_url and public_url.startswith("http:") else None)
     events = EventBus()
-    studio = Studio(root, events=events)
+    source_registry = sources if sources is not None else SourceRegistry()
+    studio = Studio(root, events=events, sources=source_registry)
     token_path = root / "access.token"
     try:
         if token is None:
@@ -100,7 +102,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
         studio=studio,
         events=events,
         token=token,
-        account=Bridge(),
+        sources=source_registry,
         caster=CastController(),
         outputs=OutputSessions(studio),
         party=PartyQueue(studio),
@@ -113,12 +115,13 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     async def lifespan(_):
         yield
         ctx.model_downloads.close()
-        ctx.account.close()
+        ctx.sources.close()
         ctx.studio.close()
 
     app = FastAPI(title="BiliKTV Studio", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.ctx = ctx
     app.state.studio = ctx.studio
+    app.state.sources = ctx.sources
     app.state.token = ctx.token
     app.state.caster = ctx.caster
     app.state.tickets = ctx.tickets
@@ -185,8 +188,10 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
             "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
             "frame-ancestors 'none'; base-uri 'self'"
         )
-        if path.startswith("/api/"):
+        if path.startswith("/api/") or path == "/worker-proof":
             response.headers["Cache-Control"] = "no-store"
+        elif not path.startswith("/assets/"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
         return response
 
     @app.exception_handler(Conflict)
@@ -204,6 +209,10 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
     @app.exception_handler(KeyError)
     async def missing(_, __):
         return JSONResponse({"detail": "资源不存在"}, status_code=404)
+
+    @app.exception_handler(SourceProviderError)
+    async def source_unavailable(_, error):
+        return JSONResponse({"detail": str(error)[:300]}, status_code=503)
 
     @app.exception_handler(RuntimeError)
     async def unavailable(_, __):

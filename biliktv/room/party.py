@@ -41,7 +41,7 @@ class SingingEntry(BaseModel):
 
 class QueueCommand(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
-    operation: Literal['add', 'update', 'start', 'finish', 'skip', 'remove', 'reorder', 'approve', 'reject', 'migrate']
+    operation: Literal['add', 'update', 'start', 'finish', 'skip', 'previous', 'switch', 'clear_history', 'remove', 'reorder', 'approve', 'reject', 'migrate']
     revision: str = Field(min_length=1, max_length=64)
     request_id: str = Field(min_length=8, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
     entry_id: str | None = Field(default=None, max_length=64)
@@ -192,10 +192,47 @@ class PartyQueue:
                     raise ValueError('排序必须完整且没有重复条目')
                 by_id = {e['id']: e for e in state['entries']}
                 state['entries'] = [by_id[identifier] for identifier in order]
+            elif operation == 'previous':
+                current_index = next((i for i, e in enumerate(state['entries']) if e['status'] in ('current', 'preparing')), None)
+                candidates = [e for e in reversed(state['entries'][:current_index]) if e['status'] in ('completed', 'skipped')] if current_index is not None else [e for e in reversed(state['entries']) if e['status'] in ('completed', 'skipped')]
+                if not candidates and current_index is not None:
+                    candidates = [e for e in reversed(state['entries']) if e['status'] in ('completed', 'skipped')]
+                target = None
+                for candidate in candidates:
+                    try:
+                        self.playable(candidate['asset_id'])
+                    except (KeyError, ValueError, OSError):
+                        continue
+                    target = candidate
+                    break
+                if not target:
+                    raise ValueError('没有可返回的上一首歌曲')
+                if current_index is not None:
+                    active = state['entries'][current_index]
+                    if active['status'] == 'preparing':
+                        self.studio.cancel(active['preparation_job_id'])
+                    active['status'] = 'queued'
+                target['status'] = 'queued'
+                self.start(state, target)
+            elif operation == 'clear_history':
+                state['entries'] = [e for e in state['entries'] if e['status'] not in ('completed', 'skipped', 'rejected')]
             else:
                 if not entry:
                     raise KeyError(request['entry_id'])
                 if operation == 'start':
+                    self.start(state, entry)
+                elif operation == 'switch':
+                    if entry['status'] in ('current', 'preparing'):
+                        raise ValueError('该歌曲已在演唱中')
+                    if entry['status'] == 'pending':
+                        raise ValueError('请先接收该点歌请求')
+                    self.playable(entry['asset_id'])
+                    for active in state['entries']:
+                        if active['status'] in ('current', 'preparing'):
+                            if active['status'] == 'preparing':
+                                self.studio.cancel(active['preparation_job_id'])
+                            active['status'] = 'skipped'
+                    entry['status'] = 'queued'
                     self.start(state, entry)
                 elif operation in ('finish', 'skip'):
                     if entry['status'] not in ('current', 'preparing', 'queued'):
@@ -216,10 +253,25 @@ class PartyQueue:
                                 continue
                             break
                 elif operation == 'update':
-                    if entry['status'] not in ('queued', 'pending') or not request['entry']:
-                        raise ValueError('只可修改尚未开始的演唱条目')
+                    if entry['status'] not in ('queued', 'pending', 'current', 'preparing') or not request['entry']:
+                        raise ValueError('只可修改尚未结束的演唱条目')
                     self.playable(request['entry']['asset_id'])
-                    entry.update(request['entry'])
+                    if entry['status'] in ('current', 'preparing'):
+                        mix_changed = (
+                            entry['asset_id'] != request['entry']['asset_id']
+                            or entry['key'] != request['entry']['key']
+                            or entry['gains'] != request['entry']['gains']
+                        )
+                        if mix_changed:
+                            if entry['status'] == 'preparing':
+                                self.studio.cancel(entry['preparation_job_id'])
+                            entry.update(request['entry'])
+                            entry['status'] = 'queued'
+                            self.start(state, entry)
+                        else:
+                            entry.update(request['entry'])
+                    else:
+                        entry.update(request['entry'])
                 elif operation in ('approve', 'reject'):
                     if entry['status'] != 'pending':
                         raise ValueError('该点歌请求已经处理')

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   Alert,
   Button,
@@ -11,7 +11,10 @@ import {
   FormControlLabel,
   IconButton,
   Slider,
+  Snackbar,
   Stack,
+  Tab,
+  Tabs,
   TextField,
   Tooltip,
   Typography,
@@ -20,25 +23,40 @@ import {
   ArrowDownwardRounded,
   ArrowUpwardRounded,
   CastConnectedRounded,
+  CheckCircleOutlineRounded,
   CheckRounded,
+  ClearAllRounded,
   DeleteOutlineRounded,
+  DragIndicatorRounded,
   LibraryMusicRounded,
   MicRounded,
   PlayArrowRounded,
   PlaylistAddRounded,
   QrCode2Rounded,
+  ReplayRounded,
   SkipNextRounded,
+  SkipPreviousRounded,
   TuneRounded,
+  VerticalAlignTopRounded,
 } from "@mui/icons-material";
-import { api, del, post } from "../../api";
-import CastPanel from "../../CastPanel";
+import { ApiError, api, del, post } from "../../api";
 import { libraryProjects } from "../../jobs";
-import type { PlaybackClock } from "../../output";
-import OutputControls from "../../OutputControls";
-import { moveEntry, newRequestId, singingStatus, type SingingEntry, type SingingQueue } from "../../party";
+import {
+  moveQueuedEntry,
+  newRequestId,
+  nextEntry,
+  pinEntry,
+  previousEntry,
+  reorderEntry,
+  singingStatus,
+  type SingingEntry,
+  type SingingQueue,
+} from "../../party";
 import Player from "../../Player";
 import { trackPresets } from "../../trackAudio";
-import type { Asset, Project, Settings, StudioCapabilities } from "../../types";
+import { hasAvailableSource, type Asset, type PlaybackClock, type Project, type Settings, type StudioCapabilities } from "../../types";
+import CastPanel from "./CastPanel";
+import OutputControls from "./OutputControls";
 
 interface PartySession {
   id: string;
@@ -84,21 +102,37 @@ export default function PartyRoom({
   const [stemLoading, setStemLoading] = useState(false);
   const [choosing, setChoosing] = useState(false);
   const [query, setQuery] = useState("");
-  const [sessions, setSessions] = useState<PartySession[]>([]);
   const [joining, setJoining] = useState<PartySession>();
   const [autoPlayId, setAutoPlayId] = useState("");
   const [showCast, setShowCast] = useState(false);
+  const [queueTab, setQueueTab] = useState<"queue" | "history">("queue");
+  const [seekCmd, setSeekCmd] = useState<{ time: number; key: number }>();
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ id: string; position: "before" | "after" } | null>(null);
 
   const pendingCommand = useRef<{ key: string; requestId: string } | null>(null);
   const inFlight = useRef(false);
   const clock = useRef<PlaybackClock>({ time: 0, playing: false, rate: 1 });
 
-  const current = queue?.entries.find((e) => e.status === "current" || e.status === "preparing");
+  const entries = queue?.entries || [];
+  const current = entries.find((e) => e.status === "current" || e.status === "preparing");
+  const prevSong = useMemo(() => previousEntry(entries), [entries]);
+  const nextSong = useMemo(() => nextEntry(entries), [entries]);
+  const pendingEntries = useMemo(() => entries.filter((e) => e.status === "pending"), [entries]);
+  const queuedEntries = useMemo(() => entries.filter((e) => e.status === "queued"), [entries]);
+  const historyEntries = useMemo(
+    () => entries.filter((e) => ["completed", "skipped", "rejected"].includes(e.status)).reverse(),
+    [entries],
+  );
+
+  const assetTitle = (assetId?: string) => assets.find((a) => a.id === assetId)?.title || "歌曲已被移除";
   const source = assets.find((a) => a.id === current?.asset_id);
-  const playable = assets.find((a) => a.id === current?.prepared_asset_id) || (current?.prepared_asset_id ? undefined : source);
+  const playable =
+    assets.find((a) => a.id === current?.prepared_asset_id) || (current?.prepared_asset_id ? undefined : source);
   const singableSongs = libraryProjects(assets).filter((a) => a.kind !== "bundle");
 
-  const command = async (operation: string, values: Record<string, unknown> = {}) => {
+  // #region Queue commands
+  const command = async (operation: string, values: Record<string, unknown> = {}, silent422 = false) => {
     if (!queue || inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
@@ -118,7 +152,15 @@ export default function PartyRoom({
       onQueue(next);
       return next;
     } catch (cause) {
-      setError((cause as Error).message);
+      pendingCommand.current = null;
+      if (silent422 && cause instanceof ApiError && cause.status === 422) {
+        return undefined;
+      }
+      if (cause instanceof ApiError && cause.status === 422 && ["previous", "switch", "clear_history"].includes(operation)) {
+        setError("后端服务尚未重启以加载新接口，请重启 start.cmd 后重试该功能。");
+      } else {
+        setError((cause as Error).message);
+      }
       try {
         onQueue(await api<SingingQueue>("/party/queue"));
       } catch {
@@ -130,6 +172,179 @@ export default function PartyRoom({
     }
   };
 
+  const scrollToStage = () => {
+    if (typeof window !== "undefined" && window.scrollY > 120) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  };
+
+  const finishCurrent = async (operation: "finish" | "skip", advance = false) => {
+    if (!current) return;
+    if (advance && nextSong) {
+      setAutoPlayId(nextSong.id);
+    }
+    await command(operation, { entry_id: current.id, advance });
+  };
+
+  const goPrevious = async () => {
+    if (!prevSong) return;
+    setAutoPlayId(prevSong.id);
+    const saved = await command("previous");
+    if (saved) scrollToStage();
+  };
+
+  const startEntry = async (entryId: string) => {
+    setAutoPlayId(entryId);
+    const saved = await command("start", { entry_id: entryId });
+    if (saved) scrollToStage();
+  };
+
+  const switchTo = async (entryId: string) => {
+    if (!queue) return;
+    const target = queue.entries.find((e) => e.id === entryId);
+    setAutoPlayId(entryId);
+    const saved = await command("switch", { entry_id: entryId }, target?.status === "queued");
+    if (saved) {
+      scrollToStage();
+      return;
+    }
+    // NOTE: Fallback for an un-restarted backend that predates the atomic "switch" operation.
+    if (target?.status === "queued" && !inFlight.current) {
+      inFlight.current = true;
+      setBusy(true);
+      setError("");
+      try {
+        let latest = await api<SingingQueue>("/party/queue");
+        const active = latest.entries.find((e) => e.status === "current" || e.status === "preparing");
+        if (active) {
+          latest = await post<SingingQueue>("/party/queue", {
+            operation: "skip",
+            revision: latest.revision,
+            request_id: newRequestId(),
+            entry_id: active.id,
+            advance: false,
+          });
+        }
+        latest = await post<SingingQueue>("/party/queue", {
+          operation: "start",
+          revision: latest.revision,
+          request_id: newRequestId(),
+          entry_id: entryId,
+        });
+        onQueue(latest);
+        scrollToStage();
+      } catch (cause) {
+        setError((cause as Error).message);
+      } finally {
+        inFlight.current = false;
+        setBusy(false);
+      }
+    }
+  };
+
+  const clearHistory = async () => {
+    if (!queue || !historyEntries.length) return;
+    const saved = await command("clear_history", {}, true);
+    if (saved) return;
+    // NOTE: Fallback for an un-restarted backend that predates "clear_history".
+    if (!inFlight.current) {
+      inFlight.current = true;
+      setBusy(true);
+      setError("");
+      try {
+        let latest = await api<SingingQueue>("/party/queue");
+        const removable = latest.entries.filter((e) => ["completed", "skipped", "rejected"].includes(e.status));
+        for (const item of removable) {
+          latest = await post<SingingQueue>("/party/queue", {
+            operation: "remove",
+            revision: latest.revision,
+            request_id: newRequestId(),
+            entry_id: item.id,
+          });
+        }
+        onQueue(latest);
+      } catch (cause) {
+        setError((cause as Error).message);
+      } finally {
+        inFlight.current = false;
+        setBusy(false);
+      }
+    }
+  };
+
+  const replayCurrent = () => {
+    setSeekCmd((prev) => ({ time: 0, key: (prev?.key ?? 0) + 1 }));
+  };
+
+  const quickPickAndStart = async (song: Asset) => {
+    setBusy(true);
+    setError("");
+    try {
+      const saved = await onAdd(song);
+      if (!saved) return;
+      setChoosing(false);
+      if (!saved.entries.some((entry) => ["current", "preparing"].includes(entry.status))) {
+        const entry = saved.entries.at(-1);
+        if (entry) {
+          setAutoPlayId(entry.id);
+          onQueue(
+            await post<SingingQueue>("/party/queue", {
+              operation: "start",
+              revision: saved.revision,
+              request_id: newRequestId(),
+              entry_id: entry.id,
+            }),
+          );
+        }
+      }
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  // #endregion
+
+  // #region Drag and drop reordering
+  const handleDragStart = (event: DragEvent<HTMLDivElement>, id: string) => {
+    if (busy || (event.target as HTMLElement | null)?.closest?.("button, a, input, [role='button']")) {
+      event.preventDefault();
+      return;
+    }
+    setDraggingId(id);
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", id);
+  };
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>, targetId: string) => {
+    if (!draggingId || draggingId === targetId) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    const rect = event.currentTarget.getBoundingClientRect();
+    const position: "before" | "after" = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+    setDropTarget((prev) => (prev?.id === targetId && prev.position === position ? prev : { id: targetId, position }));
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>, targetId: string) => {
+    event.preventDefault();
+    const sourceId = draggingId || event.dataTransfer.getData("text/plain");
+    const position = dropTarget?.id === targetId ? dropTarget.position : "before";
+    setDraggingId(null);
+    setDropTarget(null);
+    if (!sourceId || sourceId === targetId || !queue) return;
+    const order = reorderEntry(queue.entries, sourceId, targetId, position);
+    if (order.some((id, idx) => id !== queue.entries[idx]?.id)) {
+      void command("reorder", { order });
+    }
+  };
+
+  const handleDragEnd = () => {
+    setDraggingId(null);
+    setDropTarget(null);
+  };
+  // #endregion
+
+  // #region Effects
   useEffect(() => {
     let active = true;
     setProject(null);
@@ -178,6 +393,7 @@ export default function PartyRoom({
 
   useEffect(() => {
     clock.current = { time: 0, playing: false, rate: current?.rate || 1 };
+    setSeekCmd(undefined);
   }, [current?.id]);
 
   useEffect(() => {
@@ -204,47 +420,13 @@ export default function PartyRoom({
   useEffect(() => {
     void api<PartySession[]>("/party/sessions")
       .then((list) => {
-        setSessions(list);
         if (list[0]) setJoining(list[0]);
       })
       .catch(() => {});
   }, []);
+  // #endregion
 
-  const finishCurrent = async (operation: "finish" | "skip", advance = false) => {
-    if (!current) return;
-    if (advance) {
-      setAutoPlayId(queue?.entries.find((e) => e.status === "queued")?.id || "");
-    }
-    await command(operation, { entry_id: current.id, advance });
-  };
-
-  const quickPickAndStart = async (song: Asset) => {
-    setBusy(true);
-    setError("");
-    try {
-      const saved = await onAdd(song);
-      if (!saved) return;
-      setChoosing(false);
-      if (!saved.entries.some((entry) => ["current", "preparing"].includes(entry.status))) {
-        const entry = saved.entries.at(-1);
-        if (entry) {
-          setAutoPlayId(entry.id);
-          onQueue(
-            await post<SingingQueue>("/party/queue", {
-              operation: "start",
-              revision: saved.revision,
-              request_id: newRequestId(),
-              entry_id: entry.id,
-            }),
-          );
-        }
-      }
-    } catch (cause) {
-      setError((cause as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const activeQueueBadge = (current ? 1 : 0) + queuedEntries.length + pendingEntries.length;
 
   return (
     <div className="stage-page page-enter">
@@ -275,53 +457,141 @@ export default function PartyRoom({
         <Stack spacing={2.5}>
           {current ? (
             <div className="panel stage-now-header">
-              <div style={{ minWidth: 0 }}>
-                <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 0.5 }}>
-                  <Chip size="small" color="secondary" icon={<MicRounded />} label="正在演唱" />
+              <div className="stage-now-meta">
+                <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap", mb: 0.75 }}>
+                  <Chip
+                    size="small"
+                    color="secondary"
+                    icon={<MicRounded />}
+                    label={current.status === "preparing" ? "正在准备" : "正在演唱"}
+                  />
                   {current.singer && <Chip size="small" variant="outlined" label={`演唱：${current.singer}`} />}
                   <Chip
                     size="small"
                     variant="outlined"
                     label={`${current.key === 0 ? "原调" : `${current.key > 0 ? "+" : ""}${current.key} 半音`} · ${current.rate}×`}
                   />
+                  {nextSong && (
+                    <Typography variant="caption" color="text.secondary" noWrap sx={{ maxWidth: 260 }}>
+                      下一首：{assetTitle(nextSong.asset_id)}
+                    </Typography>
+                  )}
                 </Stack>
                 <Typography variant="h5" noWrap>
                   {source?.title || "正在准备曲目…"}
                 </Typography>
               </div>
 
-              <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap" }}>
-                {source && source.kind !== "bundle" && (
-                  <Button size="small" startIcon={<TuneRounded />} onClick={() => onOpenStudio(source)}>
-                    进工作台调伴奏/歌词
+              <div className="stage-transport">
+                <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", alignItems: "center" }}>
+                  <Tooltip title={prevSong ? `上一首：${assetTitle(prevSong.asset_id)}` : "暂无上一首"}>
+                    <span>
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        startIcon={<SkipPreviousRounded />}
+                        disabled={busy || !prevSong}
+                        onClick={() => void goPrevious()}
+                      >
+                        上一首
+                      </Button>
+                    </span>
+                  </Tooltip>
+                  <Tooltip title="从头重唱当前歌曲">
+                    <span>
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        startIcon={<ReplayRounded />}
+                        disabled={busy || current.status !== "current"}
+                        onClick={replayCurrent}
+                      >
+                        重唱
+                      </Button>
+                    </span>
+                  </Tooltip>
+                  <Tooltip title={nextSong ? `切到下一首：${assetTitle(nextSong.asset_id)}` : "结束当前演唱"}>
+                    <span>
+                      <Button
+                        size="small"
+                        variant="contained"
+                        startIcon={<SkipNextRounded />}
+                        disabled={busy}
+                        onClick={() => void finishCurrent("skip", true)}
+                      >
+                        {nextSong ? "切歌 / 下一首" : "结束本首"}
+                      </Button>
+                    </span>
+                  </Tooltip>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    startIcon={<CheckCircleOutlineRounded />}
+                    disabled={busy}
+                    onClick={() => void finishCurrent("finish", true)}
+                  >
+                    唱完切下首
                   </Button>
-                )}
-                <Button size="small" disabled={busy} onClick={() => setEditing({ ...current, gains: { ...current.gains } })}>
-                  升降调 / 调音
-                </Button>
-                <Button size="small" variant="outlined" disabled={busy} onClick={() => void finishCurrent("finish", true)}>
-                  唱完切下一首
-                </Button>
-                <Button
-                  size="small"
-                  variant="contained"
-                  startIcon={<SkipNextRounded />}
-                  disabled={busy}
-                  onClick={() => void finishCurrent("skip", true)}
-                >
-                  跳过本首
-                </Button>
-              </Stack>
+                </Stack>
+
+                <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", alignItems: "center" }}>
+                  <Button
+                    size="small"
+                    startIcon={<TuneRounded />}
+                    disabled={busy}
+                    onClick={() => setEditing({ ...current, gains: { ...current.gains } })}
+                  >
+                    升降调 / 调音
+                  </Button>
+                  {source && source.kind !== "bundle" && (
+                    <Button size="small" onClick={() => onOpenStudio(source)}>
+                      进工作台调伴奏/歌词
+                    </Button>
+                  )}
+                </Stack>
+              </div>
             </div>
           ) : (
             <div className="panel empty-state">
               <MicRounded sx={{ fontSize: 44, color: "secondary.main" }} />
-              <Typography variant="h5">舞台已就绪，点一首歌开唱吧</Typography>
-              <Typography color="text.secondary">
-                {singableSongs.length
-                  ? "从下方快速选一首曲库里的歌立即开唱，或让朋友用手机扫码点歌。"
-                  : "曲库里还没有歌曲，先去曲库粘贴一个 B 站视频或上传本地歌曲吧。"}
+              <Typography variant="h5">
+                {nextSong ? "队列中已有待唱歌曲" : "舞台已就绪，点一首歌开唱吧"}
               </Typography>
+              <Typography color="text.secondary">
+                {nextSong
+                  ? `下一首准备开唱：${assetTitle(nextSong.asset_id)}`
+                  : singableSongs.length
+                    ? "从下方快速选一首曲库里的歌立即开唱，或让朋友用手机扫码点歌。"
+                    : hasAvailableSource(capabilities)
+                      ? "曲库里还没有歌曲，先去曲库粘贴视频链接或上传本地歌曲吧。"
+                      : "曲库里还没有歌曲，先去曲库上传本地音视频歌曲吧。"}
+              </Typography>
+
+              {(nextSong || prevSong) && (
+                <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", justifyContent: "center", mt: 1 }}>
+                  {prevSong && (
+                    <Button
+                      variant="outlined"
+                      startIcon={<SkipPreviousRounded />}
+                      disabled={busy}
+                      onClick={() => void goPrevious()}
+                    >
+                      返回上一首：{assetTitle(prevSong.asset_id)}
+                    </Button>
+                  )}
+                  {nextSong && (
+                    <Button
+                      variant="contained"
+                      startIcon={<PlayArrowRounded />}
+                      disabled={busy}
+                      onClick={() => void startEntry(nextSong.id)}
+                    >
+                      开始演唱：{assetTitle(nextSong.asset_id)}
+                    </Button>
+                  )}
+                </Stack>
+              )}
+
               {singableSongs.length > 0 ? (
                 <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", justifyContent: "center", mt: 1 }}>
                   {singableSongs.slice(0, 4).map((song) => (
@@ -336,7 +606,7 @@ export default function PartyRoom({
                       {song.title}
                     </Button>
                   ))}
-                  <Button variant="contained" size="small" onClick={() => setChoosing(true)}>
+                  <Button variant={nextSong ? "text" : "contained"} size="small" onClick={() => setChoosing(true)}>
                     查看全部 {singableSongs.length} 首…
                   </Button>
                 </Stack>
@@ -358,9 +628,9 @@ export default function PartyRoom({
               asset={playable}
               project={project}
               settings={settings}
+              seek={seekCmd}
               initialTime={0}
               initialRate={current.rate}
-              outputControls={false}
               autoPlay={!suspended && (autoPlayId === current.id || autoPlayEntry === current.id)}
               suspended={suspended}
               keyboardEnabled={keyboardEnabled}
@@ -397,7 +667,6 @@ export default function PartyRoom({
                   try {
                     const session = await post<PartySession>("/party/sessions");
                     setJoining(session);
-                    setSessions((prev) => [...prev.filter((s) => s.id !== session.id), session]);
                   } catch (cause) {
                     setError((cause as Error).message);
                   } finally {
@@ -441,7 +710,6 @@ export default function PartyRoom({
                     onClick={async () => {
                       try {
                         await del(`/party/sessions/${joining.id}`);
-                        setSessions((v) => v.filter((item) => item.id !== joining.id));
                         setJoining(undefined);
                       } catch (cause) {
                         setError((cause as Error).message);
@@ -456,132 +724,320 @@ export default function PartyRoom({
           </section>
         </Stack>
 
-        {/* Right Column: Singing Queue */}
+        {/* Right Column: Mainstream KTV Queue Panel */}
         <section className="panel queue-panel">
-          <div className="section-heading">
+          <div className="section-heading" style={{ marginBottom: 8 }}>
             <div>
-              <Typography variant="h6">已点歌曲（{queue?.entries.length || 0}）</Typography>
+              <Typography variant="h6">已点歌曲（{activeQueueBadge}）</Typography>
               <Typography variant="caption" color="text.secondary">
-                点歌后点击列表中的「调音」可为每位演唱者单独预设升降调与伴唱轨
+                支持拖动切换位置、一键置顶顶歌与单曲调音
               </Typography>
             </div>
-            <Button size="small" onClick={() => setChoosing(true)}>
+            <Button size="small" variant="outlined" onClick={() => setChoosing(true)}>
               + 点歌
             </Button>
           </div>
 
+          <Tabs
+            value={queueTab}
+            onChange={(_, value: "queue" | "history") => setQueueTab(value)}
+            variant="fullWidth"
+            className="queue-tabs"
+          >
+            <Tab value="queue" label={`待唱队列 (${activeQueueBadge})`} />
+            <Tab value="history" label={`已唱历史 (${historyEntries.length})`} />
+          </Tabs>
+
           {!queue ? (
-            <Typography variant="body2" color="text.secondary">
+            <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
               正在同步点歌队列…
             </Typography>
-          ) : !queue.entries.length ? (
-            <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
-              队列为空，点击右上角「点歌选曲」添加歌曲。
-            </Typography>
-          ) : (
-            <Stack spacing={1}>
-              {queue.entries.map((entry, index) => {
-                const songTitle = assets.find((a) => a.id === entry.asset_id)?.title || "歌曲已被移除";
-                return (
-                  <div className="queue-row" key={entry.id}>
-                    <div className="queue-song">
-                      <span>
-                        {index + 1}. {songTitle}
-                      </span>
-                      <small>
-                        {entry.singer ? `${entry.singer} · ` : ""}
-                        {singingStatus[entry.status]}
-                        {entry.key !== 0 ? ` · ${entry.key > 0 ? "+" : ""}${entry.key} 半音` : ""}
-                        {entry.rate !== 1 ? ` · ${entry.rate}×` : ""}
-                      </small>
-                      {!entry.available && (
-                        <Typography variant="caption" color="error">
-                          原媒体已不可用
-                        </Typography>
-                      )}
-                      {entry.preparation_failed && (
-                        <Typography variant="caption" color="error">
-                          变调准备失败，请点调音重试
-                        </Typography>
-                      )}
+          ) : queueTab === "queue" ? (
+            <Stack spacing={1} sx={{ mt: 1.5 }}>
+              {pendingEntries.length > 0 && (
+                <div className="queue-section">
+                  <Typography variant="caption" className="queue-section-label">
+                    来宾点歌待审核（{pendingEntries.length}）
+                  </Typography>
+                  {pendingEntries.map((entry) => (
+                    <div className="queue-row queue-row-pending" key={entry.id}>
+                      <div className="queue-song">
+                        <span>{assetTitle(entry.asset_id)}</span>
+                        <small>
+                          {entry.singer ? `${entry.singer} · ` : ""}
+                          {singingStatus[entry.status]}
+                          {entry.key !== 0 ? ` · ${entry.key > 0 ? "+" : ""}${entry.key} 半音` : ""}
+                          {entry.rate !== 1 ? ` · ${entry.rate}×` : ""}
+                        </small>
+                      </div>
+                      <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
+                        <Button
+                          size="small"
+                          variant="contained"
+                          startIcon={<CheckRounded />}
+                          disabled={busy || !entry.available}
+                          onClick={() => void command("approve", { entry_id: entry.id })}
+                        >
+                          接收
+                        </Button>
+                        <Button size="small" color="error" disabled={busy} onClick={() => void command("reject", { entry_id: entry.id })}>
+                          婉拒
+                        </Button>
+                      </Stack>
                     </div>
+                  ))}
+                </div>
+              )}
 
-                    <Stack direction="row" spacing={0.5} sx={{ alignItems: "center", flexWrap: "wrap" }}>
-                      {entry.status === "pending" && (
-                        <>
-                          <Button
-                            size="small"
-                            variant="contained"
-                            startIcon={<CheckRounded />}
-                            disabled={busy || !entry.available}
-                            onClick={() => void command("approve", { entry_id: entry.id })}
-                          >
-                            接收
-                          </Button>
-                          <Button size="small" color="error" disabled={busy} onClick={() => void command("reject", { entry_id: entry.id })}>
-                            婉拒
-                          </Button>
-                        </>
-                      )}
-
-                      {entry.status === "queued" && (
-                        <>
-                          {!current && (
-                            <Button
-                              size="small"
-                              variant="contained"
-                              disabled={busy || !entry.available}
-                              onClick={() => {
-                                setAutoPlayId(entry.id);
-                                void command("start", { entry_id: entry.id });
-                              }}
-                            >
-                              开唱
-                            </Button>
-                          )}
-                          <Button size="small" disabled={busy} onClick={() => setEditing({ ...entry, gains: { ...entry.gains } })}>
-                            调音
-                          </Button>
-                        </>
-                      )}
-
-                      <Tooltip title="上移优先">
-                        <span>
-                          <IconButton
-                            size="small"
-                            disabled={busy || index === 0}
-                            onClick={() => void command("reorder", { order: moveEntry(queue.entries, entry.id, -1) })}
-                          >
-                            <ArrowUpwardRounded fontSize="small" />
-                          </IconButton>
-                        </span>
-                      </Tooltip>
-                      <Tooltip title="下移">
-                        <span>
-                          <IconButton
-                            size="small"
-                            disabled={busy || index === queue.entries.length - 1}
-                            onClick={() => void command("reorder", { order: moveEntry(queue.entries, entry.id, 1) })}
-                          >
-                            <ArrowDownwardRounded fontSize="small" />
-                          </IconButton>
-                        </span>
-                      </Tooltip>
-                      <Tooltip title="从队列移除">
-                        <span>
-                          <IconButton
-                            size="small"
-                            disabled={busy || ["current", "preparing"].includes(entry.status)}
-                            onClick={() => void command("remove", { entry_id: entry.id })}
-                          >
-                            <DeleteOutlineRounded fontSize="small" />
-                          </IconButton>
-                        </span>
-                      </Tooltip>
+              {current && (
+                <div className="queue-row queue-row-current">
+                  <div className="queue-song">
+                    <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
+                      <Chip size="small" color="secondary" label={current.status === "preparing" ? "准备中" : "演唱中"} />
+                      <span className="queue-song-title">{assetTitle(current.asset_id)}</span>
                     </Stack>
+                    <small>
+                      {current.singer ? `${current.singer} · ` : ""}
+                      {current.key === 0 ? "原调" : `${current.key > 0 ? "+" : ""}${current.key} 半音`}
+                      {current.rate !== 1 ? ` · ${current.rate}×` : ""}
+                    </small>
                   </div>
-                );
-              })}
+                  <Tooltip title="升降调 / 调音">
+                    <span>
+                      <IconButton
+                        size="small"
+                        disabled={busy}
+                        onClick={() => setEditing({ ...current, gains: { ...current.gains } })}
+                      >
+                        <TuneRounded fontSize="small" />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                </div>
+              )}
+
+              {queuedEntries.length === 0 ? (
+                <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
+                  {current ? "暂无下一首待唱歌曲，点击「+ 点歌」继续排歌。" : "待唱队列为空，点击「点歌选曲」添加歌曲。"}
+                </Typography>
+              ) : (
+                <div className="queue-list">
+                  {queuedEntries.map((entry, qIndex) => {
+                    const isDragging = draggingId === entry.id;
+                    const dropClass =
+                      dropTarget?.id === entry.id
+                        ? dropTarget.position === "before"
+                          ? "queue-row-drop-before"
+                          : "queue-row-drop-after"
+                        : "";
+                    return (
+                      <div
+                        key={entry.id}
+                        draggable={!busy}
+                        onDragStart={(e) => handleDragStart(e, entry.id)}
+                        onDragOver={(e) => handleDragOver(e, entry.id)}
+                        onDrop={(e) => handleDrop(e, entry.id)}
+                        onDragEnd={handleDragEnd}
+                        className={`queue-row queue-row-queued ${isDragging ? "queue-row-dragging" : ""} ${dropClass}`}
+                      >
+                        <div className="queue-drag-handle" aria-label="拖动排序" title="按住拖动切换位置">
+                          <DragIndicatorRounded fontSize="small" />
+                        </div>
+
+                        <div className="queue-song">
+                          <span>
+                            {qIndex === 0 ? "下一首 · " : `${qIndex + 1}. `}
+                            {assetTitle(entry.asset_id)}
+                          </span>
+                          <small>
+                            {entry.singer ? `${entry.singer} · ` : ""}
+                            {entry.key === 0 ? "原调" : `${entry.key > 0 ? "+" : ""}${entry.key} 半音`}
+                            {entry.rate !== 1 ? ` · ${entry.rate}×` : ""}
+                          </small>
+                          {!entry.available && (
+                            <Typography variant="caption" color="error">
+                              原媒体已不可用
+                            </Typography>
+                          )}
+                          {entry.preparation_failed && (
+                            <Typography variant="caption" color="error">
+                              变调准备失败，请点调音重试
+                            </Typography>
+                          )}
+                        </div>
+
+                        <Stack
+                          direction="row"
+                          spacing={0.25}
+                          className="queue-row-actions"
+                          draggable={false}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onDragStart={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                        >
+                          <Tooltip title={qIndex === 0 ? "已是下一首" : "置顶（设为下一首）"}>
+                            <span>
+                              <IconButton
+                                size="small"
+                                color={qIndex === 0 ? "default" : "primary"}
+                                disabled={busy || qIndex === 0}
+                                aria-label="置顶"
+                                onClick={() => void command("reorder", { order: pinEntry(queue.entries, entry.id) })}
+                              >
+                                <VerticalAlignTopRounded fontSize="small" />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
+                          <Tooltip title={current ? "立即切到这首" : "立即开唱"}>
+                            <span>
+                              <IconButton
+                                size="small"
+                                disabled={busy || !entry.available}
+                                aria-label={current ? "立即切到这首" : "立即开唱"}
+                                onClick={() => void (current ? switchTo(entry.id) : startEntry(entry.id))}
+                              >
+                                <PlayArrowRounded fontSize="small" />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
+                          <Tooltip title="升降调 / 调音">
+                            <span>
+                              <IconButton
+                                size="small"
+                                disabled={busy}
+                                aria-label="调音"
+                                onClick={() => setEditing({ ...entry, gains: { ...entry.gains } })}
+                              >
+                                <TuneRounded fontSize="small" />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
+                          <Tooltip title="上移">
+                            <span>
+                              <IconButton
+                                size="small"
+                                disabled={busy || qIndex === 0}
+                                aria-label="上移"
+                                onClick={() => void command("reorder", { order: moveQueuedEntry(queue.entries, entry.id, -1) })}
+                              >
+                                <ArrowUpwardRounded fontSize="small" />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
+                          <Tooltip title="下移">
+                            <span>
+                              <IconButton
+                                size="small"
+                                disabled={busy || qIndex === queuedEntries.length - 1}
+                                aria-label="下移"
+                                onClick={() => void command("reorder", { order: moveQueuedEntry(queue.entries, entry.id, 1) })}
+                              >
+                                <ArrowDownwardRounded fontSize="small" />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
+                          <Tooltip title="从队列移除">
+                            <span>
+                              <IconButton
+                                size="small"
+                                disabled={busy}
+                                aria-label="移除"
+                                onClick={() => void command("remove", { entry_id: entry.id })}
+                              >
+                                <DeleteOutlineRounded fontSize="small" />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
+                        </Stack>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </Stack>
+          ) : (
+            <Stack spacing={1} sx={{ mt: 1.5 }}>
+              {historyEntries.length > 0 && (
+                <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center", px: 0.5 }}>
+                  <Typography variant="caption" color="text.secondary">
+                    按最近演唱顺序排列
+                  </Typography>
+                  <Button
+                    size="small"
+                    color="inherit"
+                    startIcon={<ClearAllRounded />}
+                    disabled={busy}
+                    onClick={() => void clearHistory()}
+                  >
+                    清空已唱
+                  </Button>
+                </Stack>
+              )}
+
+              {historyEntries.length === 0 ? (
+                <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
+                  还没有已唱或跳过的歌曲。
+                </Typography>
+              ) : (
+                historyEntries.map((entry) => {
+                  const songAsset = assets.find((a) => a.id === entry.asset_id);
+                  return (
+                    <div className="queue-row queue-row-history" key={entry.id}>
+                      <div className="queue-song">
+                        <span>{assetTitle(entry.asset_id)}</span>
+                        <small>
+                          {entry.singer ? `${entry.singer} · ` : ""}
+                          {singingStatus[entry.status]}
+                          {entry.key !== 0 ? ` · ${entry.key > 0 ? "+" : ""}${entry.key} 半音` : ""}
+                          {entry.rate !== 1 ? ` · ${entry.rate}×` : ""}
+                        </small>
+                      </div>
+                      <Stack direction="row" spacing={0.25} className="queue-row-actions">
+                        <Tooltip title="立即重唱">
+                          <span>
+                            <IconButton
+                              size="small"
+                              disabled={busy || !entry.available}
+                              aria-label="立即重唱"
+                              onClick={() => void switchTo(entry.id)}
+                            >
+                              <ReplayRounded fontSize="small" />
+                            </IconButton>
+                          </span>
+                        </Tooltip>
+                        {songAsset && (
+                          <Tooltip title="再次加入待唱队列">
+                            <span>
+                              <IconButton
+                                size="small"
+                                disabled={busy || !entry.available}
+                                aria-label="再点一首"
+                                onClick={() => void onAdd(songAsset)}
+                              >
+                                <PlaylistAddRounded fontSize="small" />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
+                        )}
+                        <Tooltip title="删除记录">
+                          <span>
+                            <IconButton
+                              size="small"
+                              disabled={busy}
+                              aria-label="删除记录"
+                              onClick={() => void command("remove", { entry_id: entry.id })}
+                            >
+                              <DeleteOutlineRounded fontSize="small" />
+                            </IconButton>
+                          </span>
+                        </Tooltip>
+                      </Stack>
+                    </div>
+                  );
+                })
+              )}
             </Stack>
           )}
         </section>
@@ -630,7 +1086,9 @@ export default function PartyRoom({
               ))}
             {!singableSongs.some((song) => song.title.toLocaleLowerCase().includes(query.toLocaleLowerCase())) && (
               <Typography variant="body2" color="text.secondary" sx={{ py: 2, textAlign: "center" }}>
-                没有找到匹配的歌曲，可前往曲库粘贴视频链接添加新歌。
+                {hasAvailableSource(capabilities)
+                  ? "没有找到匹配的歌曲，可前往曲库粘贴视频链接或上传本地歌曲添加新歌。"
+                  : "没有找到匹配的歌曲，可前往曲库上传本地音视频添加新歌。"}
               </Typography>
             )}
           </Stack>
@@ -766,6 +1224,17 @@ export default function PartyRoom({
           </Button>
         </DialogActions>
       </Dialog>
+
+      <Snackbar
+        open={Boolean(error)}
+        autoHideDuration={6000}
+        onClose={() => setError("")}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+      >
+        <Alert severity="error" variant="filled" onClose={() => setError("")}>
+          {error}
+        </Alert>
+      </Snackbar>
     </div>
   );
 }

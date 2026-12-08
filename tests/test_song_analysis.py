@@ -10,7 +10,7 @@ import soundfile as sf
 from fastapi.testclient import TestClient
 
 from biliktv.server import create_app
-from biliktv.harmony.report import analysis_bundle, build_report, csv_text, rhythm_events, tempo_midi
+from biliktv.harmony.service import analysis_bundle, build_report, csv_text, rhythm_events, tempo_midi
 from biliktv.lyrics.subtitles import save_project
 
 
@@ -88,9 +88,9 @@ def test_analysis_download_checks_auth_revision_and_source(tmp_path):
     studio = app.state.studio
     with TestClient(app, base_url='http://127.0.0.1', headers={'Authorization': 'Bearer song-analysis-test-access-token'}) as client:
         identifier = studio.register(sound)['id']
-        asset, project, _, _, revision = studio.harmony_context(identifier)
-        source, selector = studio.harmony_source(asset, project)
-        studio.store_harmony(identifier, {'analysis': analysis(), 'binding': {'selector': selector, 'fingerprint': studio.source_fingerprint(source)}}, revision)
+        asset, project, _, _, revision = studio.harmony_service.context(identifier)
+        source, selector = studio.harmony_service.resolve_source(asset, project)
+        studio.harmony_service.store(identifier, {'analysis': analysis(), 'binding': {'selector': selector, 'fingerprint': studio.source_fingerprint(source)}}, revision)
         revision = studio.harmony(identifier)['revision']
         url = f'/api/assets/{identifier}/analysis/download'
         assert client.get(url, params={'revision': revision}, headers={'Authorization': ''}).status_code == 401
@@ -177,9 +177,9 @@ def test_small_lyric_save_preserves_large_immutable_evidence(tmp_path):
     studio = app.state.studio
     with TestClient(app, base_url="http://127.0.0.1", headers={"Authorization": "Bearer song-analysis-test-access-token"}) as client:
         identifier = studio.register(path)["id"]
-        asset, project, _, _, revision = studio.harmony_context(identifier)
-        source, selector = studio.harmony_source(asset, project)
-        studio.store_harmony(identifier, {"analysis": analysis(), "binding": {"selector": selector, "fingerprint": studio.source_fingerprint(source)}}, revision)
+        asset, project, _, _, revision = studio.harmony_service.context(identifier)
+        source, selector = studio.harmony_service.resolve_source(asset, project)
+        studio.harmony_service.store(identifier, {"analysis": analysis(), "binding": {"selector": selector, "fingerprint": studio.source_fingerprint(source)}}, revision)
         project = studio.project(identifier)
         project.pop("revision")
         project["singer_identity"] = {"version": 1, "events": [], "identities": [], "receipt": {"padding": "x" * 2_100_000}}

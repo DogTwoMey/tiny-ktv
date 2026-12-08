@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { lyricTimelineRows, timelineFollowScrollLeft, timelineScrollLeft, timelineTickStep } from "./timelineView";
+import { lyricTimelineRows, timelineFollowScrollLeft, timelineScrollLeft, timelineTickStep } from "./features/studio/timelineView";
 import type { Project } from "./types";
 
 it("uses finer time marks when the lyric track is enlarged", () => {
@@ -38,5 +38,21 @@ it("keeps a gender overview collapsed and reveals its singer rows on demand", ()
   expect(expanded.map(row => row.id)).toEqual(["male", "female", "female-1", "female-2", "female-unassigned"]);
   expect(expanded.slice(2).map(row => [row.label, row.cueIndices])).toEqual([
     ["洛天依", [0]], ["乐正绫", [1]], ["未区分", [2]],
+  ]);
+});
+
+it("places harmony cues onto a dedicated harmony overview row separate from lead singer lanes", () => {
+  const project: Pick<Project, "cues" | "singers"> = {
+    cues: [
+      { role: "female", singer_id: "female-1", start: 20.46, end: 24.72, tokens: [{ text: "进土壤", ruby: "" }], reviewed: true },
+      { start: 22.72, end: 25.08, tokens: [{ text: "(Bora sana, Bora sana)", ruby: "" }], reviewed: true },
+      { role: "female", singer_id: "female-1", start: 25.2, end: 26.8, tokens: [{ text: "我的朋友", ruby: "" }], reviewed: true },
+    ],
+    singers: { "female-1": { display_name: "女声 1" } },
+  };
+  const rows = lyricTimelineRows(project, []);
+  expect(rows.map(r => [r.id, r.label, r.cueIndices])).toEqual([
+    ["female", "女声", [0, 2]],
+    ["harmony", "和声", [1]],
   ]);
 });

@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import Guest from "./Guest";
+import Guest, { guestCredentials, guestRequest, uncertainGuestRequest } from "./Guest";
 import { ApiError } from "./api";
-import { guestCredentials, guestRequest, uncertainGuestRequest } from "./guestApi";
 
 let storage: Map<string, string>;
 beforeEach(() => {

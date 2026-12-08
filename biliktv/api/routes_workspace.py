@@ -10,12 +10,10 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
-from ..core.config import PACKAGED, ROOT
+from ..core.config import PACKAGED
 from ..core.preferences import JobRequest
 from ..lyrics.lyrics_api import is_configured as online_lyrics_configured
 from ..lyrics.subtitles import export_text, write_ass
-from ..media.example import create_example
-from ..media.sources import BilibiliSource
 from . import app as app_module
 from .context import AppContext, get_ctx
 from .schemas import AlignInput, LyricsInput, PathInput, SingerInput, TextInput, UploadInput
@@ -32,9 +30,10 @@ router = APIRouter()
 def state(ctx: AppContext = Depends(get_ctx)):
     result = ctx.studio.state()
     result["queue"] = ctx.party.snapshot()
-    bridge_ready = any((ROOT / "runtime" / "bridge").glob("BiliKtv.Bridge*")) or any((ROOT / ".build").glob("BiliKtv.Bridge*"))
+    sources = ctx.sources.descriptors()
     result["capabilities"] = {
-        "bilibili": bridge_ready,
+        "sources": sources,
+        "bilibili": any(item.get("available") for item in sources),
         "dlna": bool(ctx.cast_url),
         "lan": bool(ctx.public_url),
         "online_lyrics": online_lyrics_configured(),
@@ -57,16 +56,12 @@ async def events(ctx: AppContext = Depends(get_ctx)):
 
 @router.post("/api/examples", status_code=202)
 def example(ctx: AppContext = Depends(get_ctx)):
-    return create_example(ctx.studio)
+    return ctx.studio.create_example()
 
 
 @router.post("/api/resolve")
-def resolve(value: TextInput):
-    source = BilibiliSource()
-    try:
-        return source.resolve(value.text)
-    finally:
-        source.close()
+def resolve(value: TextInput, ctx: AppContext = Depends(get_ctx)):
+    return ctx.sources.resolve(value.text)
 
 
 async def _receive_upload(request: Request, ctx: AppContext, *, project: bool = False) -> dict:

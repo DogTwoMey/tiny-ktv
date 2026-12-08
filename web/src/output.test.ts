@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { outputTime, type OutputState } from "./output";
+import { outputTime, type OutputState } from "./OutputReceiver";
 it("bounds remote playback to heartbeat freshness and media duration", () => {
   const state = { time: 12, playing: true, rate: 1.25, stale: false, server_time: 100, updated_at: 99 } as OutputState;
   expect(outputTime(state, 2)).toBe(14.5);

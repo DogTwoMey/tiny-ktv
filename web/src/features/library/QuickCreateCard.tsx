@@ -20,11 +20,19 @@ import {
   MusicNoteRounded,
   TuneRounded,
 } from "@mui/icons-material";
-import { api, post } from "../../api";
+import { post, uploadBinary } from "../../api";
 import type { OperationRequest, Preflight } from "../../capabilities";
-import { creationDefaults, isCompleteSource, mergeCreationDefaults } from "../../creation";
 import { normalizeLyricSongTitle } from "../../lyricSearch";
-import type { Job, LanguageCode, Resolved, Settings, StudioCapabilities } from "../../types";
+import {
+  LANGUAGE_OPTIONS,
+  hasAvailableSource,
+  type Job,
+  type LanguageCode,
+  type Resolved,
+  type Settings,
+  type StudioCapabilities,
+} from "../../types";
+import { creationDefaults, isCompleteSource, mergeCreationDefaults } from "./creation";
 
 interface Props {
   settings: Settings;
@@ -34,21 +42,6 @@ interface Props {
   onOpenSettings: () => void;
   defaultExpanded?: boolean;
 }
-
-const LANGUAGES: [LanguageCode, string][] = [
-  ["auto", "自动识别语言"],
-  ["zh", "中文"],
-  ["ja", "日语"],
-  ["en", "英语"],
-  ["ko", "韩语"],
-  ["fr", "法语"],
-  ["es", "西班牙语"],
-  ["de", "德语"],
-  ["ru", "俄语"],
-  ["it", "意大利语"],
-  ["pt", "葡萄牙语"],
-  ["th", "泰语"],
-];
 
 export default function QuickCreateCard({
   settings,
@@ -75,6 +68,10 @@ export default function QuickCreateCard({
   const lyricInput = useRef<HTMLInputElement>(null);
   const resolveSeq = useRef(0);
 
+  const remoteReady = hasAvailableSource(capabilities);
+  const activeProvider = capabilities.sources?.find((item) => item.available);
+  const unavailableProvider = !remoteReady ? capabilities.sources?.[0] : undefined;
+
   useEffect(() => {
     setExpanded(defaultExpanded);
   }, [defaultExpanded]);
@@ -90,7 +87,7 @@ export default function QuickCreateCard({
 
   const resolveLink = async (input: string) => {
     const trimmed = input.trim();
-    if (!trimmed || !capabilities.bilibili) return;
+    if (!trimmed || !remoteReady) return;
     const seq = ++resolveSeq.current;
     setBusy("resolve");
     setError("");
@@ -109,25 +106,17 @@ export default function QuickCreateCard({
     }
   };
 
-  // Auto-resolve complete Bilibili links without forcing an extra button click.
   useEffect(() => {
-    if (!isCompleteSource(text) || !capabilities.bilibili || resolved) return;
+    if (!isCompleteSource(text) || !remoteReady || resolved) return;
     const timer = setTimeout(() => void resolveLink(text), 400);
     return () => clearTimeout(timer);
-  }, [text, capabilities.bilibili, resolved]);
+  }, [text, remoteReady, resolved]);
 
   const handleUploadMedia = async (selected: File) => {
     setBusy("upload");
     setError("");
     try {
-      const result = await api<{ id: string; title: string }>("/uploads", {
-        method: "POST",
-        headers: {
-          "X-Filename": encodeURIComponent(selected.name),
-          "Content-Type": "application/octet-stream",
-        },
-        body: selected,
-      });
+      const result = await uploadBinary(selected, selected.name);
       setUpload(result);
       setResolved(undefined);
       setText("");
@@ -156,6 +145,9 @@ export default function QuickCreateCard({
       }
       if (lyrics === "transcribe") {
         requirements.push({ id: "transcribe", model_id: model });
+      }
+      if (singerMode === "voices" && lyrics !== "none") {
+        requirements.push({ id: "singers", model_id: "3dspeaker-timbre" });
       }
       if (!(await preflight(requirements, { label: "开始制作歌曲" }))) return;
       const job = await post<Job>("/jobs", {
@@ -196,6 +188,18 @@ export default function QuickCreateCard({
     (options.lyrics !== "online" || (Boolean(lyricsSong.trim()) && capabilities.online_lyrics !== false)) &&
     (options.lyrics !== "import" || Boolean(lyricsText.trim()));
 
+  const linkPlaceholder = remoteReady
+    ? activeProvider?.placeholder || "粘贴在线视频链接或分享文案…"
+    : unavailableProvider?.unavailable_reason
+      ? `${unavailableProvider.unavailable_reason}，请点击右侧上传本地音视频…`
+      : "当前未配置在线下载源，请点击右侧上传本地音视频…";
+
+  const resolvedProviderName =
+    resolved?.provider_name ||
+    capabilities.sources?.find((item) => item.id === resolved?.provider)?.name ||
+    resolved?.provider ||
+    "在线视频";
+
   return (
     <section className="panel quick-create-card">
       <div className="section-heading" style={{ marginBottom: expanded || hasSource ? 20 : 0 }}>
@@ -206,7 +210,9 @@ export default function QuickCreateCard({
           <div>
             <Typography variant="h6">添加新歌曲</Typography>
             <Typography variant="body2" color="text.secondary">
-              粘贴 B 站视频链接自动识别，或直接选一个本地音频 / 视频文件开始制作。
+              {remoteReady
+                ? "粘贴在线视频链接自动识别，或直接选一个本地音频 / 视频文件开始制作。"
+                : "选择本地音频或视频文件即可一键分离伴奏、自动打轴歌词并生成欢唱工程。"}
             </Typography>
           </div>
         </div>
@@ -224,38 +230,40 @@ export default function QuickCreateCard({
 
       <Collapse in={expanded || hasSource}>
         <div className="create-source-row">
-          <div className="source-input">
-            <LinkRounded />
-            <TextField
-              variant="standard"
-              fullWidth
-              placeholder={capabilities.bilibili ? "粘贴哔哩哔哩视频链接、分享文案或 BV 号…" : "B 站下载组件未就绪，请点击右侧上传本地音视频…"}
-              value={text}
-              disabled={!capabilities.bilibili || (Boolean(busy) && busy !== "resolve")}
-              onChange={(event) => {
-                resolveSeq.current++;
-                setText(event.target.value);
-                setResolved(undefined);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && text.trim() && capabilities.bilibili) {
-                  void resolveLink(text);
-                }
-              }}
-              slotProps={{
-                input: { disableUnderline: true },
-                htmlInput: { "aria-label": "视频链接或 BV 号" },
-              }}
-            />
-            {text.trim() && capabilities.bilibili && !resolved && (
-              <Button size="small" disabled={Boolean(busy)} onClick={() => void resolveLink(text)}>
-                {busy === "resolve" ? "识别中…" : "识别"}
-              </Button>
-            )}
-          </div>
+          {(remoteReady || Boolean(unavailableProvider)) && (
+            <div className="source-input">
+              <LinkRounded />
+              <TextField
+                variant="standard"
+                fullWidth
+                placeholder={linkPlaceholder}
+                value={text}
+                disabled={!remoteReady || (Boolean(busy) && busy !== "resolve")}
+                onChange={(event) => {
+                  resolveSeq.current++;
+                  setText(event.target.value);
+                  setResolved(undefined);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && text.trim() && remoteReady) {
+                    void resolveLink(text);
+                  }
+                }}
+                slotProps={{
+                  input: { disableUnderline: true },
+                  htmlInput: { "aria-label": "在线视频链接" },
+                }}
+              />
+              {text.trim() && remoteReady && !resolved && (
+                <Button size="small" disabled={Boolean(busy)} onClick={() => void resolveLink(text)}>
+                  {busy === "resolve" ? "识别中…" : "识别"}
+                </Button>
+              )}
+            </div>
+          )}
 
           <Button
-            variant={capabilities.bilibili ? "outlined" : "contained"}
+            variant={remoteReady ? "outlined" : "contained"}
             startIcon={<CloudUploadOutlined />}
             disabled={Boolean(busy)}
             onClick={() => mediaInput.current?.click()}
@@ -313,14 +321,14 @@ export default function QuickCreateCard({
                   {upload?.title || resolved?.title}
                 </Typography>
                 <Typography variant="caption" color="text.secondary">
-                  {upload ? "本地音视频已上传就绪" : `哔哩哔哩视频 · 共 ${resolved?.pages.length || 1} P`}
+                  {upload ? "本地音视频已上传就绪" : `${resolvedProviderName} · 共 ${resolved?.pages.length || 1} 集`}
                 </Typography>
               </div>
               {resolved && resolved.pages.length > 1 && (
                 <TextField
                   select
                   size="small"
-                  label="选择分 P"
+                  label="选择分集 / 分 P"
                   value={page}
                   onChange={(event) => setPage(Number(event.target.value))}
                   sx={{ minWidth: 180 }}
@@ -400,7 +408,7 @@ export default function QuickCreateCard({
                       联网搜索歌词
                       {capabilities.online_lyrics === false && <Chip size="small" label="需配 API" sx={{ ml: 0.5 }} />}
                     </strong>
-                    <span>通过已配置的联网大模型检索原版歌词</span>
+                    <span>通过公开歌词库或联网大模型检索原版歌词</span>
                   </button>
                   <button
                     type="button"
@@ -497,7 +505,7 @@ export default function QuickCreateCard({
                   value={options.language}
                   onChange={(event) => choose("language", event.target.value as LanguageCode)}
                 >
-                  {LANGUAGES.map(([code, label]) => (
+                  {LANGUAGE_OPTIONS.map(([code, label]) => (
                     <MenuItem key={code} value={code}>
                       {label}
                     </MenuItem>
@@ -525,7 +533,7 @@ export default function QuickCreateCard({
                 >
                   <MenuItem value="gender">自动区分男声 / 女声声部</MenuItem>
                   <MenuItem value="off">单人主唱（不拆分男女声）</MenuItem>
-                  <MenuItem value="voices">多人同性音色聚类（实验）</MenuItem>
+                  <MenuItem value="voices">区分同性别多名演唱者（音色识别）</MenuItem>
                 </TextField>
               </div>
             </Collapse>

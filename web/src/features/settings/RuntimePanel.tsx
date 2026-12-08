@@ -1,33 +1,8 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Chip, LinearProgress, Stack, Typography } from "@mui/material";
 import { CheckCircleOutlineRounded, CloudDownloadOutlined, PauseCircleOutlineRounded } from "@mui/icons-material";
-import { api, del, post } from "./api";
-
-interface ModelItem {
-  id: string;
-  label: string;
-  description: string;
-  source: string;
-  installed: boolean | null;
-  verified?: boolean | null;
-  bytes: number;
-  expected_bytes: number;
-  completed_bytes: number;
-  partial_bytes: number;
-  status: string;
-  stage: string;
-  error?: string;
-  group?: string;
-  runtime_ready?: boolean;
-  download_available: boolean;
-}
-
-interface CapabilitiesSnapshot {
-  models: ModelItem[];
-  model_bytes: number;
-  active: string | null;
-  dependencies: Record<string, boolean>;
-}
+import { api, del, post } from "../../api";
+import type { CapabilitiesSnapshot, ModelItem } from "../../capabilities";
 
 const stageLabels: Record<string, string> = {
   waiting: "等待连接",
@@ -51,11 +26,13 @@ function formatBytes(bytes: number) {
 export default function RuntimePanel({
   preferredModel = "turbo",
   focusModel,
+  initialSnapshot,
 }: {
   preferredModel?: string;
   focusModel?: string;
+  initialSnapshot?: CapabilitiesSnapshot;
 }) {
-  const [data, setData] = useState<CapabilitiesSnapshot>();
+  const [data, setData] = useState<CapabilitiesSnapshot | undefined>(initialSnapshot);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [showExtensions, setShowExtensions] = useState(false);
@@ -71,8 +48,12 @@ export default function RuntimePanel({
   };
 
   useEffect(() => {
+    if (initialSnapshot) {
+      setData(initialSnapshot);
+      return;
+    }
     void load();
-  }, [focusModel]);
+  }, [focusModel, initialSnapshot]);
 
   useEffect(() => {
     if (!data?.active) return;
@@ -95,7 +76,7 @@ export default function RuntimePanel({
     }
   };
 
-  const primaryIds = new Set(["vocal", "gender", "turbo", "small", "large-v3"]);
+  const primaryIds = new Set(["vocal", "gender", "3dspeaker-timbre", "turbo", "small", "large-v3"]);
   const primaryModels = (data?.models || []).filter((item) => primaryIds.has(item.id));
   const extensionModels = (data?.models || []).filter((item) => !primaryIds.has(item.id));
   const focusIsExtension = !!focusModel && extensionModels.some((item) => item.id === focusModel);
@@ -107,10 +88,7 @@ export default function RuntimePanel({
     const progress = model.expected_bytes > 0 ? Math.min(100, (100 * model.completed_bytes) / model.expected_bytes) : 0;
 
     return (
-      <div
-        key={model.id}
-        className={`model-card ${highlighted ? "focused" : ""}`}
-      >
+      <div key={model.id} className={`model-card ${highlighted ? "focused" : ""}`}>
         <div className="model-card-main">
           <div>
             <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
@@ -157,10 +135,7 @@ export default function RuntimePanel({
         </div>
         {running && (
           <div className="model-download-progress" aria-live="polite">
-            <LinearProgress
-              variant={model.stage === "downloading" ? "determinate" : "indeterminate"}
-              value={progress}
-            />
+            <LinearProgress variant={model.stage === "downloading" ? "determinate" : "indeterminate"} value={progress} />
             <Typography variant="caption" color="text.secondary">
               {formatBytes(model.completed_bytes)} / {formatBytes(model.expected_bytes)} · {stageLabels[model.stage] || model.stage}
             </Typography>
@@ -199,13 +174,15 @@ export default function RuntimePanel({
             <Chip label={`已占用磁盘 ${formatBytes(data.model_bytes)}`} variant="outlined" />
             <Chip
               color={Object.values(data.dependencies).some(Boolean) ? "secondary" : "default"}
-              label={Object.values(data.dependencies).every(Boolean) ? "AI 推理组件已就绪" : "当前为核心轻量环境（可运行 install-ai 开启本地分离/识别）"}
+              label={
+                Object.values(data.dependencies).every(Boolean)
+                  ? "AI 推理组件已就绪"
+                  : "当前为核心轻量环境（可运行 install-ai 开启本地分离/识别）"
+              }
               variant="outlined"
             />
           </Stack>
-          <Stack spacing={1.5}>
-            {primaryModels.map(renderModelCard)}
-          </Stack>
+          <Stack spacing={1.5}>{primaryModels.map(renderModelCard)}</Stack>
           {extensionModels.length > 0 && (
             <div style={{ marginTop: 16 }}>
               <Button size="small" onClick={() => setShowExtensions((v) => !v)}>

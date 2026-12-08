@@ -1,22 +1,32 @@
-"""Assign lyric singers from retained male and female vocal stems."""
+"""Assign lyric singers from retained male/female stems and local timbre embeddings."""
 import copy
+from pathlib import Path
 from collections import Counter
 
 import numpy as np
 import soundfile as sf
 
+from ..lyrics.subtitles import is_harmony_cue
+from .timbre import DEFAULT_THRESHOLDS, available_encoder, cluster_embeddings, extract_timbre_embedding
 
 MIN_LEVEL = 0.008
 DOMINANCE = 1.8
 DUET_LEVEL = 0.04
 DUET_RATIO = 0.3
-# NOTE: Song-local spectral similarity is a cautious experiment, not a speaker identity score.
+BLEED_RATIO = 0.22
+# NOTE: Conservative fallback threshold when neural timbre weights are unavailable.
 MATCH = 0.92
-MAX_SINGERS = 4
+MAX_SINGERS = 8
+
+_SINGER_PALETTE = {
+    "male": ("#78C8FF", "#69D5C5", "#9CAEFF", "#6CB7E6", "#5EEAD4", "#818CF8", "#38BDF8", "#A5B4FC"),
+    "female": ("#FF91C3", "#F4AD83", "#DCA5F0", "#F1BE77", "#FB7185", "#C084FC", "#FDBA74", "#F472B6"),
+}
 
 
+# region Utils
+# Read one bounded lyric interval without loading the full song.
 def _audio_slice(audio, start, end):
-    """Read one bounded lyric interval without loading the full song."""
     rate = audio.samplerate
     margin = min(0.15, max(0, (end - start) / 6))
     first = max(0, int((start + margin) * rate))
@@ -28,13 +38,13 @@ def _audio_slice(audio, start, end):
     return samples.mean(axis=1)
 
 
+# Measure stem RMS energy inside a lyric line.
 def _level(samples):
-    """Measure stem energy inside a lyric line."""
     return float(np.sqrt(np.mean(np.square(samples, dtype=np.float64)))) if len(samples) else 0.0
 
 
+# Summarize vocal spectral shape for lightweight fallback clustering.
 def _signature(samples, rate):
-    """Summarize vocal spectral shape for conservative same-song clustering."""
     length, hop = 4096, 2048
     if len(samples) < max(int(1.2 * rate), length):
         return None
@@ -56,8 +66,7 @@ def _signature(samples, rate):
     return envelope / norm if norm > 1e-6 else None
 
 
-def _assign_identities(cues, features, role):
-    """Number only repeated, strongly matching timbres within one gender."""
+def _assign_spectral(cues, features, role):
     clusters = []
     for index, signature in features:
         matches = [(min(float(np.dot(signature, other)) for _, other in cluster), position)
@@ -75,14 +84,18 @@ def _assign_identities(cues, features, role):
     return len(confident)
 
 
-_SINGER_PALETTE = {
-    "male": ("#78C8FF", "#69D5C5", "#9CAEFF", "#6CB7E6"),
-    "female": ("#FF91C3", "#F4AD83", "#DCA5F0", "#F1BE77"),
-}
+def _assign_neural(cues, features, role, encoder_name):
+    threshold = DEFAULT_THRESHOLDS.get(encoder_name, 0.47)
+    groups = cluster_embeddings(features, distance_threshold=threshold, max_singers=MAX_SINGERS)
+    for number, members in enumerate(groups, 1):
+        for index, score in members:
+            cues[index]["singer_id"] = f"{role}-{number}"
+            cues[index]["singer_score"] = score
+    return len(groups)
 
 
+# Preserve edited singer names when the new cluster matches earlier cue assignments.
 def _display_names(previous, cues, mode):
-    """Keep edited names only when the new cluster matches earlier cue assignments."""
     old_cues = previous["cues"]
     old_names = previous.get("singers", {})
     grouped = {}
@@ -107,57 +120,98 @@ def _display_names(previous, cues, mode):
             "color": existing.get("color") or default_color,
         }
     return names
+# endregion
 
 
-def identify_singers(project, male_path, female_path, mode="gender"):
-    """Classify lyric lines by gender and optionally cluster recurring voices."""
+# region Main solution
+# Classify lyric lines by gender and cluster recurring same-gender voices by timbre.
+def identify_singers(project, male_path, female_path, mode="gender", *, vocals_path=None, encoder="auto"):
     if mode not in ("gender", "voices"):
         raise ValueError("请选择有效的演唱者识别方式")
+    selected_encoder = available_encoder(encoder) if mode == "voices" else None
     result = copy.deepcopy(project)
     cues = result["cues"]
     features = {"male": [], "female": []}
     analyzed = set()
-    with sf.SoundFile(male_path) as male, sf.SoundFile(female_path) as female:
-        if male.samplerate != female.samplerate:
-            raise ValueError("男声与女声音轨采样率不一致")
-        for index, cue in enumerate(cues):
-            if cue.get("alignment", {}).get("estimated"):
-                if cue.get("role_source") == "auto":
-                    cue["role_score"] = 0
-                    cue.pop("singer_id", None)
-                    cue.pop("singer_score", None)
-                continue
-            if cue.get("role_source") == "manual" or cue.get("role_source") != "auto" and cue.get("role", "lead") != "lead":
-                continue
-            analyzed.add(index)
-            a = _audio_slice(male, cue["start"], cue["end"])
-            b = _audio_slice(female, cue["start"], cue["end"])
-            male_level, female_level = _level(a), _level(b)
-            strongest, weakest = max(male_level, female_level), min(male_level, female_level)
-            cue.pop("singer_id", None)
-            cue.pop("singer_score", None)
-            cue["role_source"] = "auto"
-            cue["role_score"] = round(strongest ** 2 / (male_level ** 2 + female_level ** 2), 3) if strongest else 0.0
-            if strongest < MIN_LEVEL:
-                cue["role"] = "lead"
-                continue
-            if weakest >= DUET_LEVEL and weakest >= DUET_RATIO * strongest:
-                cue["role"] = "duet"
-                continue
-            if strongest < DOMINANCE * max(weakest, 1e-6):
-                cue["role"] = "lead"
-                continue
-            role = "male" if male_level > female_level else "female"
-            cue["role"] = role
-            if mode == "gender":
-                cue["singer_id"] = f"{role}-1"
-            if mode == "voices":
-                signature = _signature(a if role == "male" else b, male.samplerate)
-                if signature is not None:
-                    features[role].append((index, signature))
+
+    vocals_file = None
+    if mode == "voices" and vocals_path is not None:
+        vp = Path(vocals_path)
+        if vp.is_file() and vp.stat().st_size > 44:
+            try:
+                vocals_file = sf.SoundFile(vp)
+            except sf.LibsndfileError:
+                vocals_file = None
+    try:
+        with sf.SoundFile(male_path) as male, sf.SoundFile(female_path) as female:
+            if male.samplerate != female.samplerate:
+                raise ValueError("男声与女声音轨采样率不一致")
+            for index, cue in enumerate(cues):
+                if is_harmony_cue(cue):
+                    if cue.get("role_source") != "manual":
+                        for field in ("role", "role_source", "role_score", "singer_id", "singer_score"):
+                            cue.pop(field, None)
+                    continue
+                if cue.get("alignment", {}).get("estimated"):
+                    if cue.get("role_source") == "auto":
+                        cue["role_score"] = 0
+                        cue.pop("singer_id", None)
+                        cue.pop("singer_score", None)
+                    continue
+                if cue.get("role_source") == "manual" or cue.get("role_source") != "auto" and cue.get("role", "lead") != "lead":
+                    continue
+                analyzed.add(index)
+                a = _audio_slice(male, cue["start"], cue["end"])
+                b = _audio_slice(female, cue["start"], cue["end"])
+                male_level, female_level = _level(a), _level(b)
+                strongest, weakest = max(male_level, female_level), min(male_level, female_level)
+                cue.pop("singer_id", None)
+                cue.pop("singer_score", None)
+                cue["role_source"] = "auto"
+                cue["role_score"] = round(strongest ** 2 / (male_level ** 2 + female_level ** 2), 3) if strongest else 0.0
+                if strongest < MIN_LEVEL:
+                    cue["role"] = "lead"
+                    continue
+                if weakest >= DUET_LEVEL and weakest >= DUET_RATIO * strongest:
+                    cue["role"] = "duet"
+                    continue
+                if strongest < DOMINANCE * max(weakest, 1e-6):
+                    cue["role"] = "lead"
+                    continue
+                role = "male" if male_level > female_level else "female"
+                cue["role"] = role
+                if mode == "gender":
+                    cue["singer_id"] = f"{role}-1"
+                elif mode == "voices":
+                    stem_clip = a if role == "male" else b
+                    stem_rate = male.samplerate
+                    if selected_encoder == "spectral":
+                        signature = _signature(stem_clip, stem_rate)
+                    else:
+                        # NOTE: Use unmasked vocals.wav when opposite-gender bleed is negligible to avoid masking artifacts.
+                        if vocals_file is not None and weakest < BLEED_RATIO * strongest:
+                            clip = _audio_slice(vocals_file, cue["start"], cue["end"])
+                            clip_rate = vocals_file.samplerate
+                        else:
+                            clip, clip_rate = stem_clip, stem_rate
+                        signature = extract_timbre_embedding(clip, clip_rate, selected_encoder)
+                        if signature is None:
+                            # Fall back to spectral envelope for stationary synthetic test tones.
+                            fallback = _signature(stem_clip, stem_rate)
+                            if fallback is not None:
+                                features.setdefault(f"{role}_spectral", []).append((index, fallback))
+                    if signature is not None:
+                        features[role].append((index, signature))
+    finally:
+        if vocals_file is not None:
+            vocals_file.close()
+
+    # Preserve opposite-gender overlaps when stem energy is ambiguous
     preserved = set()
     active = []
     for index, cue in enumerate(cues):
+        if is_harmony_cue(cue):
+            continue
         active = [other for other in active if cues[other]["end"] > cue["start"]]
         for other in active:
             if cues[other].get("alignment", {}).get("estimated") or cue.get("alignment", {}).get("estimated"):
@@ -179,14 +233,39 @@ def identify_singers(project, male_path, female_path, mode="gender"):
                     current.pop("singer_score", None)
                     preserved.add(affected)
         active.append(index)
+
     if preserved:
         features = {role: [(index, signature) for index, signature in items if index not in preserved]
                     for role, items in features.items()}
     assigned = sum(index not in preserved and cues[index]["role"] != "lead" for index in analyzed)
     uncertain = len(analyzed) - assigned
-    identities = {role: _assign_identities(cues, group, role) for role, group in features.items()} if mode == "voices" else {}
+
+    if mode == "voices":
+        if selected_encoder == "spectral" or (
+            not features["male"] and not features["female"]
+            and (features.get("male_spectral") or features.get("female_spectral"))
+        ):
+            spec_groups = {
+                role: [(idx, sig) for idx, sig in features.get(f"{role}_spectral", features[role]) if idx not in preserved]
+                for role in ("male", "female")
+            }
+            identities = {role: _assign_spectral(cues, group, role) for role, group in spec_groups.items()}
+            identity_method = "spectral-clustering-v1"
+        else:
+            identities = {role: _assign_neural(cues, group, role, selected_encoder) for role, group in features.items()}
+            identity_method = f"{selected_encoder}-upgma"
+    else:
+        identities = {}
+        identity_method = None
+
     result["singers"] = _display_names(project, cues, mode)
-    result["singer_analysis"] = {"mode": mode, "method": "bs-roformer-stem-energy",
-                                 "identity_method": "spectral-clustering-v1" if mode == "voices" else None,
-                                 "assigned": assigned, "uncertain": uncertain, "identities": identities}
+    result["singer_analysis"] = {
+        "mode": mode,
+        "method": "bs-roformer-stem-energy",
+        "identity_method": identity_method,
+        "assigned": assigned,
+        "uncertain": uncertain,
+        "identities": identities,
+    }
     return result
+# endregion

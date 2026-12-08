@@ -104,7 +104,7 @@ def test_separator_preserves_float_writing_and_records_quality_configuration(tmp
     create_separator(tmp_path, tmp_path, SimpleNamespace(type="cpu"), "quality")
     assert captured["use_soundfile"] is True
     assert captured["mdx_params"]["enable_denoise"] is True
-    assert captured["mdxc_params"]["overlap"] == 12
+    assert captured["mdxc_params"]["overlap"] == 4
 
 
 @pytest.mark.parametrize("options", [None, {"source": "import", "language": "en", "model": "small"}])
@@ -118,7 +118,7 @@ def test_keep_project_retains_source_and_can_reopen_without_lyrics(tmp_path, mon
                   "-i", tmp_path / "audio.wav", "-c:v", "libx264", "-c:a", "aac", video)
     monkeypatch.setattr("biliktv.media.pipeline.DATA_ROOT", tmp_path)
     monkeypatch.setattr("biliktv.media.pipeline.separator_command", lambda *_: pytest.fail("Manual projects do not need inference"))
-    path = make_ktv(None, None, 1, "none", 0, tmp_path / "projects", lambda _: None,
+    path = make_ktv(1, "none", 0, tmp_path / "projects", lambda _: None,
                     local_video=video, keep_project=True, subtitle_options=options)
     saved = load_project(path)
     assert not saved["cues"] and (path.parent / saved["stems"]["source"]).is_file()
@@ -153,6 +153,21 @@ def test_reseparation_preserves_custom_tracks_and_prior_files(tmp_path):
     assert (tmp_path / updated["audio"]).is_file()
     assert project["audio"] == "audio.wav" and (tmp_path / project["audio"]).read_bytes() == before
     assert "male" not in project["stems"] and updated["inference"]["device"] == "cuda"
+
+    class HarmonySeparatorRunner(Runner):
+        def run(self, args, env=None):
+            from pathlib import Path
+            import shutil
+            assert args[-3:] == ["standard", "karaoke", "harmony"]
+            work = Path(args[-5])
+            for name in ("instrumental", "vocals", "harmony", "processed"):
+                shutil.copy2(tmp_path / "audio.wav", work / f"{name}.wav")
+            (work / "inference.json").write_text(json.dumps({"device": "cuda", "split_harmony": True, "stages": []}))
+
+    with_harmony = separate_project(updated, tmp_path, "harmony", HarmonySeparatorRunner(), model_id="karaoke", split_harmony=True)
+    assert "harmony" in with_harmony["stems"]
+    assert (tmp_path / with_harmony["stems"]["harmony"]).is_file()
+    assert with_harmony["stems"]["male"] == updated["stems"]["male"]
 
 
 def test_video_export_with_tempo_uses_transformed_audio_and_timeline(tmp_path):

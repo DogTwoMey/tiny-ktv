@@ -24,8 +24,17 @@ UVR = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_mod
 SEPARATOR = "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/"
 METADATA = "https://raw.githubusercontent.com/TRvlvr/application_data/3826b05b570dbd4fbedbc807758803b35348ba1b/"
 WHISPER = "https://openaipublic.azureedge.net/main/whisper/models/"
+SPEAKER_REPO = "csukuangfj/speaker-embedding-models"
+SPEAKER_REVISION = "0743f301363dec56491a490f6d6cbc9d67f9a3bf"
+HF_SPEAKER = f"https://huggingface.co/{SPEAKER_REPO}/resolve/{SPEAKER_REVISION}/"
+HF_OFFICIAL = "https://huggingface.co/"
+HF_MIRROR = "https://hf-mirror.com/"
+
+ERES2NETV2_ONNX = "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
+CAMPPLUS_ONNX = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 
 VOCAL_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
+KARAOKE_MODEL = "UVR_MDXNET_KARA_2.onnx"
 GENDER_MODEL = "bs_roformer_male_female_by_aufr33_sdr_7.2889.ckpt"
 
 VOCAL_FILES = (
@@ -33,6 +42,9 @@ VOCAL_FILES = (
     ("download_checks.json", METADATA + "filelists/download_checks.json", 28267, "d3622e1fa19c161d3cf704927711b453d593a3f1eb0f2e0838c3136907935151"),
     ("mdx_model_data.json", METADATA + "mdx_model_data/model_data_new.json", 15358, "1aca8f9bcc57233bc714029663a9ec2345d9c7721f91e5e08f46392a879c6a9a"),
     ("vr_model_data.json", METADATA + "vr_model_data/model_data_new.json", 4380, "6a2021b9aa355c10f845b68c73944d47bd9e1fdf37b8a584b14ce8f88b09bb2f"),
+)
+KARAOKE_FILES = VOCAL_FILES + (
+    (KARAOKE_MODEL, UVR + KARAOKE_MODEL, 52786726, "bf32e15105a09c0f7dddd2b67346146334d6f3ecb399ed7638eba2ab07cbf5f4"),
 )
 GENDER_FILES = VOCAL_FILES + (
     (GENDER_MODEL, SEPARATOR + GENDER_MODEL, 527119779, "3cf11736d1b42a11ae55d8299316585921477dd2a671b24b663660846ca9861b"),
@@ -43,13 +55,6 @@ WHISPER_WEIGHTS = {
     "turbo": ("large-v3-turbo.pt", 1617941637, "aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a"),
     "large-v3": ("large-v3.pt", 3087371615, "e5b1a55b89c1367dacf97e3e19bfd829a01529dbfdeefa8caeb59b3f1b81dadb"),
 }
-KANA_MODEL_ID = "sakasegawa/japanese-wav2vec2-large-hiragana-ctc"
-KANA_REVISION = "d30d246cd24a225821d03d183de7bb2e769e18df"
-KANA_FILES = {
-    "best-medium-ep5-inference.pt": (KANA_MODEL_ID, KANA_REVISION, 631542555, "1c8d97f2c01560da21df4095cea800f0b6f12dd1269c8e2233e6db659b502e14"),
-    "config.json": ("reazon-research/japanese-wav2vec2-large", "55969d3700533972fcc4ff0e3747f0bc3c21e4c1", 2044, "d629fa61c03867a32667073d781b6ef1cd3fb08afe667affdfa8fc92ed330792"),
-    "preprocessor_config.json": ("reazon-research/japanese-wav2vec2-large", "55969d3700533972fcc4ff0e3747f0bc3c21e4c1", 214, "60ca5a31e13f69ee2fbf147504c8676db5f6398fd7a6b12294341dff838edfcf"),
-}
 
 CATALOG = {
     "vocal": {
@@ -58,6 +63,13 @@ CATALOG = {
         "group": "separation",
         "description": "分离伴奏与完整人声，适合常规 KTV 伴唱制作。",
         "files": VOCAL_FILES,
+    },
+    "karaoke": {
+        "label": "主唱 / 和声伴唱分离",
+        "source": "UVR MDX-Net Karaoke",
+        "group": "separation",
+        "description": "从人声中提取独立和声/伴唱音轨，支持在混音台中单独静音或保留和声伴唱。",
+        "files": KARAOKE_FILES,
     },
     "gender": {
         "label": "男声 / 女声合唱分离",
@@ -76,14 +88,24 @@ CATALOG = {
         }
         for key, (name, size, digest) in WHISPER_WEIGHTS.items()
     },
-    "kana": {
-        "label": "日语假名读音校验",
-        "source": "Wav2Vec2 Hiragana",
-        "group": "transcription",
-        "description": "日语歌词假名声学核对模型。",
-        "files": tuple(
-            (f"kana-asr/{name}", f"https://huggingface.co/{repo}/resolve/{revision}/{name}", size, digest)
-            for name, (repo, revision, size, digest) in KANA_FILES.items()
+    "3dspeaker-timbre": {
+        "label": "同性别音色区分 · ERes2NetV2 + CAM++（推荐）",
+        "source": "3D-Speaker",
+        "group": "voice-matching",
+        "description": "本地双声纹编码器融合，用于区分同性别多演唱者与跨段声线匹配。",
+        "files": (
+            (
+                f"voice-matching/{ERES2NETV2_ONNX}",
+                HF_SPEAKER + ERES2NETV2_ONNX,
+                71441526,
+                "bf1a75b9930474cf3389ef415e6e5d38ca96fea4a3a00f7e301d080a58ee2239",
+            ),
+            (
+                f"voice-matching/{CAMPPLUS_ONNX}",
+                HF_SPEAKER + CAMPPLUS_ONNX,
+                28281164,
+                "aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2",
+            ),
         ),
     },
     "sony-singer-identity": {
@@ -102,7 +124,39 @@ CATALOG = {
     },
 }
 
+FALLBACK_URLS: dict[str, tuple[str, ...]] = {
+    f"voice-matching/{ERES2NETV2_ONNX}": (
+        f"{HF_MIRROR}{SPEAKER_REPO}/resolve/{SPEAKER_REVISION}/{ERES2NETV2_ONNX}",
+    ),
+    f"voice-matching/{CAMPPLUS_ONNX}": (
+        f"{HF_MIRROR}{SPEAKER_REPO}/resolve/{SPEAKER_REVISION}/{CAMPPLUS_ONNX}",
+    ),
+}
+
 _EXPECTED_SIZES = {name: size for spec in CATALOG.values() for name, _, size, _ in spec["files"]}
+_URL_FALLBACKS = {url: FALLBACK_URLS[name] for spec in CATALOG.values() for name, url, *_ in spec["files"] if name in FALLBACK_URLS}
+
+
+# Build ordered primary and mirror download URLs while preserving strict SHA-256 verification.
+def candidate_urls(url: str, name: str | None = None, fallbacks: tuple[str, ...] = ()) -> tuple[str, ...]:
+    ordered: list[str] = []
+
+    def add(candidate: str) -> None:
+        if candidate and candidate not in ordered:
+            ordered.append(candidate)
+
+    custom_hf = os.environ.get("BILIKTV_HF_ENDPOINT", "").strip().rstrip("/")
+    if url.startswith(HF_OFFICIAL) and custom_hf.startswith("https://"):
+        add(custom_hf + "/" + url.removeprefix(HF_OFFICIAL))
+    add(url)
+    for extra in (*fallbacks, *(FALLBACK_URLS.get(name, ()) if name else _URL_FALLBACKS.get(url, ()))):
+        if extra.startswith(HF_OFFICIAL) and custom_hf.startswith("https://"):
+            add(custom_hf + "/" + extra.removeprefix(HF_OFFICIAL))
+        add(extra)
+    for item in list(ordered):
+        if item.startswith(HF_OFFICIAL):
+            add(HF_MIRROR + item.removeprefix(HF_OFFICIAL))
+    return tuple(ordered)
 
 
 # Resolve a cached model file path, falling back to user data when packaged bundle omits weights.
@@ -161,8 +215,18 @@ def model_lock(path: str | Path, check=lambda: None):
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-# Resume, verify, and atomically install a pinned weight file.
-def ensure_file(path: str | Path, url: str, size: int, digest: str, *, progress=lambda *_: None, check=lambda: None) -> None:
+# Resume, verify, and atomically install a pinned weight file with automatic mirror failover.
+def ensure_file(
+    path: str | Path,
+    url: str,
+    size: int,
+    digest: str,
+    *,
+    name: str | None = None,
+    fallbacks: tuple[str, ...] = (),
+    progress=lambda *_: None,
+    check=lambda: None,
+) -> None:
     path = Path(path)
     progress(0, size, "waiting")
     with model_lock(path, check):
@@ -171,50 +235,66 @@ def ensure_file(path: str | Path, url: str, size: int, digest: str, *, progress=
             progress(size, size, "ready")
             return
         partial = path.with_suffix(path.suffix + ".part")
-        start = partial.stat().st_size if partial.exists() else 0
-        if start > size:
-            partial.unlink()
-            start = 0
-        if start < size:
+        sources = candidate_urls(url, name, fallbacks)
+        last_error: Exception | None = None
+        for index, candidate in enumerate(sources):
             check()
-            progress(start, size, "downloading")
-            with requests.get(
-                url,
-                headers={"Range": f"bytes={start}-"} if start else {},
-                stream=True,
-                timeout=(10, 10),
-            ) as response:
-                response.raise_for_status()
-                if start and response.status_code == 206:
-                    if response.headers.get("Content-Range") != f"bytes {start}-{size - 1}/{size}":
-                        raise RuntimeError("模型下载范围校验失败")
-                    mode = "ab"
-                else:
-                    mode = "wb"
-                    start = 0
-                with partial.open(mode) as output:
-                    for block in response.iter_content(262144):
-                        check()
-                        if start + len(block) > size:
-                            raise RuntimeError("模型下载超过预期大小")
-                        output.write(block)
-                        start += len(block)
-                        progress(start, size, "downloading")
-        check()
-        progress(size, size, "verifying")
-        if partial.stat().st_size != size or sha256(partial, check) != digest:
-            partial.unlink(missing_ok=True)
-            raise RuntimeError("模型完整性校验失败，请重试下载")
-        check()
-        partial.replace(path)
-        progress(size, size, "ready")
+            start = partial.stat().st_size if partial.exists() else 0
+            if start > size:
+                partial.unlink(missing_ok=True)
+                start = 0
+            try:
+                if start < size:
+                    progress(start, size, "downloading")
+                    headers = {"User-Agent": "BiliKTV-Studio/1.0", "Accept-Encoding": "identity"}
+                    if start:
+                        headers["Range"] = f"bytes={start}-"
+                    with requests.get(candidate, headers=headers, stream=True, timeout=(10, 20)) as response:
+                        response.raise_for_status()
+                        compressed = bool(response.headers.get("Content-Encoding", "").strip().lower() not in ("", "identity"))
+                        if start and response.status_code == 206 and not compressed:
+                            if response.headers.get("Content-Range") != f"bytes {start}-{size - 1}/{size}":
+                                raise RuntimeError("模型下载范围校验失败")
+                            mode = "ab"
+                        else:
+                            expected_len = response.headers.get("Content-Length")
+                            if not compressed and expected_len is not None and expected_len.isdigit() and int(expected_len) != size:
+                                raise RuntimeError("模型源返回大小与固定清单不一致")
+                            mode = "wb"
+                            start = 0
+                        with partial.open(mode) as output:
+                            for block in response.iter_content(262144):
+                                check()
+                                if start + len(block) > size:
+                                    raise RuntimeError("模型下载超过预期大小")
+                                output.write(block)
+                                start += len(block)
+                                progress(start, size, "downloading")
+                check()
+                progress(size, size, "verifying")
+                if partial.stat().st_size != size or sha256(partial, check) != digest:
+                    partial.unlink(missing_ok=True)
+                    raise RuntimeError("模型完整性校验失败，请重试下载")
+                check()
+                partial.replace(path)
+                progress(size, size, "ready")
+                return
+            except Cancelled:
+                raise
+            except (requests.RequestException, RuntimeError, ValueError, OSError) as error:
+                check()
+                last_error = error
+                if index + 1 == len(sources):
+                    raise
+        if last_error is not None:
+            raise last_error
 
 
 # Download and verify all files belonging to a catalog entry.
 def prepare(identifier: str, **kwargs) -> None:
     spec = CATALOG[identifier]
     for name, url, size, digest in spec["files"]:
-        ensure_file(model_path(name), url, size, digest, **kwargs)
+        ensure_file(model_path(name), url, size, digest, name=name, **kwargs)
 # endregion
 
 
@@ -245,6 +325,21 @@ def _identity_ready() -> bool:
 
 def identity_status() -> dict:
     return {"runtime_ready": _identity_ready()}
+
+
+def _timbre_ready() -> bool:
+    files = (
+        f"voice-matching/{ERES2NETV2_ONNX}",
+        f"voice-matching/{CAMPPLUS_ONNX}",
+    )
+    if not all(model_path(name).is_file() for name in files):
+        return False
+    required = ("numpy", "soundfile", "onnxruntime", "scipy", "torch", "torchaudio")
+    return all(importlib.util.find_spec(name) is not None for name in required)
+
+
+def timbre_status() -> dict:
+    return {"runtime_ready": _timbre_ready()}
 
 
 def harmony_entries() -> list[dict]:
@@ -309,10 +404,12 @@ def operation_status(models: list[dict], dependencies: dict[str, bool], media_re
     ]
     for model in models:
         identifier = model["id"]
-        if identifier in ("vocal", "gender"):
+        if identifier in ("vocal", "karaoke", "gender"):
             names, kinds = ["separate"], ["separation"]
         elif identifier in ("small", "turbo", "large-v3"):
             names, kinds = ["transcribe", "align"], []
+        elif identifier in ("3dspeaker-timbre", "sony-singer-identity"):
+            names, kinds = ["singers"], ["separation"]
         elif model.get("group") == "harmony":
             names, kinds = ["harmony"], []
         else:
@@ -325,7 +422,7 @@ def operation_status(models: list[dict], dependencies: dict[str, bool], media_re
                 blockers.append({"code": "missing_weights", "model_id": identifier})
             elif model.get("installed") is True and model.get("verified") is False and downloadable:
                 blockers.append({"code": "unverified_weights", "model_id": identifier})
-            if model.get("runtime_ready") is False:
+            if model.get("runtime_ready") is False and model.get("installed") is not False:
                 blockers.append({"code": "missing_model_runtime", "model_id": identifier})
             known = model.get("installed") is not None or model.get("runtime_ready") is True
             operations.append(
@@ -389,7 +486,13 @@ class ModelDownloads:
                         "completed_bytes": size,
                         "stage": "ready" if complete else "idle",
                     }
-                extra = identity_status() if identifier == "sony-singer-identity" else {}
+                extra = (
+                    identity_status()
+                    if identifier == "sony-singer-identity"
+                    else timbre_status()
+                    if identifier == "3dspeaker-timbre"
+                    else {}
+                )
                 models.append(
                     {
                         "id": identifier,
@@ -457,7 +560,7 @@ class ModelDownloads:
                             stage="cancelling" if self.cancelled.is_set() else stage,
                         )
 
-                ensure_file(model_path(name), url, size, digest, check=self._check, progress=progress)
+                ensure_file(model_path(name), url, size, digest, name=name, check=self._check, progress=progress)
                 done += size
             self._check()
             with self.lock:
@@ -559,6 +662,50 @@ def unpack_model(source: str | Path) -> str:
     return identifier
 
 
+# Probe remote download URLs and mirrors via 1-byte Range request to confirm availability and byte size.
+def verify_sources(identifier: str | None = None, timeout: float = 12.0) -> list[dict]:
+    targets = [identifier] if identifier else list(CATALOG)
+    results = []
+    for model_id in targets:
+        for name, url, expected_size, _ in CATALOG[model_id]["files"]:
+            probes = []
+            for candidate in candidate_urls(url, name):
+                try:
+                    with requests.get(
+                        candidate,
+                        headers={"User-Agent": "BiliKTV-Studio/1.0", "Accept-Encoding": "identity", "Range": "bytes=0-0"},
+                        stream=True,
+                        timeout=timeout,
+                    ) as resp:
+                        status = resp.status_code
+                        encoding = resp.headers.get("Content-Encoding", "").strip().lower()
+                        content_range = resp.headers.get("Content-Range", "")
+                        content_len = resp.headers.get("Content-Length", "")
+                        remote_size = None
+                        if encoding not in ("", "identity"):
+                            # Transparently compressed text asset: verify full body length when small.
+                            body = resp.content if expected_size <= 262144 else b""
+                            remote_size = len(body) if body else None
+                        elif status == 206 and "/" in content_range:
+                            total_part = content_range.rsplit("/", 1)[-1]
+                            if total_part.isdigit():
+                                remote_size = int(total_part)
+                        elif status == 200 and content_len.isdigit():
+                            remote_size = int(content_len)
+                        ok = status in (200, 206) and remote_size == expected_size
+                        probes.append({"url": candidate, "status": status, "remote_size": remote_size, "ok": ok})
+                except requests.RequestException as error:
+                    probes.append({"url": candidate, "status": None, "error": type(error).__name__, "ok": False})
+            results.append({
+                "model": model_id,
+                "file": name,
+                "expected_size": expected_size,
+                "healthy": any(item["ok"] for item in probes),
+                "sources": probes,
+            })
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -569,12 +716,19 @@ def main() -> None:
     pk.add_argument("destination", type=Path)
     up = sub.add_parser("unpack")
     up.add_argument("source", type=Path)
+    vf = sub.add_parser("verify-sources")
+    vf.add_argument("model", nargs="?", choices=CATALOG)
     args = parser.parse_args()
     if args.command == "download":
         prepare(args.model)
         print("Model verified:", args.model)
     elif args.command == "pack":
         print(pack_model(args.model, args.destination))
+    elif args.command == "verify-sources":
+        report = verify_sources(args.model)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if not all(item["healthy"] for item in report):
+            sys.exit(1)
     else:
         print("Model installed:", unpack_model(args.source))
 

@@ -71,9 +71,11 @@ class ProductionInput(StrictInput):
 
 
 class SeparationInput(StrictInput):
-    mode: Literal["all", "male", "female"] = "all"
+    mode: Literal["all", "male", "female", "harmony"] = "all"
     quality: Literal["standard", "quality"] = "standard"
-    model_id: Literal["vocal", "gender"] | None = None
+    model_id: Literal["vocal", "karaoke", "gender"] | None = None
+    split_voices: bool = False
+    split_harmony: bool = False
 
 
 class StemInput(StrictInput):

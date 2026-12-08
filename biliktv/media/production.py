@@ -222,7 +222,7 @@ def _publish(part, target):
 
 
 def _project_structure(project):
-    from ..harmony.corrections import effective_structure
+    from ..harmony.harmony_structure import effective_structure
     analysis = ((project or {}).get("harmony") or {}).get("analysis")
     return effective_structure(analysis, require_confirmed=True) if analysis else None
 
@@ -385,10 +385,11 @@ def export_daw_bundle(project, folder, target, settings, runner=None):
         part.unlink(missing_ok=True)
 
 
-def separate_project(project, folder, mode, runner=None, progress=lambda text: None, quality="standard", model_id=None):
+def separate_project(project, folder, mode, runner=None, progress=lambda text: None, quality="standard", model_id=None,
+                     split_harmony=False):
     """Create replacement stems while retaining the previous project revision."""
     runner = runner or Runner()
-    if mode not in ("all", "male", "female") or quality not in ("standard", "quality"):
+    if mode not in ("all", "male", "female", "harmony") or quality not in ("standard", "quality"):
         raise ValueError("未知分离模式或质量设置")
     folder = Path(folder).resolve()
     paths = stem_paths(project, folder)
@@ -398,14 +399,19 @@ def separate_project(project, folder, mode, runner=None, progress=lambda text: N
     with tempfile.TemporaryDirectory(prefix=".separation-", dir=folder) as temporary:
         work = Path(temporary)
         progress("正在从保留的原声生成伴奏与人声音轨…")
-        command = separator_command(paths["source"], work, mode, quality, model_id) if model_id else separator_command(paths["source"], work, mode, quality)
+        if split_harmony:
+            command = separator_command(paths["source"], work, mode, quality, model_id, split_harmony=True)
+        elif model_id:
+            command = separator_command(paths["source"], work, mode, quality, model_id)
+        else:
+            command = separator_command(paths["source"], work, mode, quality)
         runner.run(command, env=media_environment())
         runner.check()
         destination = folder / ("stems-" + uuid.uuid4().hex[:12])
         destination.mkdir()
         try:
             stems = {name: path.relative_to(folder).as_posix() for name, path in paths.items() if name != "processed"}
-            for name in ("instrumental", "vocals", "male", "female"):
+            for name in ("instrumental", "vocals", "male", "female", "harmony"):
                 source = work / (name + ".wav")
                 if source.is_file():
                     shutil.copy2(source, destination / source.name)

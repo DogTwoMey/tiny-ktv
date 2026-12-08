@@ -2,9 +2,12 @@ import type { Cue, LyricRole, Project, Token, Word } from "./types";
 
 export const roleLabels: Record<LyricRole, string> = { lead: "主唱", male: "男声", female: "女声", duet: "合唱" };
 export const roleColors: Record<LyricRole, string> = { lead: "", male: "#78C8FF", female: "#FF91C3", duet: "#C9A1FF" };
+export const HARMONY_TIMELINE_COLOR = "#B39DDB";
+export const HARMONY_HIGHLIGHT_COLOR = "#DFD2FF";
 
 // Keep one singer's timeline color stable across edits and reloads.
 export function singerTimelineColor(cue: Cue, project?: Pick<Project, "singers" | "role_colors">) {
+  if (isHarmonyCue(cue) && cue.role_source !== "manual") return HARMONY_TIMELINE_COLOR;
   const role = cue.role || "lead";
   const configured = (cue.singer_id ? project?.singers?.[cue.singer_id]?.color : undefined) || project?.role_colors?.[role];
   if (configured) return configured;
@@ -16,11 +19,13 @@ export function singerTimelineColor(cue: Cue, project?: Pick<Project, "singers" 
 }
 
 export function lyricHighlightColor(cue: Cue, project: Pick<Project, "singers" | "role_colors" | "subtitle_style">) {
+  if (isHarmonyCue(cue) && cue.role_source !== "manual") return HARMONY_HIGHLIGHT_COLOR;
   return (cue.role || "lead") === "lead" && !project.role_colors?.lead
     ? project.subtitle_style?.color || "#FFD54F" : singerTimelineColor(cue, project);
 }
 
 export function singerLabel(cue: Cue, project: Pick<Project, "singers">) {
+  if (isHarmonyCue(cue) && cue.role_source !== "manual") return "和声";
   return cue.singer_id
     ? project.singers?.[cue.singer_id]?.display_name || `${roleLabels[cue.role || "lead"]} ${cue.singer_id.split("-")[1]}`
     : roleLabels[cue.role || "lead"];
@@ -28,6 +33,20 @@ export function singerLabel(cue: Cue, project: Pick<Project, "singers">) {
 
 export function cueText(cue: Cue) {
   return cue.tokens.map((token) => token.text).join("");
+}
+
+const HARMONY_PREFIX_RE =
+  /^[\[\【\(（\s]*(?:和声|合音|伴唱|背景音?|垫音|回声|backing(?:\s+vocals?)?|harmony|ad-?lib)\s*[:：\]\】\)）]\s*/i;
+const PAREN_GROUP_RE = /\([^()]*\)|（[^（）]*）/g;
+
+export function isHarmonyCue(cue: Cue): boolean {
+  const stripped = cueText(cue).trim();
+  if (!stripped) return false;
+  if (HARMONY_PREFIX_RE.test(stripped)) return true;
+  if ("(（".includes(stripped[0]) && ")）".includes(stripped[stripped.length - 1])) {
+    return !/[\p{L}\p{N}]/u.test(stripped.replace(PAREN_GROUP_RE, ""));
+  }
+  return false;
 }
 
 export function lyricCharacters(text: string): string[] {
@@ -96,7 +115,7 @@ export function lyricCoverage(cue: Cue, start: number, end: number) {
 
 export function alignedReferenceCues(project?: Project): Cue[] {
   if (!project?.reference?.text.trim() || project.reference.status !== "lyrics_found") return [];
-  return project.cues.filter((cue) => cue.alignment && !cue.alignment.estimated);
+  return project.cues.filter((cue) => (cue.alignment && !cue.alignment.estimated) || (cue.reviewed && !cue.alignment));
 }
 export function notation(cue: Cue) {
   return cue.tokens
@@ -177,7 +196,7 @@ export function reflowCues(project: Project, text: string): Project {
         .map(block => ({ ...block, start: Math.max(cue.start, block.start), end: Math.min(cue.end, block.end) }));
     }
     return cue;
-  }).sort((a, b) => a.start - b.start);
+  }).sort((a, b) => a.start - b.start || Number(isHarmonyCue(a)) - Number(isHarmonyCue(b)));
   validateCues(cues, project.duration);
   for (const cue of cues) if (cue.timing_blocks) validateCues([{ ...cue, words: cue.timing_blocks }], project.duration);
   return { ...project, cues };
@@ -209,23 +228,44 @@ export function rolesConflict(a: LyricRole = "lead", b: LyricRole = "lead") {
   return !((a === "male" && b === "female") || (a === "female" && b === "male"));
 }
 
+// Harmony cues occupy a dedicated centered lane independent of regular KTV singer lanes.
+export function cuesConflict(a: Cue, b: Cue) {
+  const aHarmony = isHarmonyCue(a);
+  const bHarmony = isHarmonyCue(b);
+  if (aHarmony || bHarmony) return aHarmony && bHarmony;
+  return rolesConflict(a.role || "lead", b.role || "lead");
+}
+
 export function activeCues(cues: Cue[], time: number) {
   return cues.filter((cue) => cue.start <= time && time < cue.end)
-    .sort((a, b) => Number(a.role === "female") - Number(b.role === "female"));
+    .sort((a, b) => Number(isHarmonyCue(b)) - Number(isHarmonyCue(a)) || Number(a.role === "female") - Number(b.role === "female"));
 }
 
 // Keep browser edits consistent with saved project timing constraints.
 export function validateCues(cues: Cue[], duration: number) {
   const ends: Record<LyricRole, number> = { lead: 0, male: 0, female: 0, duet: 0 };
+  let harmonyEnd = 0;
   let previous = 0;
   for (const cue of cues) {
     const role = cue.role || "lead";
+    const harmony = isHarmonyCue(cue);
     if (!Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.start < previous ||
-      cue.start < 0 || cue.end > duration + .05 || cue.start >= cue.end ||
-      Object.entries(ends).some(([other, end]) => rolesConflict(role, other as LyricRole) && cue.start < end))
+      cue.start < 0 || cue.end > duration + .05 || cue.start >= cue.end) {
       throw new Error("歌词须按开始时间排列且在视频时长内；仅男声与女声可互相重叠。");
-    previous = cue.start;
-    ends[role] = cue.end;
+    }
+    if (harmony) {
+      if (cue.start < harmonyEnd) {
+        throw new Error("歌词须按开始时间排列且在视频时长内；和声歌词之间不可互相重叠。");
+      }
+      previous = cue.start;
+      harmonyEnd = cue.end;
+    } else {
+      if (Object.entries(ends).some(([other, end]) => rolesConflict(role, other as LyricRole) && cue.start < end)) {
+        throw new Error("歌词须按开始时间排列且在视频时长内；仅男声与女声可互相重叠。");
+      }
+      previous = cue.start;
+      ends[role] = cue.end;
+    }
     if (cue.words) {
       let boundary = cue.start;
       for (const word of cue.words) {
@@ -252,13 +292,14 @@ export function shiftCues(project: Project, indices: number[], seconds: number):
     if (cue.timing_blocks) result.timing_blocks = cue.timing_blocks.map(block => ({ ...block, start: move(block.start), end: move(block.end) }));
     delete result.alignment;
     return result;
-  }).sort((a, b) => a.start - b.start);
+  }).sort((a, b) => a.start - b.start || Number(isHarmonyCue(a)) - Number(isHarmonyCue(b)));
   validateCues(shifted, project.duration);
   return { ...project, cues: shifted };
 }
 
 export function timingWarning(cue: Cue) {
   const alignment = cue.alignment;
+  if (isHarmonyCue(cue)) return alignment?.estimated ? "和声防重叠（可按需保留或删除）" : "";
   return alignment?.estimated ? "时间待打点" : alignment?.uncertain ? "对齐待试听"
     : alignment?.word_detail === "unavailable" ? "逐字待校" : !cue.words?.length ? "行级时间" : "";
 }
@@ -266,12 +307,138 @@ export function timingWarning(cue: Cue) {
 // Expose one acoustic review state to the lyric list and overview.
 export function alignmentHighlight(cue: Cue): "unmatched" | "uncertain" | "" {
   const alignment = cue.alignment;
+  if (isHarmonyCue(cue)) return "";
   return alignment?.estimated ? "unmatched" : alignment?.uncertain ? "uncertain" : "";
+}
+
+// Check whether a cue still requires human confirmation or has an unresolved alignment warning.
+export function cueNeedsReview(cue: Cue): boolean {
+  if (!cue.reviewed) return true;
+  if (isHarmonyCue(cue)) return Boolean(cue.alignment?.estimated);
+  return Boolean(cue.alignment?.estimated || cue.alignment?.uncertain || cue.alignment?.word_detail === "unavailable");
+}
+
+// Confirm a cue's timing as human-verified and clear provisional/uncertain alignment warnings.
+export function confirmCue(cue: Cue): Cue {
+  const next: Cue = { ...cue, reviewed: true };
+  if (next.alignment) {
+    if (next.alignment.estimated) {
+      delete next.alignment;
+    } else {
+      next.alignment = {
+        uncertain: false,
+        probability: typeof next.alignment.probability === "number" ? next.alignment.probability : 1,
+      };
+    }
+  }
+  return next;
+}
+
+// Trim a neighbor cue when an adjacent boundary moves while preserving still-valid word timing.
+function trimNeighborCue(cue: Cue, start: number, end: number): Cue {
+  const next: Cue = { ...cue, start, end };
+  if (cue.words?.length && (cue.words[0].start < start || cue.words.at(-1)!.end > end)) {
+    delete next.words;
+    delete next.timing_blocks;
+    delete next.word_timing_source;
+    delete next.alignment;
+  } else if (cue.timing_blocks?.length && (cue.timing_blocks[0].start < start || cue.timing_blocks.at(-1)!.end > end)) {
+    delete next.timing_blocks;
+  }
+  return next;
+}
+
+// Adjust or mark one cue's interval/shift while trimming touching same-lane neighbors.
+export function retuneCue(
+  project: Project,
+  index: number,
+  change: { start?: number; end?: number; shift?: number; reviewed?: boolean },
+): { value: Project; index: number } {
+  const current = project.cues[index];
+  if (!current) throw new Error("未找到要调整的歌词行。");
+  const round = (v: number) => Math.round(v * 100) / 100;
+  const maxTime = Math.max(0.1, round(project.duration));
+  const cues = project.cues.map((item) => ({ ...item }));
+
+  let nextStart: number;
+  let nextEnd: number;
+  let updated: Cue;
+
+  if (change.shift !== undefined) {
+    if (!Number.isFinite(change.shift)) throw new Error("偏移量必须是有效秒数。");
+    const span = Math.max(0.05, round(current.end - current.start));
+    nextStart = Math.max(0, Math.min(round(current.start + change.shift), Math.max(0, round(maxTime - span))));
+    const actualDelta = round(nextStart - current.start);
+    nextEnd = Math.min(maxTime, Math.max(round(nextStart + 0.05), round(current.end + actualDelta)));
+    const moveWord = (w: Word) => ({
+      ...w,
+      start: Math.max(nextStart, Math.min(nextEnd, Math.round((w.start + actualDelta) * 1000) / 1000)),
+      end: Math.max(nextStart, Math.min(nextEnd, Math.round((w.end + actualDelta) * 1000) / 1000)),
+    });
+    updated = {
+      ...current,
+      start: nextStart,
+      end: nextEnd,
+      reviewed: change.reviewed ?? true,
+    };
+    if (current.words?.length) {
+      const shiftedWords = current.words.map(moveWord);
+      if (shiftedWords.every((w, i) => w.end > w.start && (i === 0 || w.start >= shiftedWords[i - 1].end))) {
+        updated.words = shiftedWords;
+      } else {
+        delete updated.words;
+        delete updated.timing_blocks;
+        delete updated.word_timing_source;
+      }
+    }
+    if (current.timing_blocks?.length && updated.words) {
+      updated.timing_blocks = current.timing_blocks.map(moveWord);
+    }
+    delete updated.alignment;
+  } else {
+    const rawStart = change.start ?? current.start;
+    const rawEnd = change.end ?? current.end;
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) throw new Error("时间必须是有效秒数。");
+    nextStart = Math.max(0, Math.min(round(rawStart), round(maxTime - 0.05)));
+    if (change.start !== undefined && change.end === undefined && rawEnd <= nextStart + 0.05) {
+      const nextConflict = cues.find((item, i) => i > index && cuesConflict(current, item) && item.start > nextStart + 0.1);
+      const fallbackEnd = Math.max(nextStart + 2.5, current.end);
+      nextEnd = Math.min(maxTime, nextConflict ? Math.min(nextConflict.start, fallbackEnd) : fallbackEnd);
+      nextEnd = Math.max(round(nextStart + 0.05), round(nextEnd));
+    } else if (change.end !== undefined && change.start === undefined && rawEnd <= nextStart + 0.05) {
+      throw new Error("结束时间需要晚于本句起唱时间。");
+    } else {
+      nextEnd = Math.min(maxTime, Math.max(round(nextStart + 0.05), round(rawEnd)));
+    }
+    updated = {
+      ...editCue(current, notation(current), nextStart, nextEnd),
+      reviewed: change.reviewed ?? true,
+    };
+  }
+
+  for (let i = 0; i < index; i++) {
+    const prev = cues[i];
+    if (cuesConflict(updated, prev) && prev.end > nextStart && prev.start + 0.05 <= nextStart) {
+      cues[i] = trimNeighborCue(prev, prev.start, nextStart);
+    }
+  }
+  for (let i = index + 1; i < cues.length; i++) {
+    const after = cues[i];
+    if (cuesConflict(updated, after) && after.start < nextEnd && after.end - 0.05 >= nextEnd) {
+      cues[i] = trimNeighborCue(after, nextEnd, after.end);
+    }
+  }
+
+  cues[index] = updated;
+  cues.sort((a, b) => a.start - b.start || Number(isHarmonyCue(a)) - Number(isHarmonyCue(b)));
+  validateCues(cues, project.duration);
+  return { value: { ...project, cues }, index: cues.indexOf(updated) };
 }
 
 // Reorder a changed singer cue without changing other rows or losing selection.
 export function replaceCue(project: Project, index: number, updated: Cue) {
-  const cues = project.cues.map((cue, i) => i === index ? updated : cue).sort((a, b) => a.start - b.start);
+  const cues = project.cues.map((cue, i) => i === index ? updated : cue)
+    .sort((a, b) => a.start - b.start || Number(isHarmonyCue(a)) - Number(isHarmonyCue(b)));
   validateCues(cues, project.duration);
   return { value: { ...project, cues }, index: cues.indexOf(updated) };
 }
@@ -313,6 +480,22 @@ export function timedTokens(cue: Cue, time: number) {
 export function formatTime(seconds: number) {
   if (!Number.isFinite(seconds)) return "0:00";
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+}
+
+// Show tenths of a second when start and end fall inside the same whole second.
+export function formatCueRange(start: number, end: number) {
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return "0:00 — 0:00";
+  if (Math.floor(start) === Math.floor(end) || end - start < 1) {
+    const precise = (value: number) => {
+      const totalTenths = Math.round(Math.max(0, value) * 10);
+      const mins = Math.floor(totalTenths / 600);
+      const secs = Math.floor((totalTenths % 600) / 10);
+      const tenths = totalTenths % 10;
+      return `${mins}:${String(secs).padStart(2, "0")}.${tenths}`;
+    };
+    return `${precise(start)} — ${precise(end)}`;
+  }
+  return `${formatTime(start)} — ${formatTime(end)}`;
 }
 
 // Editing text or its enclosing interval invalidates model-derived word timestamps.

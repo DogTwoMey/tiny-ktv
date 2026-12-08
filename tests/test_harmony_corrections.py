@@ -5,7 +5,7 @@ import zipfile
 import pytest
 
 from biliktv.harmony.analyzer import validate_analysis
-from biliktv.harmony.corrections import effective_structure
+from biliktv.harmony.harmony_structure import effective_structure
 from biliktv.media.production import MixSettings, click_events, export_daw_bundle
 from test_harmony_evidence import evidence_analysis
 from test_production import fixture_project

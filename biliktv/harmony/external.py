@@ -112,6 +112,20 @@ def recognize_structure(source, rhythm, melody, runner, meter_sections=None):
         return json.loads(output.read_text(encoding='utf-8'))
 
 
+# Run isolated CREPE pitch extraction in the local structure worker environment.
+def extract_pitch_trace(source: Path, runner) -> dict:
+    if not model_status()['structured']['ready']:
+        raise ValueError('音高分析需先准备结构化和声的 CREPE 本地环境')
+    root = model_root('chordformer')
+    worker = Path(__file__).with_name('pitch_worker.py')
+    with tempfile.TemporaryDirectory(prefix='practice-pitch-') as folder:
+        output = Path(folder) / 'pitch.json'
+        runner.run([str(model_python('chordformer')), str(worker), str(source), str(output)], cwd=root)
+        if not output.is_file() or output.stat().st_size > 2_000_000:
+            raise ValueError('音高结果缺失或过大')
+        return json.loads(output.read_text(encoding='utf-8'))
+
+
 def parse_lab(path, duration, candidates):
     """Convert ordered model intervals into a complete, bounded song timeline."""
     if not path.is_file() or path.stat().st_size > 2_000_000:

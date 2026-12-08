@@ -109,6 +109,20 @@ def test_bundle_allowlist_includes_subpackages_and_excludes_private_state(tmp_pa
     assert "taskkill" not in (destination / f"start.{extension}").read_text(encoding="utf-8")
 
 
+def test_bundle_builds_cleanly_without_downkyi(tmp_path):
+    source, destination = tmp_path / "source", tmp_path / "bundle-no-downkyi"
+    source_tree(source)
+    assemble(source, None, destination, "win-x64")
+    manifest = json.loads((destination / "bundle.json").read_text(encoding="utf-8"))
+    assert manifest["downkyi_included"] is False
+    assert not (destination / ".build").exists()
+    assert not (destination / "bridge").exists()
+    assert not (destination / "vendor/downkyicore").exists()
+    assert not (destination / "licenses/nuget").exists()
+    assert (destination / "biliktv/server.py").is_file()
+    assert (destination / "web/dist/index.html").is_file()
+
+
 def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypatch):
     source = tmp_path / "source"
     write(source, "pyproject.toml", '[project]\nversion = "0.9.1"\n')

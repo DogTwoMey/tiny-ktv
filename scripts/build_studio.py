@@ -95,8 +95,9 @@ def copy_types(source: Path, target: Path, suffixes: set[str], names: tuple[str,
 
 
 # #region Bundle Assembly
-def assemble(root: Path, bridge: Path, destination: Path, rid: str) -> None:
-    root, bridge, destination = Path(root), Path(bridge), Path(destination)
+def assemble(root: Path, bridge: Path | None, destination: Path, rid: str) -> None:
+    root, destination = Path(root), Path(destination)
+    bridge = Path(bridge) if bridge is not None else None
     lock = LOCKS[rid]
     destination.mkdir()
 
@@ -108,32 +109,33 @@ def assemble(root: Path, bridge: Path, destination: Path, rid: str) -> None:
     if not (destination / "web/dist/index.html").is_file():
         raise ValueError("Build the browser client before assembling the bundle")
 
-    copy_types(
-        bridge,
-        destination / ".build",
-        {".dll", ".exe", ".so", ".dylib"},
-        ("BiliKtv.Bridge", "BiliKtv.Bridge.deps.json", "BiliKtv.Bridge.runtimeconfig.json", "LICENSE.txt", "ThirdPartyNotices.txt"),
-    )
-    apphost = "BiliKtv.Bridge.exe" if rid == "win-x64" else "BiliKtv.Bridge"
-    if not (destination / ".build" / apphost).is_file():
-        raise ValueError("The target bridge apphost is missing")
+    if bridge is not None:
+        copy_types(
+            bridge,
+            destination / ".build",
+            {".dll", ".exe", ".so", ".dylib"},
+            ("BiliKtv.Bridge", "BiliKtv.Bridge.deps.json", "BiliKtv.Bridge.runtimeconfig.json", "LICENSE.txt", "ThirdPartyNotices.txt"),
+        )
+        apphost = "BiliKtv.Bridge.exe" if rid == "win-x64" else "BiliKtv.Bridge"
+        if not (destination / ".build" / apphost).is_file():
+            raise ValueError("The target bridge apphost is missing")
 
-    # Include corresponding source for the GPLv3 .NET bridge & submodule.
-    copy_types(root / "bridge", destination / "bridge", {".cs", ".csproj"})
-    vendor = Path("vendor/downkyicore")
-    for name in (
-        "LICENSE",
-        "README.md",
-        ".editorconfig",
-        "Directory.Build.props",
-        "Directory.Build.targets",
-        "Directory.Packages.props",
-        "global.json",
-        "version.txt",
-    ):
-        copy_file(root / vendor / name, destination / vendor / name)
-    for folder in ("DownKyi.Core", "src/DownKyi.Application", "src/DownKyi.Domain", "src/DownKyi.Infrastructure"):
-        copy_types(root / vendor / folder, destination / vendor / folder, {".cs", ".csproj", ".proto", ".md"})
+        # Include corresponding source for the GPLv3 .NET bridge & submodule.
+        copy_types(root / "bridge", destination / "bridge", {".cs", ".csproj"})
+        vendor = Path("vendor/downkyicore")
+        for name in (
+            "LICENSE",
+            "README.md",
+            ".editorconfig",
+            "Directory.Build.props",
+            "Directory.Build.targets",
+            "Directory.Packages.props",
+            "global.json",
+            "version.txt",
+        ):
+            copy_file(root / vendor / name, destination / vendor / name)
+        for folder in ("DownKyi.Core", "src/DownKyi.Application", "src/DownKyi.Domain", "src/DownKyi.Infrastructure"):
+            copy_types(root / vendor / folder, destination / vendor / folder, {".cs", ".csproj", ".proto", ".md"})
 
     for name in ("package.json", "package-lock.json", "index.html", "vite.config.ts", "tsconfig.json"):
         copy_file(root / "web" / name, destination / "web" / name)
@@ -157,7 +159,7 @@ def assemble(root: Path, bridge: Path, destination: Path, rid: str) -> None:
                 copy_file(path, destination / "licenses/web" / package.removeprefix("node_modules/") / path.name)
 
     assets = root / "bridge/obj/project.assets.json"
-    if assets.is_file():
+    if bridge is not None and assets.is_file():
         restored = json.loads(assets.read_text(encoding="utf-8"))
         for package in restored.get("libraries", {}).values():
             relative = package.get("path", "")
@@ -180,6 +182,7 @@ def assemble(root: Path, bridge: Path, destination: Path, rid: str) -> None:
         start = (root / "start.cmd").read_text(encoding="utf-8")
         extension = "cmd"
     else:
+        chmod_bridge = "if [ -f .build/BiliKtv.Bridge ]; then chmod +x .build/BiliKtv.Bridge; fi\n"
         install = (
             "#!/usr/bin/env sh\n"
             "set -eu\n"
@@ -187,7 +190,7 @@ def assemble(root: Path, bridge: Path, destination: Path, rid: str) -> None:
             "command -v uv >/dev/null\n"
             "if [ ! -x .venv/bin/python ]; then uv venv --python 3.12 .venv; fi\n"
             f"uv pip sync --python .venv/bin/python {lock}\n"
-            "chmod +x .build/BiliKtv.Bridge\n"
+            + chmod_bridge
         )
         start = (root / "start.sh").read_text(encoding="utf-8")
         extension = "sh"
@@ -219,6 +222,7 @@ def assemble(root: Path, bridge: Path, destination: Path, rid: str) -> None:
                 "dependency_lock": lock,
                 "core_lock": "requirements-core.lock",
                 "models_included": False,
+                "downkyi_included": bridge is not None,
                 "component_bytes": sizes,
             },
             indent=2,
@@ -304,7 +308,7 @@ def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_r
             'export BILIKTV_BUNDLE_ROOT="$(pwd)"\n'
             "for executable in runtime/python/bin/python3.12 .build/BiliKtv.Bridge "
             "runtime/python/lib/python3.12/site-packages/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-*; do\n"
-            '  if [ ! -x "$executable" ]; then chmod +x "$executable"; fi\n'
+            '  if [ -f "$executable" ] && [ ! -x "$executable" ]; then chmod +x "$executable"; fi\n'
             "done\n"
             'exec runtime/python/bin/python3.12 -s -B -X utf8 -m biliktv.server "$@"\n',
             encoding="utf-8",
@@ -402,6 +406,7 @@ def build(
     profile: str = "source",
     clean_unsplit: bool = False,
     skip_npm_ci: bool = False,
+    with_downkyi: bool = True,
 ) -> Path:
     root, output = Path(root).resolve(), Path(output_dir).resolve()
     version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
@@ -426,8 +431,8 @@ def build(
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     local_dotnet = root / ".dotnet" / ("dotnet.exe" if os.name == "nt" else "dotnet")
     dotnet = str(local_dotnet) if local_dotnet.is_file() else shutil.which("dotnet")
-    if not npm or not dotnet or not Path(dotnet).is_file():
-        raise RuntimeError("Building requires Node.js/npm and the .NET 10 SDK")
+    if not npm or (with_downkyi and (not dotnet or not Path(dotnet).is_file())):
+        raise RuntimeError("Building requires Node.js/npm" + (" and the .NET 10 SDK" if with_downkyi else ""))
 
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".studio-build-", dir=output) as temporary:
@@ -435,28 +440,31 @@ def build(
         if not skip_npm_ci:
             subprocess.run([npm, "--prefix", "web", "ci"], cwd=root, check=True)
         subprocess.run([npm, "--prefix", "web", "run", "build"], cwd=root, check=True)
-        subprocess.run(
-            [
-                dotnet,
-                "publish",
-                "bridge/BiliKtv.Bridge.csproj",
-                "-c",
-                "Release",
-                "-r",
-                rid,
-                "--self-contained",
-                "true",
-                "-p:PublishTrimmed=false",
-                "-p:DebugType=None",
-                "-o",
-                str(work / "bridge"),
-            ],
-            cwd=root,
-            check=True,
-        )
+        bridge_dir = None
+        if with_downkyi:
+            bridge_dir = work / "bridge"
+            subprocess.run(
+                [
+                    dotnet,
+                    "publish",
+                    "bridge/BiliKtv.Bridge.csproj",
+                    "-c",
+                    "Release",
+                    "-r",
+                    rid,
+                    "--self-contained",
+                    "true",
+                    "-p:PublishTrimmed=false",
+                    "-p:DebugType=None",
+                    "-o",
+                    str(bridge_dir),
+                ],
+                cwd=root,
+                check=True,
+            )
 
         bundle = work / name
-        assemble(root, work / "bridge", bundle, rid)
+        assemble(root, bridge_dir, bundle, rid)
         manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
         manifest["source_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
         (bundle / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -612,6 +620,7 @@ def main() -> None:
     )
     parser.add_argument("--clean-unsplit", action="store_true", help="Remove unsplit >2 GiB archive after splitting")
     parser.add_argument("--skip-npm-ci", action="store_true", help="Reuse existing web/node_modules without running npm ci")
+    parser.add_argument("--without-downkyi", action="store_true", help="Build bundle without Downkyi .NET bridge provider")
     legacy = parser.add_mutually_exclusive_group()
     legacy.add_argument("--source-only", action="store_true", help=argparse.SUPPRESS)
     legacy.add_argument("--core-runtime", action="store_true", help=argparse.SUPPRESS)
@@ -631,6 +640,7 @@ def main() -> None:
             profile=selected_profile,
             clean_unsplit=args.clean_unsplit,
             skip_npm_ci=args.skip_npm_ci,
+            with_downkyi=not args.without_downkyi,
         )
     )
 

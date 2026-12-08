@@ -1,4 +1,4 @@
-import type { Project } from "./types";
+import type { PracticeBookmark, Project } from "./types";
 
 interface TrackInterval { start: number; end: number }
 
@@ -63,6 +63,7 @@ export function effectiveTrackVolumes(tracks: readonly TrackMixState[], masterVo
 export const trackPresets = [
   { label: "原声", ids: ["source"] },
   { label: "纯伴奏", ids: ["instrumental"] },
+  { label: "带和声伴奏", ids: ["instrumental", "harmony"] },
   { label: "我唱男声", ids: ["instrumental", "female"] },
   { label: "我唱女声", ids: ["instrumental", "male"] },
   { label: "人声学习", ids: ["vocals"] },
@@ -100,6 +101,28 @@ interface SyncOptions {
   forceSeek?: boolean;
   onError?: (id: string) => void;
   setVolume?: (audio: HTMLAudioElement, gain: number) => void;
+}
+
+// Compute pre-round rest plus count-in duration in seconds for A-B practice loops.
+export function practiceDelay(
+  bookmark: Pick<PracticeBookmark, "count_in" | "bpm" | "rate" | "rest">,
+  first: boolean,
+) {
+  if (
+    ![bookmark.bpm, bookmark.rate, bookmark.rest].every(Number.isFinite) ||
+    bookmark.bpm < 40 ||
+    bookmark.bpm > 240 ||
+    bookmark.rate < 0.5 ||
+    bookmark.rate > 1.5 ||
+    bookmark.rest < 0 ||
+    bookmark.rest > 30 ||
+    !Number.isInteger(bookmark.count_in) ||
+    bookmark.count_in < 0 ||
+    bookmark.count_in > 12
+  ) {
+    throw new Error("练习参数无效");
+  }
+  return (first ? 0 : bookmark.rest) + (bookmark.count_in * 60) / bookmark.bpm / bookmark.rate;
 }
 
 // Follow the video clock for every audible stem; the caller controls the video's own audio.

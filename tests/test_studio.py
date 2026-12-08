@@ -80,17 +80,21 @@ def test_separation_model_is_validated_and_saved_for_retry(workspace, monkeypatc
     from biliktv.core.config import separator_command
     client, studio, identifier, _ = workspace
     assert separation_model("all", "gender") == "gender"
+    assert separation_model("harmony") == "karaoke"
     assert separator_command("source", "work", "roles", model_id="gender")[-2:] == ["standard", "gender"]
+    assert separator_command("source", "work", "harmony", model_id="karaoke", split_harmony=True)[-3:] == ["standard", "karaoke", "harmony"]
     assert client.post(f"/api/assets/{identifier}/separate", json={"mode": "male", "model_id": "vocal"}).status_code == 400
+    assert client.post(f"/api/assets/{identifier}/separate", json={"mode": "harmony", "model_id": "vocal"}).status_code == 400
     assert client.post(f"/api/assets/{identifier}/separate", json={"mode": "male", "model_id": "unmixx"}).status_code == 422
     monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     release = threading.Event()
     studio.executor.submit(lambda: release.wait(5))
     try:
-        result = client.post(f"/api/assets/{identifier}/separate", json={"mode": "male", "model_id": "gender"})
+        result = client.post(f"/api/assets/{identifier}/separate", json={"mode": "male", "model_id": "gender", "split_harmony": True})
         assert result.status_code == 202
         recipe = studio.get("recipe", result.json()["id"])
         assert recipe["model_id"] == "gender"
+        assert recipe["split_harmony"] is True
         studio.cancel(result.json()["id"])
     finally:
         release.set()
@@ -184,6 +188,7 @@ def test_generate_imports_lyrics_before_registration_and_preserves_retry(workspa
 
     _, studio, _, path = workspace
     target = path.parent / f"import-{format}.json"
+    monkeypatch.setattr("biliktv.media.downkyi.bridge_available", lambda: True)
     monkeypatch.setattr("biliktv.core.studio.make_ktv", lambda *_args, **_kwargs: (save_project(target, sample_project()), target)[1])
     monkeypatch.setattr(studio, "preview", lambda *_: None)
     request = JobRequest(link="BV1Yq4y1h77V", mode="none", lyrics_source="import", lyrics_text=text, lyrics_format=format)
@@ -225,6 +230,7 @@ def test_generated_job_uses_resolved_title_and_refreshes_to_saved_video_title(wo
         save_project(path, project)
         return path
 
+    monkeypatch.setattr("biliktv.media.downkyi.bridge_available", lambda: True)
     monkeypatch.setattr("biliktv.core.studio.make_ktv", make_project)
     monkeypatch.setattr(studio, "preview", lambda *_: None)
     request = JobRequest(link="BV1Yq4y1h77V", mode="none", lyrics_source="none",
@@ -288,6 +294,7 @@ def test_voice_analysis_runs_after_gender_project_is_ready(workspace, monkeypatc
         assert release.wait(timeout=5)
         return project
 
+    monkeypatch.setattr("biliktv.media.downkyi.bridge_available", lambda: True)
     monkeypatch.setattr("biliktv.core.studio.make_ktv", make_project)
     monkeypatch.setattr("biliktv.media.singers.identify_singers", analyze)
     monkeypatch.setattr(studio, "require_ai", lambda *_: None)
@@ -977,7 +984,7 @@ def test_source_acquisition_runs_real_local_pipeline_without_bilibili(tmp_path, 
     runner.ffmpeg("-f", "lavfi", "-i", "color=c=blue:size=320x180:rate=10:duration=1",
                   "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", video)
     monkeypatch.setattr("biliktv.media.pipeline.DATA_ROOT", tmp_path)
-    monkeypatch.setattr("biliktv.core.config.Bridge.call", lambda *_args, **_kwargs: pytest.fail("Local media must not call Bilibili"))
+    monkeypatch.setattr("biliktv.media.downkyi.Bridge.call", lambda *_args, **_kwargs: pytest.fail("Local media must not call Bilibili"))
     monkeypatch.setattr("biliktv.media.pipeline.separator_command", lambda *_: pytest.fail("None mode must not start inference"))
     source = LocalSource(video)
     calls = []
@@ -987,7 +994,7 @@ def test_source_acquisition_runs_real_local_pipeline_without_bilibili(tmp_path, 
             result = source.acquire(directory, page)
             result["title"] = "Provider supplied title"
             return result
-    output = make_ktv(None, None, 2, "none", 0, tmp_path / "output", lambda _: None, runner,
+    output = make_ktv(2, "none", 0, tmp_path / "output", lambda _: None, runner,
                       local_video=None if custom_provider else video, compatible=True,
                       source_provider=Provider() if custom_provider else None)
     assert output.is_file() and output.suffix == ".mp4"
@@ -1027,7 +1034,7 @@ def test_online_project_prepares_gender_stems_before_voice_analysis(tmp_path, mo
             for name in ("processed", "instrumental", "vocals", "male", "female"):
                 shutil.copy2(source, folder / f"{name}.wav")
 
-    path = make_ktv(None, None, 1, "all", 0, tmp_path / "output", lambda _: None,
+    path = make_ktv(1, "all", 0, tmp_path / "output", lambda _: None,
                     SeparatorRunner(), local_video=video,
                     subtitle_options={"source": "online", "singer_mode": "voices"})
     project = load_project(path)

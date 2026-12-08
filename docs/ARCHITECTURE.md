@@ -1,17 +1,17 @@
 # BiliKTV 工程架构与发布指南
 
-本文档说明重构后的 BiliKTV 领域模块划分、前后端边界契约以及自动化构建与发布流程。
+本文档说明重构后的 BiliKTV 领域模块划分、可插拔媒体下载源（Provider）边界契约、前端模块组织以及自动化构建与发布流程。
 
 ## 1. 系统分层概览
 
 ```mermaid
 flowchart TB
   subgraph Web["Web Studio & 手机来宾点歌台 (web/src)"]
-    App["App.tsx 统一壳层 (SSE 实时状态 + 预检)"]
-    Lib["features/library (曲库 + QuickCreateCard)"]
-    Studio["features/studio (四步工作台: 混音 / 歌词 / 练唱和弦 / 导出)"]
+    App["App.tsx 统一壳层 (三项主导航 + SSE 实时状态 + 预检)"]
+    Lib["features/library (我的曲库 + QuickCreateCard)"]
+    Studio["features/studio (三模块工作台: 伴奏与混音 / 歌词与打轴 / 和弦谱面 + 右上角导出弹窗)"]
     Room["features/room (PartyRoom 欢唱房 + 双屏/DLNA + 扫码点歌)"]
-    Settings["features/settings (分类设置 + AI 模型中心)"]
+    Settings["features/settings (分类设置 + Provider 授权 + AI 模型中心)"]
     App --> Lib & Studio & Room & Settings
   end
 
@@ -22,57 +22,76 @@ flowchart TB
   end
 
   subgraph Core["领域服务层 (biliktv/*)"]
-    StudioCore["core/ (Studio 编排、RecordStore、ProjectSummaryCache、EventBus、Models)"]
-    Media["media/ (Bilibili Bridge、音轨分离、混音渲染、角色声纹)"]
-    Lyrics["lyrics/ (ASS/LRC/SRT 时间轴、Whisper 转写、强制对齐、注音)"]
-    Harmony["harmony/ (HarmonyService、频谱和弦解析、节拍结构、人工校正)"]
+    StudioCore["core/ (Studio 编排、RecordStore、Credentials、EventBus、Models)"]
+    Sources["media/sources.py (MediaSourceProvider / SourceRegistry 抽象边界)"]
+    Downkyi["media/downkyi.py (DownkyiProvider / .NET Bridge 隔离适配器)"]
+    Media["media/ (音轨分离、混音渲染、角色声纹、成片流水线)"]
+    Lyrics["lyrics/ (subtitles / alignment / lyrics_api 三模块内聚)"]
+    Harmony["harmony/ (HarmonyService、频谱和弦、节拍结构与外部 venv workers)"]
     Party["room/ (多人点歌队列、第二屏/OBS 输出令牌、DLNA 投屏)"]
-    StudioCore --> Media & Lyrics & Harmony & Party
+    StudioCore --> Sources & Media & Lyrics & Harmony & Party
+    Sources -. "可替换插件边界" .-> Downkyi
   end
 
   Web -- "REST + /api/events SSE" --> API --> Core
 ```
 
-## 2. 后端深模块组织 (`biliktv/`)
+## 2. 可插拔媒体下载源契约 (`MediaSourceProvider`)
 
-后端按领域拆分为 6 个内聚子包，遵循“**在 HTTP 与持久化入口做一次严格校验，内部模块信任类型契约**”的原则：
+哔哩哔哩下载能力（`DownkyiCore` / `.NET BiliKtv.Bridge`）完全封装为 `biliktv/media/downkyi.py` 中的 `DownkyiProvider`，与核心业务和前端界面通过 `biliktv/media/sources.py` 的 `MediaSourceProvider` 协议解耦：
+
+1. **故障隔离与离线降级**：
+   - 当 `.NET Bridge` 缺失、启动失败或上游接口失效时，`DownkyiProvider.is_available()` 返回 `False`（或运行时抛出 `SourceProviderError` / `BridgeError`，由 API 层统一映射为清晰的 `503` 提示，不触发未知 `500` 告警）。
+   - 本地音视频上传（`/api/uploads`）、16 秒离线示例曲生成（`/api/examples`）、伴奏分离、混音变调、Whisper 转写与强制对齐、和弦分析、KTV 欢唱房及便携打包（支持 `--without-downkyi`）均不依赖 `Downkyi`，可独立完整运行。
+2. **标准 Provider 接口 (`biliktv/media/sources.py`)**：
+   - `id` / `name` / `platform` / `supports_auth` / `input_placeholder`：供 `/api/capabilities` 与 `/api/providers` 动态下发至前端，自动驱动链接输入框占位符、状态徽章及设置页扫码授权面板。
+   - `is_available() -> tuple[bool, str | None]`：探测运行依赖是否就绪。
+   - `matches(text: str) -> bool`：判断用户输入（URL、短链或平台编号）是否由当前 Provider 处理。
+   - `resolve(text: str) -> dict`：解析曲目元数据与分 P 列表。
+   - `open_session() -> SourceSession`：每次生成任务创建独立可取消会话（`prepare(text)`、`acquire_video(page, target_dir, runner)`、`close()`），任务取消时由 `Studio` 自动终止底层子进程或网络连接。
+   - `account_status()` / `start_login()` / `poll_login(qrcode_key)` / `logout()`：可选的平台账号扫码鉴权接口，通过 `/api/providers/{provider_id}/account*` 暴露（`/api/account*` 保留为首个支持鉴权 Provider 的向后兼容别名），轮询状态统一归一化为 `authenticated | expired | scanned | pending`。
+3. **替换或新增下载源**：
+   - 只需新增一个实现 `MediaSourceProvider` 的模块并在 `default_providers()`（或 `Studio(sources=SourceRegistry([...]))`）中注册，无需修改 `Studio`、`pipeline.py`、API 路由或前端组件。
+
+## 3. 后端深模块组织 (`biliktv/`)
+
+后端按领域收敛为 6 个内聚子包，消除薄透传层与循环依赖，遵循“**在 HTTP 与持久化入口做一次严格校验，内部模块信任类型契约**”的原则：
 
 | 子包 | 核心模块 | 职责边界 |
 | --- | --- | --- |
-| `biliktv/core` | `config.py`, `store.py`, `studio.py`, `models.py`, `events.py`, `preferences.py`, `system.py` | 统一路径与子进程隔离（`PYTHONNOUSERSITE=1`、`-s -B -X utf8`）、SQLite `RecordStore`、基于文件 `stat` 的 `ProjectSummaryCache`、内存 `EventBus`（驱动 SSE）、AI 模型校验下载与可恢复存储清理。 |
-| `biliktv/api` | `app.py`, `context.py`, `schemas.py`, `routes_*.py` | FastAPI 应用工厂、Bearer Token / 同源安全中间件、Pydantic 请求模型、按领域拆分的路由与局域网 IPv4 自动探测（`--lan`）。 |
-| `biliktv/media` | `links.py`, `sources.py`, `credentials.py`, `separate.py`, `pipeline.py`, `production.py`, `recordings.py`, `singers.py` | B 站链接解析与 .NET `BiliKtv.Bridge` 进程调用、UVR / BS-Roformer 人声分离、Rubber Band / FFmpeg 升降调变速混音、DAW 分轨包生成与练习录音音高分析。 |
-| `biliktv/lyrics` | `subtitles.py`, `timing.py`, `transcribe.py`, `alignment.py`, `kana_check.py`, `lyric_sources.py`, `lyrics_api.py` | 歌词工程 schema 校验、ASS/SRT/LRC 生成、注音解析、Whisper 转写、`stable-ts` 逐词强制对齐与可选在线歌词检索。 |
-| `biliktv/harmony` | `service.py`, `analyzer.py`, `harmony_structure.py`, `corrections.py`, `external.py`, `report.py` | `HarmonyService` 统一封装和弦分析任务、内置十二音级频谱和弦估计、外部独立虚拟环境和弦 worker 协议与歌曲分析包导出。 |
+| `biliktv/core` | `config.py`, `credentials.py`, `store.py`, `studio.py`, `models.py`, `events.py`, `preferences.py`, `system.py` | 统一路径与子进程隔离（`PYTHONNOUSERSITE=1`、`-s -B -X utf8`）、跨平台系统凭据加密存储（Windows DPAPI / macOS Keychain / Linux SecretService）、SQLite `RecordStore`、`Studio` 任务编排与离线示例生成、内存 `EventBus`（驱动 SSE）、AI 模型校验下载与存储清理。 |
+| `biliktv/api` | `app.py`, `context.py`, `schemas.py`, `routes_*.py` | FastAPI 应用工厂、`SourceProviderError` 故障隔离异常映射、Bearer Token / 同源安全中间件、Pydantic 请求模型与按领域拆分的路由。 |
+| `biliktv/media` | `sources.py`, `downkyi.py`, `separate.py`, `pipeline.py`, `production.py`, `recordings.py`, `singers.py`, `singer_identity.py`, `timbre.py` | `MediaSourceProvider` 抽象注册表、`DownkyiProvider` 隔离实现、UVR / BS-Roformer 人声分离、Rubber Band / FFmpeg 升降调混音与字幕压制导出、角色声纹聚类与练习录音音高分析。 |
+| `biliktv/lyrics` | `subtitles.py`, `alignment.py`, `lyrics_api.py` | 收敛为三大深模块：歌词工程 schema 校验与 ASS/SRT/LRC 排版渲染（`subtitles.py`）、Whisper 转写与 `stable-ts` 逐字强制对齐（`alignment.py`）、加密配置与多源在线歌词检索（`lyrics_api.py`）。 |
+| `biliktv/harmony` | `service.py`, `analyzer.py`, `harmony_structure.py`, `external.py`, `*_worker.py` | `HarmonyService` 统一封装和弦分析任务、结构预览与分析包导出（`service.py`）、内置十二音级频谱和弦估计（`analyzer.py`）、节拍小节结构与人工校对合并（`harmony_structure.py`，保持零相对导入以兼容外部独立模型虚拟环境 worker）。 |
 | `biliktv/room` | `party.py`, `output.py`, `casting.py` | 多人共享点歌队列与手机来宾会话、第二屏与 OBS 透明字幕只读会话、UPnP / DLNA 与包厢扫码投屏。 |
 
-## 3. 前端零教程交互架构 (`web/src/`)
+## 4. 前端零教程交互架构 (`web/src/`)
 
-前端收敛为 **3+1 主导航**，消除旧版多处重复跳转与手动两阶段保存：
+前端主导航精简为 **3 个一级入口**（`我的曲库` · `KTV 欢唱房` · `设置与模型`），从曲库点击任意歌曲即进入歌曲编辑工作台，顶部栏提供「继续编辑」一键回跳：
 
-1. **曲库与添加歌曲 (`features/library/`)**：顶部内嵌可折叠 `QuickCreateCard`（粘贴 B 站链接自动识别、直观卡片式选择伴奏分离与歌词来源，默认采用本地 AI 自动听写打轴，未配置 API Key 时绝不静默默认联网搜词）。曲库卡片聚焦「去欢唱」与「制作工作台」两个主动作。
-2. **歌曲制作工作台 (`features/studio/`)**：围绕单首歌曲提供 4 个清晰步骤页签，统一具备 **900ms 防抖自动保存** 与内存级 `Ctrl+Z` / `Ctrl+Y` 撤销栈：
-   - **音轨与混音 (`MixWorkbench`)**：实时多轨静音/独奏/增益、升降调与变速滑块、20 秒变调试听、结构化排练段落标记表（替代手写正则文本）。
-   - **歌词与时间轴 (`LyricsWorkbench`)**：后台任务非阻塞播放试听、点击词块可视化添加假名/拼音注音（无需手写 `{文字|读音}`）、**「听歌按键打轴」模式**（空格键实时打点）、逐字色块微调与多声部缩放总览。
-   - **练唱与和弦 (`PracticeHarmonyWorkbench`)**：A-B 循环慢速跟唱、麦克风清唱音准曲线对比、和弦级数解析与听辨校对。
-   - **导出与成片 (`ExportWorkbench`)**：四选一卡片导出 MP4（可选烧录字幕）、24-bit WAV、DAW 分轨 ZIP 或完整可迁移工程 ZIP。
-3. **KTV 欢唱房 (`features/room/PartyRoom.tsx`)**：沉浸式点歌舞台、每位演唱者独立升降调与伴唱预设、免装 App 手机浏览器扫码点歌台、双屏/OBS 与包厢 DLNA 投屏。
-4. **设置与 AI 模型 (`features/settings/SettingsView.tsx`)**：按「本地 AI 模型」「账号与在线搜词」「默认创作与画面」「存储、网络与诊断」四页签组织。
+1. **我的曲库 (`features/library/`)**：`LibraryView`、`QuickCreateCard` 与 `creation.ts` 根据 `capabilities.sources` 动态适配在线下载源可用性；所有在线 Provider 均不可用时自动切换为本地音视频导入与离线示例模式。
+2. **歌曲编辑工作台 (`features/studio/`)**：去掉伪步骤序号与跨页重复控件，收敛为 **3 个单职责模块页签 + 右上角全局「导出」弹窗**，统一具备 **900ms 防抖自动保存** 与内存级 `Ctrl+Z` / `Ctrl+Y` 撤销栈：
+   - **伴奏与混音 (`MixWorkbench` + `RecordingReview`)**：实时多轨静音/独奏/增益、意图勾选式 AI 分轨提取（自动推断 `vocal` / `karaoke` / `gender` 模型组合）、升降调与变速滑块、A-B 慢速循环练习书签、排练段落标记以及可展开的麦克风跟唱音准对比。
+   - **歌词与打轴 (`LyricsWorkbench` + `LyricsDialogs` + `WordTimingEditor` + `timelineView`)**：清爽无循环干扰的预览播放器、可视化假名/拼音注音、按键打轴、AI 逐字对齐、角色分配与纯粹的字幕外观样式设置。
+   - **和弦谱面 (`HarmonyPanel` + `harmonySheet`)**：直达一级页签（无二级开关嵌套），提供和弦级数解析、节拍小节校准、谱面移调与吉他/钢琴组成音学习。
+   - **右上角导出弹窗 (`ExportDialog`)**：与「去欢唱」并列，一站式收拢 MP4（可选烧录字幕）、24-bit WAV、DAW 分轨 ZIP、完整工程备份 ZIP、`.ASS / .LRC / .SRT` 外挂字幕下载，以及采样率、Rubber Band 变调算法与节拍器混音等高级导出参数。
+3. **KTV 欢唱房 (`features/room/`)**：`PartyRoom`、`CastPanel` 与 `OutputControls` 提供沉浸式点歌舞台、独立升降调与伴唱预设、手机扫码点歌台、双屏/OBS 与包厢 DLNA 投屏。
+4. **设置与模型 (`features/settings/`)**：`SettingsView` 与 `RuntimePanel` 按「本地 AI 模型」「账号与在线搜词（按 `capabilities.sources` 动态渲染 Provider 扫码登录）」「默认创作与画面」「存储、网络与诊断」四页签组织。
 
-## 4. 依赖管理与自动化发布流水线
+## 5. 依赖管理与自动化发布流水线
 
-### 4.1 单一事实源与平台锁文件
+### 5.1 单一事实源与平台锁文件
 - `pyproject.toml` 为唯一版本与直接依赖声明源（同步校验 `biliktv/_version.py` 与 `web/package.json`）。
-- 仓库仅维护 4 份纯净生产锁文件（剔除 `pytest`、`httpx`、`pefile` 等开发/构建期依赖）：
-  - `requirements-core.lock`：跨平台核心媒体与 Web 服务锁文件（不含 AI 推理框架）。
-  - `requirements-win.lock`：Windows x64 完整 AI + Web 生产锁文件。
-  - `requirements-linux.lock`：Linux x64 完整 AI + Web 生产锁文件。
-  - `requirements-macos.lock`：macOS 14+ ARM64 完整 AI + Web 生产锁文件。
+- 仓库维护 4 份纯净生产锁文件：`requirements-core.lock`、`requirements-win.lock`、`requirements-linux.lock`、`requirements-macos.lock`。
 
-### 4.2 统一打包入口 (`scripts/build_studio.py`)
+### 5.2 统一打包入口 (`scripts/build_studio.py`)
 ```bash
 # 轻量源码工作包（含已构建前端与自包含 .NET Bridge，Python 环境由目标机 uv 安装）
 python scripts/build_studio.py --rid win-x64 --profile source --output-dir dist/source
+
+# 不包含 Downkyi 桥接组件的纯净离线/自定义源包（bundle.json 标记 downkyi_included: false）
+python scripts/build_studio.py --rid win-x64 --profile source --without-downkyi --output-dir dist/no-downkyi
 
 # 核心免安装便携包（内置独立 Python 3.12 + FFmpeg + 核心依赖）
 python scripts/build_studio.py --rid win-x64 --profile core --output-dir dist/core
@@ -81,6 +100,7 @@ python scripts/build_studio.py --rid win-x64 --profile core --output-dir dist/co
 python scripts/build_studio.py --rid win-x64 --profile runtime --clean-unsplit --output-dir dist/release
 ```
 
-### 4.3 CI 与 Tag 发布工作流 (`.github/workflows/`)
-- **`ci.yml`（Push / PR）**：校验三处版本号一致 -> 运行前端 Vitest 与生产构建 -> 运行 .NET 安全测试 -> 在 Windows / Linux / macOS 矩阵运行**全量** `pytest tests` -> 构建三平台轻量 `--profile source` 包验证打包链路。
+### 5.3 CI 与 Tag 发布工作流 (`.github/workflows/`)
+- **`ci.yml`（Push / PR）**：校验三处版本号一致 -> 运行前端 Vitest 与生产构建 -> 运行 .NET 安全测试 -> 在 Windows / Linux / macOS 矩阵运行全量 `pytest tests` -> 构建三平台轻量 `--profile source` 包验证打包链路。
 - **`release.yml`（推送 `v*` Tag 或手动触发）**：全量测试门禁且校验 Tag 与版本号严格匹配 -> 原生构建 `win-x64` (`runtime`)、`osx-arm64` (`runtime`)、`linux-x64` (`source`) -> 在含空格与中文路径下执行解压及 `/api/health` 真机启动冒烟测试 -> 汇总 `SHA256SUMS.txt` 并自动发布到 GitHub Releases。
+

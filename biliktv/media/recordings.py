@@ -118,30 +118,25 @@ class PracticeRecordings:
             return {'id': identifier, 'offset': offset}
 
     def analyze(self, identifier):
-        from ..harmony.external import model_python, model_root, model_status
+        from ..harmony.external import extract_pitch_trace, model_status
         if not model_status()['structured']['ready']:
             raise ValueError('音高分析需先准备结构化和声的 CREPE 本地环境')
         with self.studio.lock:
             recording = self.studio.get('practice_recording', identifier)
             source = Path(recording['path'])
             fingerprint = self.studio.source_fingerprint(source)
-            pitch_worker = Path(__file__).resolve().parents[1] / 'harmony' / 'pitch_worker.py'
             def action(runner, progress, _):
                 progress('分析独唱音高…')
-                with tempfile.TemporaryDirectory(prefix='practice-pitch-') as folder:
-                    output = Path(folder) / 'pitch.json'
-                    runner.run([str(model_python('chordformer')), str(pitch_worker), str(source), str(output)], cwd=model_root('chordformer'))
-                    if not output.is_file() or output.stat().st_size > 2_000_000:
-                        raise ValueError('音高结果缺失或过大')
-                    result = PitchResult.model_validate(json.loads(output.read_text(encoding='utf-8'))).model_dump()
-                    if abs(result['duration'] - recording['duration']) > .01 or any(not 0 <= p['time'] < result['duration'] for p in result['pitch_trace']) or any(a['time'] >= b['time'] for a, b in zip(result['pitch_trace'], result['pitch_trace'][1:])):
-                        raise ValueError('音高结果时间轴无效')
-                    runner.check()
-                    with self.studio.lock:
-                        if self.studio.source_fingerprint(source) != fingerprint:
-                            raise Conflict('录音已变化，请重新分析')
-                        current = self.studio.get('practice_recording', identifier)
-                        current['pitch'] = {**result, 'audio_sha256': fingerprint}
-                        self.studio.put('practice_recording', current)
+                raw = extract_pitch_trace(source, runner)
+                result = PitchResult.model_validate(raw).model_dump()
+                if abs(result['duration'] - recording['duration']) > .01 or any(not 0 <= p['time'] < result['duration'] for p in result['pitch_trace']) or any(a['time'] >= b['time'] for a, b in zip(result['pitch_trace'], result['pitch_trace'][1:])):
+                    raise ValueError('音高结果时间轴无效')
+                runner.check()
+                with self.studio.lock:
+                    if self.studio.source_fingerprint(source) != fingerprint:
+                        raise Conflict('录音已变化，请重新分析')
+                    current = self.studio.get('practice_recording', identifier)
+                    current['pitch'] = {**result, 'audio_sha256': fingerprint}
+                    self.studio.put('practice_recording', current)
                 return self.studio.get('asset', recording['audio_asset_id'])
             return self.studio.submit('练习录音 · 音高分析', action, recording['asset_id'], {'operation': 'practice_pitch', 'recording_id': identifier})

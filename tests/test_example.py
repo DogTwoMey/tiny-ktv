@@ -1,7 +1,6 @@
 import time
 import zipfile
 
-from biliktv.media.example import create_example
 from biliktv.core.studio import Studio
 
 
@@ -19,8 +18,8 @@ def wait(studio, job):
 def test_offline_example_is_independent_editable_playable_and_portable(tmp_path):
     studio = Studio(tmp_path)
     try:
-        first = wait(studio, create_example(studio))
-        second = wait(studio, create_example(studio))
+        first = wait(studio, studio.create_example())
+        second = wait(studio, studio.create_example())
         assert first['asset_id'] != second['asset_id']
         identifier = first['asset_id']
         project = studio.project(identifier)

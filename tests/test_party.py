@@ -191,3 +191,39 @@ def test_guest_render_limits_private_assets_and_safe_task_history(tmp_path, monk
             party.prerender(token, guest, {'asset_id': asset})
     finally:
         studio.close()
+
+
+def test_previous_switch_clear_history_and_update_current(tmp_path):
+    studio = Studio(tmp_path / 'state')
+    try:
+        asset = add_song(studio, tmp_path)
+        party = PartyQueue(studio)
+        e1 = command(party, 'add', entry={'asset_id': asset, 'singer': '1'})['entries'][0]['id']
+        e2 = command(party, 'add', entry={'asset_id': asset, 'singer': '2'})['entries'][1]['id']
+        e3 = command(party, 'add', entry={'asset_id': asset, 'singer': '3'})['entries'][2]['id']
+
+        with pytest.raises(ValueError, match='没有可返回的上一首'):
+            command(party, 'previous')
+
+        command(party, 'start', entry_id=e1)
+        command(party, 'finish', entry_id=e1, advance=True)
+        # Now e1=completed, e2=current, e3=queued
+        updated = command(party, 'update', entry_id=e2, entry={'asset_id': asset, 'singer': '2-edited', 'rate': 1.1})
+        assert updated['entries'][1]['status'] == 'current'
+        assert updated['entries'][1]['singer'] == '2-edited'
+        assert updated['entries'][1]['rate'] == 1.1
+
+        # Go back to e1: e2 returns to queued so it is not lost
+        backed = command(party, 'previous')
+        assert [e['status'] for e in backed['entries']] == ['current', 'queued', 'queued']
+
+        # Switch directly to e3: e1 becomes skipped, e3 becomes current
+        switched = command(party, 'switch', entry_id=e3)
+        assert [e['status'] for e in switched['entries']] == ['skipped', 'queued', 'current']
+
+        # Clear history removes skipped e1, keeps queued e2 and current e3
+        cleared = command(party, 'clear_history')
+        assert [e['id'] for e in cleared['entries']] == [e2, e3]
+        assert [e['status'] for e in cleared['entries']] == ['queued', 'current']
+    finally:
+        studio.close()

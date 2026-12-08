@@ -91,7 +91,7 @@ export function subscribeEvents(onEvent: (topic: string) => void): () => void {
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   const connect = () => {
-    if (closed) return;
+    if (closed || source || (typeof document !== "undefined" && document.hidden)) return;
     const token = readToken();
     const query = token ? `?token=${encodeURIComponent(token)}` : "";
     source = new EventSource(`/api/events${query}`);
@@ -106,15 +106,34 @@ export function subscribeEvents(onEvent: (topic: string) => void): () => void {
     source.onerror = () => {
       source?.close();
       source = null;
-      if (!closed) {
+      if (!closed && !(typeof document !== "undefined" && document.hidden)) {
         retryTimer = setTimeout(connect, 3000);
       }
     };
   };
 
+  // NOTE: Release SSE sockets in hidden tabs so HTTP/1.1 per-origin connection limits never stall media playback.
+  const onVisibilityChange = () => {
+    if (typeof document === "undefined") return;
+    if (document.hidden) {
+      if (retryTimer) clearTimeout(retryTimer);
+      source?.close();
+      source = null;
+    } else {
+      connect();
+      onEvent("state");
+    }
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
   connect();
   return () => {
     closed = true;
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
     if (retryTimer) clearTimeout(retryTimer);
     source?.close();
   };
@@ -142,26 +161,40 @@ export function downloadUrl(assetId: string, format?: "srt" | "lrc" | "ass") {
   return `/api/assets/${encodeURIComponent(assetId)}/${format ? "subtitles" : "download"}?${query}`;
 }
 
-export async function downloadSubtitles(assetId: string, format: "srt" | "lrc" | "ass") {
-  const response = await request(`/assets/${encodeURIComponent(assetId)}/subtitles?format=${format}`);
-  const url = URL.createObjectURL(await response.blob());
+// Upload a raw media or project archive blob using the studio streaming upload header contract.
+export function uploadBinary<T = { id: string; title: string }>(
+  file: Blob,
+  filename: string,
+  kind: "media" | "project" = "media",
+) {
+  return api<T>(kind === "project" ? "/uploads/project" : "/uploads", {
+    method: "POST",
+    headers: {
+      "X-Filename": encodeURIComponent(filename),
+      "Content-Type": "application/octet-stream",
+    },
+    body: file,
+  });
+}
+
+// Trigger a browser file download from an in-memory Blob and release its object URL.
+export function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `lyrics.${format}`;
+  link.download = filename;
   document.body.append(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export async function downloadSubtitles(assetId: string, format: "srt" | "lrc" | "ass") {
+  const response = await request(`/assets/${encodeURIComponent(assetId)}/subtitles?format=${format}`);
+  saveBlob(await response.blob(), `lyrics.${format}`);
+}
+
 export async function downloadSongAnalysis(assetId: string, revision: string) {
   const response = await request(`/assets/${encodeURIComponent(assetId)}/analysis/download?${new URLSearchParams({ revision })}`);
-  const url = URL.createObjectURL(await response.blob());
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = "song-analysis.zip";
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  saveBlob(await response.blob(), "song-analysis.zip");
 }

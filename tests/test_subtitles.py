@@ -8,25 +8,22 @@ from biliktv.lyrics.lyrics_api import (
     load_config,
     post,
     qwen_stream_result,
-    reference_html,
     save_config,
     search_reference,
 )
 from biliktv.lyrics.subtitles import (
     annotate,
     cue_text,
-    export_project,
     font_path,
     layout,
     load_project,
-    notation,
     parse_notation,
     replace_lyrics,
     save_project,
     validate,
     write_ass,
 )
-from biliktv.lyrics.timing import TapTiming
+from biliktv.media.pipeline import export_project
 
 
 def project():
@@ -69,7 +66,7 @@ def replacement_project():
 def test_editable_ruby_exports_current_timeline(tmp_path):
     data = project()
     assert cue_text(data["cues"][0]) == "未来へ"
-    assert parse_notation(notation(data["cues"][0]["tokens"])) == data["cues"][0]["tokens"]
+    assert parse_notation("{未来|あした}へ") == data["cues"][0]["tokens"]
     with pytest.raises(ValueError):
         parse_notation("{未来|}")
     assert any(token["ruby"] for token in annotate("日本語の歌", "ja"))
@@ -111,20 +108,6 @@ def test_overlap_and_control_characters_rejected():
     data["cues"][0]["tokens"][0]["text"] = "bad\nline"
     with pytest.raises(ValueError):
         validate(data)
-
-
-def test_reference_report_escapes_untrusted_text():
-    result = reference_html(
-        {
-            "song": "<script>x</script>",
-            "text": "<img src=x>",
-            "sources": [{"title": "bad", "url": "javascript:alert(1)"}],
-            "grounding": {"searchEntryPoint": {"renderedContent": "<script>bad()</script>"}},
-        }
-    )
-    assert "<script>" not in result
-    assert "javascript:" not in result
-    assert "sandbox=" in result
 
 
 def test_real_ruby_video_export(tmp_path):
@@ -361,16 +344,65 @@ def test_whole_lyrics_retains_insertions_and_handles_removed_cues():
         validate(updated)
 
 
-def test_tap_timing_advances_gaps_and_builds_validated_project():
-    data = replacement_project()
-    data["duration"] = 15.0
-    timing = TapTiming(len(data["cues"]), data["duration"])
-    timing.next(3.0)
-    timing.next(5.0)
-    assert timing.index == 1
-    timing.gap(7.0)
-    timing.next(10.0)
-    timing.next(12.0)
-    assert timing.complete
-    result = timing.apply(data)
-    assert [(c["start"], c["end"]) for c in result["cues"]] == [(3.0, 5.0), (5.0, 7.0), (10.0, 12.0)]
+def test_replace_lyrics_keeps_regular_cue_span_intact_around_harmony_insertions():
+    data = project()
+    data["language"] = "zh"
+    data["duration"] = 40.0
+    data["cues"] = [
+        {"start": 20.35, "end": 24.72, "tokens": [{"text": "进土壤 长成了愿望和新故乡", "ruby": ""}], "reviewed": False, "role": "female"},
+        {"start": 25.42, "end": 26.93, "tokens": [{"text": "我的朋友", "ruby": ""}], "reviewed": False, "role": "female"},
+    ]
+    data["reference"] = {"text": "进土壤 长成了愿望和新故乡\n(Bora sana, Bora sana)\n我的朋友", "sources": [], "status": "lyrics_found"}
+    updated, _ = replace_lyrics(data, data["reference"]["text"])
+    validate(updated)
+    assert (updated["cues"][0]["start"], updated["cues"][0]["end"]) == (20.35, 24.72)
+    assert (updated["cues"][1]["start"], updated["cues"][1]["end"]) == (24.72, 25.42)
+    assert updated["cues"][1]["alignment"]["estimated"] is True
+    assert (updated["cues"][2]["start"], updated["cues"][2]["end"]) == (25.42, 26.93)
+
+
+def test_independent_harmony_lane_validation_and_centered_ass_export(tmp_path):
+    from biliktv.lyrics.subtitles import layout, write_ass
+
+    data = project()
+    data["language"] = "zh"
+    data["duration"] = 40.0
+    data["subtitle_style"] = {
+        "mode": "static",
+        "layout": "ktv",
+        "font_size": 48,
+        "color": "#FFD54F",
+        "bottom": 110,
+        "next_line": True,
+        "countdown": False,
+        "show_chords": False,
+        "font_family": "",
+    }
+    data["cues"] = [
+        {"start": 20.46, "end": 24.72, "tokens": [{"text": "进土壤 长成了愿望和新故乡", "ruby": ""}], "reviewed": True, "role": "female"},
+        {"start": 22.72, "end": 24.92, "tokens": [{"text": "(Bora sana, Bora sana)", "ruby": ""}], "reviewed": True},
+        {"start": 24.96, "end": 26.56, "tokens": [{"text": "我的朋友", "ruby": ""}], "reviewed": True, "role": "female"},
+    ]
+    validate(data)
+
+    # Overlapping two harmony cues on the centered harmony lane must fail validation.
+    colliding = copy.deepcopy(data)
+    colliding["cues"].insert(2, {"start": 24.0, "end": 24.9, "tokens": [{"text": "(Echo)", "ruby": ""}], "reviewed": False})
+    with pytest.raises(ValueError, match="重叠"):
+        validate(colliding)
+
+    # Harmony layout stays centered even in KTV split mode.
+    _, _, harm_groups = layout(data["cues"][1], width=1280, height=720, language="zh", style={**data["subtitle_style"], "_side": "right"})
+    center_x = (harm_groups[0][1] + harm_groups[-1][1]) / 2
+    assert 620 <= center_x <= 660
+
+    ass_file = tmp_path / "harmony_centered.ass"
+    write_ass(data, ass_file)
+    ass_content = ass_file.read_text(encoding="utf-8-sig")
+    assert "\\an8\\pos(640," in ass_content
+    assert "和声" in ass_content
+    assert "&HFFD2DF&" in ass_content
+    # Harmony line also pre-appears 2 seconds in advance (20.72 -> 22.72) with fade-in preview styling.
+    assert "0:00:20.72,0:00:22.72" in ass_content
+    assert "\\fad(220,0)" in ass_content
+

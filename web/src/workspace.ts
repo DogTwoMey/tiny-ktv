@@ -1,13 +1,11 @@
-import type { Project } from "./types";
+import type { Project, StudioPage, StudioTab, WorkspaceTask } from "./types";
+
+export type { StudioPage, StudioTab, WorkspaceTask };
 
 export interface EditActions {
   save: () => Promise<unknown>;
   discard: () => void;
 }
-
-export type StudioPage = "library" | "studio" | "stage" | "settings";
-export type StudioTab = "mix" | "lyrics" | "practice" | "export";
-export type WorkspaceTask = "import" | "align" | "lyrics-review" | "harmony-review" | "output";
 
 export interface WorkspaceRoute {
   page: StudioPage;
@@ -16,7 +14,7 @@ export interface WorkspaceRoute {
   task?: WorkspaceTask;
 }
 
-export interface LibraryView {
+export interface LibraryFilterState {
   query: string;
   filter: string;
   anchor?: string;
@@ -31,7 +29,6 @@ export interface SongContext {
   rate?: number;
   model?: string;
   openedAt?: number;
-  practiceSubTab?: "drill" | "harmony";
   practice?: {
     a: number | null;
     b: number | null;
@@ -87,7 +84,7 @@ const VALID_FILTERS = new Set(["all", "stems", "todo", "exports"]);
 const VALID_TASKS = new Set<WorkspaceTask>(["import", "align", "lyrics-review", "harmony-review", "output"]);
 const SAFE_ID_RE = /^[\w-]+$/;
 
-export function libraryView(value: Partial<LibraryView> | undefined): LibraryView {
+export function libraryView(value: Partial<LibraryFilterState> | undefined): LibraryFilterState {
   const filter = value?.filter && VALID_FILTERS.has(value.filter) ? value.filter : "all";
   return {
     query: value?.query || "",
@@ -121,9 +118,13 @@ export function rememberSong(assetId: string, update: Partial<SongContext>, flus
   }
 }
 
-export function nextReviewIndex(items: readonly { reviewed?: boolean }[], selected: number) {
-  const next = items.findIndex((item, index) => index > selected && !item.reviewed);
-  return next >= 0 ? next : items.findIndex((item) => !item.reviewed);
+export function nextReviewIndex<T extends { reviewed?: boolean }>(
+  items: readonly T[],
+  selected: number,
+  needsReview: (item: T, index: number) => boolean = (item) => !item.reviewed,
+) {
+  const next = items.findIndex((item, index) => index > selected && needsReview(item, index));
+  return next >= 0 ? next : items.findIndex((item, index) => needsReview(item, index));
 }
 
 export function projectEdits(project: Project): Partial<Project> {
@@ -143,14 +144,14 @@ export function projectEdits(project: Project): Partial<Project> {
   };
 }
 
-// Parse URL hash / history state, mapping legacy page names onto the unified 3+1 layout.
+// Parse URL hash / history state, mapping legacy page and tab names onto the 3-tab Studio layout.
 export function parseRoute(value: unknown): WorkspaceRoute | undefined {
   if (!value || typeof value !== "object") return undefined;
   const raw = value as Record<string, string | undefined>;
   let page = raw.page;
-  let tab = raw.tab as StudioTab | undefined;
+  let rawTab = raw.tab;
   const assetId = raw.assetId;
-  const task = raw.task as WorkspaceTask | undefined;
+  let task = raw.task as WorkspaceTask | undefined;
 
   if (assetId !== undefined && (!assetId || !SAFE_ID_RE.test(assetId))) return undefined;
   if (task !== undefined && !VALID_TASKS.has(task)) return undefined;
@@ -158,19 +159,33 @@ export function parseRoute(value: unknown): WorkspaceRoute | undefined {
   if (page === "create") page = "library";
   if (page === "harmony") {
     page = assetId ? "studio" : "library";
-    if (assetId) tab = "practice";
+    if (assetId) rawTab = "harmony";
   }
   if (page === "library" && assetId) {
     page = "studio";
   }
   if (!page || !["library", "studio", "stage", "settings"].includes(page)) return undefined;
   if (page === "studio" && !assetId) page = "library";
-  if (tab && !["mix", "lyrics", "practice", "export"].includes(tab)) tab = "lyrics";
+
+  if (rawTab === "practice") {
+    rawTab = task === "harmony-review" ? "harmony" : "mix";
+  } else if (rawTab === "export") {
+    rawTab = "mix";
+    task = task || "output";
+  }
+  const tab: StudioTab =
+    rawTab && ["mix", "lyrics", "harmony"].includes(rawTab)
+      ? (rawTab as StudioTab)
+      : task === "harmony-review"
+        ? "harmony"
+        : task === "output"
+          ? "mix"
+          : "lyrics";
 
   return {
     page: page as StudioPage,
     ...(assetId ? { assetId } : {}),
-    ...(page === "studio" ? { tab: tab || "lyrics" } : {}),
+    ...(page === "studio" ? { tab } : {}),
     ...(task ? { task } : {}),
   };
 }

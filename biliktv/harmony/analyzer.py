@@ -10,6 +10,7 @@ import soundfile as sf
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..core.config import Runner
+from .harmony_structure import KRUMHANSL_MAJOR, KRUMHANSL_MINOR, derive_correction
 
 SAMPLE_RATE, FRAME_SIZE = 22050, 8192
 MAX_DURATION, MAX_SEGMENTS, MAX_CHROMA = 7200, 10000, 10000
@@ -257,7 +258,6 @@ def validate_analysis(value, duration=None):
     """Return a validated copy for stored analyses and explicit user corrections."""
     result = HarmonyAnalysis.model_validate(value).model_dump()
     if result['structure_correction']:
-        from .corrections import derive_correction
         result['structure_correction'] = StructureCorrection.model_validate(derive_correction(result, result['structure_correction'])).model_dump()
     if duration is not None:
         if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
@@ -424,8 +424,7 @@ def _key(features, choices, names):
         return None
     profile = features[valid].mean(axis=0)
     # Krumhansl pitch-class profiles describe relative tonal salience, not probability.
-    templates = {"major": [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
-                 "minor": [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]}
+    templates = {"major": KRUMHANSL_MAJOR, "minor": KRUMHANSL_MINOR}
     matches = []
     for root in range(12):
         for mode, weights in templates.items():

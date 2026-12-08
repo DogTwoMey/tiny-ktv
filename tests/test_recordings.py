@@ -53,6 +53,6 @@ def test_recording_upload_offset_and_source_changes_preserve_original_media(tmp_
         assert client.put(f'/api/practice-recordings/{record["id"]}', json={'offset': 5.}).status_code == 400
         audio = client.get(f'/api/assets/{record["audio_asset_id"]}/audio')
         assert audio.status_code == 200
-        source_path, _ = studio.harmony_source(studio.get('asset', asset['id']), studio.project(asset['id']), 'source')
+        source_path, _ = studio.harmony_service.resolve_source(studio.get('asset', asset['id']), studio.project(asset['id']), 'source')
         sf.write(source_path, np.ones(32000) * .01, 16000)
         assert client.get(endpoint).json()[0]['source_changed']

@@ -1,4 +1,9 @@
+import copy
+import math
 import numpy as np
+
+KRUMHANSL_MAJOR = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
+KRUMHANSL_MINOR = (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
 
 
 # region Musical structure
@@ -56,8 +61,8 @@ def interval_mean(frames, hop, start, end):
 
 
 def estimate_keys(bars, melody, melody_hop, backing, backing_hop, cadences=None):
-    major = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
-    minor = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+    major = np.array(KRUMHANSL_MAJOR)
+    minor = np.array(KRUMHANSL_MINOR)
     profiles = np.array([np.roll(profile, root) for profile in (major, minor) for root in range(12)])
     profiles -= profiles.mean(axis=1, keepdims=True)
     profiles /= np.linalg.norm(profiles, axis=1, keepdims=True)
@@ -214,4 +219,63 @@ def decode_beats(log_scores, hop, edges, bars, candidates):
     posterior = np.exp(emissions - emissions.max(axis=1, keepdims=True))
     posterior /= posterior.sum(axis=1, keepdims=True)
     return path, posterior
+# endregion
+
+
+# region Structure corrections
+# Recompute bar boundaries and local key overrides for user-adjusted beats and meter sections.
+def derive_correction(analysis, correction):
+    structure = analysis.get("structure")
+    if not structure:
+        raise ValueError("节拍校正需要已有结构化分析")
+    duration = analysis["duration"]
+    edges = correction["beats"]
+    if (
+        len(edges) < 2
+        or edges[0] != 0
+        or abs(edges[-1] - duration) > 1e-6
+        or any(not math.isfinite(a) or not 0 <= a < b <= duration for a, b in zip(edges, edges[1:]))
+    ):
+        raise ValueError("校正拍点须严格递增，从零覆盖到歌曲末尾")
+    edge_set = set(edges)
+    sections = correction["meter_sections"]
+    if (
+        any(s["start"] not in edge_set or s["start"] >= duration for s in sections)
+        or any(a["start"] >= b["start"] for a, b in zip(sections, sections[1:]))
+    ):
+        raise ValueError("首拍与拍号变化须位于不同的歌曲拍点")
+    bars = make_bars(edges, [b["start"] for b in structure["bars"]], sections)
+    boundaries = {bar["start"] for bar in bars} | {duration}
+    previous = 0.0
+    for interval in correction["local_keys"]:
+        if (
+            not previous <= interval["start"] < interval["end"] <= duration
+            or interval["start"] not in boundaries
+            or interval["end"] not in boundaries
+        ):
+            raise ValueError("局部调性须有序、无重叠并覆盖完整小节")
+        previous = interval["end"]
+    for bar in bars:
+        original = next((b for b in structure["bars"] if b["start"] <= bar["start"] < b["end"]), None)
+        bar["key"] = copy.deepcopy(original["key"]) if original else None
+        override = next((k for k in correction["local_keys"] if k["start"] <= bar["start"] < k["end"]), None)
+        if override:
+            bar["key"] = {**override["key"], "confidence": 1.0, "reviewed": True}
+    return {**correction, "bars": bars}
+
+
+# Return the active beat/bar structure, preferring confirmed manual corrections when present.
+def effective_structure(analysis, require_confirmed: bool = False):
+    correction = analysis.get("structure_correction")
+    if correction:
+        if require_confirmed and not correction["confirmed"]:
+            raise ValueError("节拍校正尚未确认应用，请先在和声页复核并保存")
+        return {
+            **analysis["structure"],
+            "beats": correction["beats"],
+            "bars": correction["bars"],
+            "meter_sections": correction["meter_sections"],
+            "manual": True,
+        }
+    return analysis.get("structure")
 # endregion

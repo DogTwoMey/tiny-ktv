@@ -13,7 +13,7 @@ it("groups outputs by project ID and keeps same-title projects separate", () => 
   const job: Job = { id: "job", title: "Song", project_id: "one", asset_id: "output", operation: "export", created_at: 1, status: "running", stage: "" };
   expect(activeEditorJob([job], "one")).toBe(job);
   expect(activeEditorJob([job], "two")).toBeUndefined();
-  expect(jobDestination(job, assets)?.route).toEqual({ page: "studio", assetId: "one", tab: "export" });
+  expect(jobDestination(job, assets)?.route).toEqual({ page: "studio", assetId: "one", tab: "mix", task: "output" });
   expect(processingJobs([job, { ...job, id: "done", status: "completed" }, { ...job, id: "failed", status: "failed" }])).toEqual([job]);
 });
 

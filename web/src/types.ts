@@ -1,5 +1,16 @@
 import type { SingingQueue } from "./party";
-import type { WorkspaceTask } from "./workspace";
+
+// #region Workspace & Playback Primitives
+export type StudioPage = "library" | "studio" | "stage" | "settings";
+export type StudioTab = "mix" | "lyrics" | "harmony";
+export type WorkspaceTask = "import" | "align" | "lyrics-review" | "harmony-review" | "output";
+
+export interface PlaybackClock {
+  time: number;
+  playing: boolean;
+  rate: number;
+}
+// #endregion
 
 // #region Lyrics & Timeline
 export interface Word {
@@ -22,15 +33,6 @@ export interface CueAlignment {
   word_detail?: string;
 }
 
-export interface KanaCheckReport {
-  signature: string;
-  confirmed_signature?: string;
-  expected: string;
-  heard: string;
-  status: "match" | "difference" | "empty" | "unsupported" | "long" | "unreliable";
-  similarity?: number;
-}
-
 export interface Cue {
   start: number;
   end: number;
@@ -44,7 +46,6 @@ export interface Cue {
   singer_score?: number;
   word_timing_source?: "manual" | "aligned";
   alignment?: CueAlignment;
-  kana_check?: KanaCheckReport;
   overlap_state?: string;
   reviewed: boolean;
 }
@@ -83,6 +84,20 @@ export interface MixSettings {
   markers: MixMarker[];
   click: boolean;
 }
+
+export const DEFAULT_MIX_SETTINGS: MixSettings = {
+  key: 0,
+  tempo: 1,
+  gains: { processed: 0 },
+  sample_rate: 48000,
+  quality: "rubberband",
+  bpm: null,
+  beats_per_bar: 4,
+  beat_offset: 0,
+  markers: [],
+  click: false,
+  click_source: "fixed",
+};
 
 export interface PracticeBookmark {
   id: string;
@@ -184,8 +199,23 @@ export interface Project {
 }
 // #endregion
 
-// #region Studio State & Capabilities
+// #region Studio State & Media Source Providers
 export type LanguageCode = "auto" | "zh" | "ja" | "en" | "ko" | "fr" | "es" | "de" | "ru" | "it" | "pt" | "th";
+
+export const LANGUAGE_OPTIONS: readonly [LanguageCode, string][] = [
+  ["auto", "自动识别语言"],
+  ["zh", "中文"],
+  ["ja", "日语"],
+  ["en", "英语"],
+  ["ko", "韩语"],
+  ["fr", "法语"],
+  ["es", "西班牙语"],
+  ["de", "德语"],
+  ["ru", "俄语"],
+  ["it", "意大利语"],
+  ["pt", "葡萄牙语"],
+  ["th", "泰语"],
+];
 
 export interface Settings {
   theme: "dark" | "light" | "system";
@@ -235,8 +265,24 @@ export interface Asset {
   production?: { format?: string; mix?: Partial<MixSettings> };
 }
 
+export interface SourceProviderInfo {
+  id: string;
+  name: string;
+  platform?: string;
+  available: boolean;
+  placeholder?: string;
+  unavailable_reason?: string | null;
+  auth?: {
+    kind: "qr" | "none";
+    title?: string;
+    description?: string;
+    qr_prompt?: string;
+  };
+}
+
 export interface StudioCapabilities {
-  bilibili: boolean;
+  sources?: SourceProviderInfo[];
+  bilibili?: boolean;
   dlna: boolean;
   lan?: boolean;
   online_lyrics?: boolean;
@@ -244,11 +290,18 @@ export interface StudioCapabilities {
     separation?: boolean;
     transcription?: boolean;
     alignment?: boolean;
-    kana?: boolean;
   };
   output?: boolean;
   production?: boolean;
   packaged?: boolean;
+}
+
+// Check whether any remote media source provider is currently available.
+export function hasAvailableSource(capabilities?: StudioCapabilities): boolean {
+  if (capabilities?.sources?.length) {
+    return capabilities.sources.some((provider) => provider.available);
+  }
+  return Boolean(capabilities?.bilibili);
 }
 
 export interface StudioState {
@@ -265,6 +318,7 @@ export interface Resolved {
   song?: string;
   artist?: string;
   provider: string;
+  provider_name?: string;
   selected_page?: number;
   pages: { page: number; part: string }[];
 }

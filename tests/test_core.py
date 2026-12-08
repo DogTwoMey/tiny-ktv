@@ -2,7 +2,7 @@ import json
 import subprocess
 from pathlib import Path
 import pytest
-from biliktv.media.links import parse_share
+from biliktv.media.downkyi import Bridge, parse_share
 from biliktv.media.pipeline import pitch_filter, safe_name, render
 from biliktv.core.config import Runner, Cancelled, ffmpeg_path
 
@@ -72,7 +72,7 @@ def test_real_video_copy_and_duration(tmp_path, key):
 
 
 def test_bridge_protocol_and_no_account_files(tmp_path, monkeypatch):
-    from biliktv.core.config import ROOT, Bridge
+    from biliktv.core.config import ROOT
     if not (ROOT / '.build/BiliKtv.Bridge.exe').exists():
         pytest.skip('Build bridge first')
     bridge = Bridge()

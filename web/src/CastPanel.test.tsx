@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import CastPanel from "./CastPanel";
+import CastPanel from "./features/room/CastPanel";
 import type { Asset } from "./types";
 
 const project: Asset = { id: "project", title: "Song", kind: "project", created_at: 1 };

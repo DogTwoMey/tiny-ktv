@@ -15,29 +15,38 @@ import {
   TextField,
 } from "@mui/material";
 import {
+  Forward5Rounded,
   FullscreenRounded,
   PauseRounded,
   PlayArrowRounded,
+  Replay5Rounded,
   ReplayRounded,
   VolumeUpRounded,
 } from "@mui/icons-material";
 import { api, mediaUrl, trackAudioUrl } from "./api";
-import { formatTime, singerTimelineColor } from "./lyrics";
+import { HARMONY_TIMELINE_COLOR, cueText, formatTime, isHarmonyCue, singerTimelineColor } from "./lyrics";
 import LyricOverlay from "./LyricOverlay";
-import OutputControls from "./OutputControls";
+import { createPitchBus, type PitchBus } from "./pitchAudio";
 import TrackMixer, { type TrackRow } from "./TrackMixer";
 import Waveform from "./Waveform";
-import type { PlaybackClock } from "./output";
-import type { Asset, PracticeBookmark, Project, Settings } from "./types";
-import { applyTrackPreset, trackPresets, effectiveTrackVolumes, exportSingerMix, exportTrackGains, singerTracksForProject, syncTrackAudio, type TrackMixState } from "./trackAudio";
-
+import type { Asset, PlaybackClock, PracticeBookmark, Project, Settings } from "./types";
+import {
+  applyTrackPreset,
+  effectiveTrackVolumes,
+  exportSingerMix,
+  exportTrackGains,
+  practiceDelay,
+  singerTracksForProject,
+  syncTrackAudio,
+  trackPresets,
+  type TrackMixState,
+} from "./trackAudio";
 import { rememberSong, songContext } from "./workspace";
-import { practiceDelay } from "./practiceTiming";
 
 interface Stem { id: string; label: string; available: boolean }
 interface TrackCatalog { key: string; stems: Stem[]; peaks: Record<string, number[]> }
-const trackOrder = ["source", "instrumental", "male", "female", "vocals", "processed", "harmony", "drums", "bass", "guitar", "keys", "other"];
-const trackColors: Record<string, string> = { source: "#607d8b", instrumental: "#4e9c83", male: "#78c8ff", female: "#ff91c3", vocals: "#c9a1ff", processed: "#d8a25e" };
+const trackOrder = ["source", "instrumental", "male", "female", "harmony", "vocals", "processed", "drums", "bass", "guitar", "keys", "other"];
+const trackColors: Record<string, string> = { source: "#607d8b", instrumental: "#4e9c83", male: "#78c8ff", female: "#ff91c3", harmony: "#b39ddb", vocals: "#c9a1ff", processed: "#d8a25e" };
 const auditionTracks: TrackMixState[] = [{ id: "source", gain: 1, muted: false, solo: false }];
 
 interface Props {
@@ -56,24 +65,25 @@ interface Props {
   mixResetKey?: number;
   initialTime?: number;
   initialRate?: number;
-  mixRecipe?: { gains: Record<string, number>; singer_gains?: Record<string, number>; singer_solo?: string[] };
+  mixRecipe?: { key?: number; tempo?: number; gains: Record<string, number>; singer_gains?: Record<string, number>; singer_solo?: string[] };
   onTrackMixChange?: (gains: Record<string, number>, singerGains: Record<string, number>, singerSolo: string[]) => void;
+  onRateChange?: (rate: number) => void;
   onSavePractice?: (bookmarks: PracticeBookmark[]) => void;
   practiceSaving?: boolean;
-  outputControls?: boolean;
   onPreparePreset?: (ids: string[], label: string) => void;
-  onApplyTrackMix?: (gains: Record<string, number>, singerGains: Record<string, number>, singerSolo: string[]) => void;
+  initialStems?: Stem[];
 }
 
-// Resolve the familiar playback keys while leaving focused controls to the browser.
-export function playbackShortcut(event: KeyboardEvent): -5 | 5 | "toggle" | null {
-  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing)
+// Resolve the familiar playback keys while leaving focused text/form controls to the browser.
+export function playbackShortcut(event: KeyboardEvent): -5 | -1 | 1 | 5 | "toggle" | null {
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.isComposing)
     return null;
   const target = event.target as Element | null;
-  if (target?.closest?.('input, textarea, select, button, a, summary, [contenteditable], [role="slider"], [role="dialog"], [role="listbox"], [role="menu"]'))
+  if (target?.closest?.('input, textarea, select, button:not([data-playback-passthrough]), a, summary, [contenteditable], [role="slider"], [role="dialog"], [role="listbox"], [role="menu"]'))
     return null;
-  if (event.key === "ArrowLeft") return -5;
-  if (event.key === "ArrowRight") return 5;
+  if (event.key === "ArrowLeft") return event.shiftKey ? -1 : -5;
+  if (event.key === "ArrowRight") return event.shiftKey ? 1 : 5;
+  if (event.shiftKey) return null;
   if ((event.key === " " || event.key === "Spacebar") && !event.repeat) return "toggle";
   return null;
 }
@@ -101,23 +111,52 @@ export default function Player({
   suspended,
   keyboardEnabled = true,
   mixResetKey = 0,
-  onApplyTrackMix,
-  initialTime, initialRate, mixRecipe, onTrackMixChange, onSavePractice, practiceSaving,
-  outputControls = true, onPreparePreset,
+  initialTime,
+  initialRate,
+  mixRecipe,
+  onTrackMixChange,
+  onRateChange,
+  onSavePractice,
+  practiceSaving,
+  onPreparePreset,
+  initialStems,
 }: Props) {
   const video = useRef<HTMLVideoElement>(null);
   const restoreTime = useRef(initialTime ?? songContext(asset.id).time);
-  const mixAudio = useRef<AudioContext | null>(null);
-  const gainNodes = useRef(new Map<HTMLAudioElement, GainNode>());
-  const prepareMixAudio = () => {
-    if (!mixRecipe) return;
-    const context = mixAudio.current ?? new AudioContext(); mixAudio.current = context;
-    for (const audio of Object.values(trackElements.current)) {
-      if (!audio || gainNodes.current.has(audio)) continue;
-      const source = context.createMediaElementSource(audio), gain = context.createGain();
-      source.connect(gain).connect(context.destination); gainNodes.current.set(audio, gain);
+  const pitchBus = useRef<PitchBus | null>(null);
+  const gainNodes = useRef(new Map<HTMLMediaElement, GainNode>());
+  const effectiveKey = asset.kind === "project" ? (mixRecipe?.key ?? project?.mix_settings?.key ?? project?.key ?? 0) : 0;
+  const connectElement = (media: HTMLMediaElement | null, bus: PitchBus) => {
+    if (!media || gainNodes.current.has(media)) return;
+    try {
+      const source = bus.context.createMediaElementSource(media);
+      const gain = bus.context.createGain();
+      source.connect(gain).connect(bus.input);
+      gainNodes.current.set(media, gain);
+    } catch {
+      /* Element already captured or unsupported in test environment. */
     }
-    void context.resume().catch(() => setError("请再次点击播放，允许混音试听。"));
+  };
+  const prepareMixAudio = (allowCreate = true) => {
+    if (!mixRecipe && effectiveKey === 0 && !pitchBus.current) return;
+    let bus = pitchBus.current;
+    if (!bus) {
+      if (!allowCreate) return;
+      bus = createPitchBus(effectiveKey);
+      pitchBus.current = bus;
+    }
+    if (!bus) return;
+    bus.setSemitones(effectiveKey);
+    for (const audio of Object.values(trackElements.current)) {
+      connectElement(audio, bus);
+    }
+    if (effectiveKey !== 0) {
+      connectElement(video.current, bus);
+      connectElement(audition.current, bus);
+    }
+    if (allowCreate) {
+      void bus.resume().catch(() => setError("请再次点击播放，允许混音试听。"));
+    }
   };
   const gainWriter = (audio: HTMLAudioElement, gain: number) => {
     const node = gainNodes.current.get(audio);
@@ -129,7 +168,15 @@ export default function Player({
   const [time, setTime] = useState(restoreTime.current);
   const [duration, setDuration] = useState(project?.duration || 0);
   const [volume, setVolume] = useState(0.8);
-  const [rate, setRate] = useState(initialRate ?? songContext(asset.id).rate ?? 1);
+  const [rate, setRate] = useState(
+    initialRate ?? mixRecipe?.tempo ?? songContext(asset.id).rate ?? project?.mix_settings?.tempo ?? 1,
+  );
+  useEffect(() => {
+    if (mixRecipe?.tempo !== undefined && Number.isFinite(mixRecipe.tempo)) {
+      setRate(mixRecipe.tempo);
+      rememberSong(asset.id, { rate: mixRecipe.tempo }, true);
+    }
+  }, [mixRecipe?.tempo]);
   useEffect(() => { onClock?.({ time, playing, rate }); }, [time, playing, rate]);
   const [error, setError] = useState("");
   const [original, setOriginal] = useState(false);
@@ -224,38 +271,98 @@ export default function Player({
     if (!media) return;
     if (!Number.isFinite(media.duration)) { restoreTime.current = position; return; }
     const next = seekPlayback(media, audition.current, position - media.currentTime);
-    if (mixerReady) syncTrackAudio(media, trackElements.current, tracks, volume, { forceSeek: true, ...(mixRecipe ? { setVolume: gainWriter } : {}) });
+    if (mixerReady) syncTrackAudio(media, trackElements.current, tracks, volume, { forceSeek: true, ...(mixRecipe || pitchBus.current ? { setVolume: gainWriter } : {}) });
     setTime(next);
     onTime?.(next);
   };
-  useEffect(() => { if (suspended) { stopPractice(); video.current?.pause(); } }, [suspended, mediaKey]);
-  useEffect(() => () => { practiceToken.current++; clearTimeout(practiceTimer.current); void practiceAudio.current?.close(); void mixAudio.current?.close(); rememberSong(asset.id, clock.current, true); }, [asset.id]);
+  useEffect(() => {
+    if (!suspended) return;
+    stopPractice();
+    const media = video.current;
+    if (media) {
+      if (Number.isFinite(media.currentTime) && media.currentTime > 0) {
+        restoreTime.current = media.currentTime;
+      }
+      media.pause();
+      // NOTE: Release HTTP/1.1 media sockets while hidden so active players never stall.
+      media.removeAttribute("src");
+      media.load();
+    }
+    for (const audio of Object.values(trackElements.current)) {
+      if (!audio) continue;
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    setPlaying(false);
+  }, [suspended, mediaKey]);
+  useEffect(() => () => { practiceToken.current++; clearTimeout(practiceTimer.current); void practiceAudio.current?.close(); void pitchBus.current?.close(); pitchBus.current = null; rememberSong(asset.id, clock.current, true); }, [asset.id]);
 
   useEffect(() => {
-    if (!project || asset.kind !== "project") return;
+    pitchBus.current?.setSemitones(effectiveKey);
+    if (playing && (mixRecipe || effectiveKey !== 0)) {
+      prepareMixAudio(true);
+    }
+  }, [effectiveKey, playing]);
+
+  useEffect(() => {
+    if (suspended || !project || asset.kind !== "project") return;
     let active = true;
-    void api<{ stems: Stem[] }>(`/assets/${asset.id}/production`).then(result => {
+    const applyStemList = (rawStems: Stem[]) => {
       if (!active) return;
-      const sorted = [...result.stems].sort((a, b) => trackOrder.indexOf(a.id) - trackOrder.indexOf(b.id));
-      const available = sorted.filter(stem => stem.available);
-      const selected = available.find(stem => stem.id === "instrumental") || available.find(stem => stem.id === "source") || available.find(stem => stem.id === "processed") || available[0];
+      const sorted = [...rawStems].sort((a, b) => trackOrder.indexOf(a.id) - trackOrder.indexOf(b.id));
+      const available = sorted.filter((stem) => stem.available);
+      const selected =
+        available.find((stem) => stem.id === "instrumental") ||
+        available.find((stem) => stem.id === "source") ||
+        available.find((stem) => stem.id === "processed") ||
+        available[0];
       setOriginal(false);
       setCatalog({ key: trackKey, stems: sorted, peaks: {} });
       const recipe = project.mix_settings;
-      setTrackSelection({ key: trackKey, tracks: [
-        ...sorted.map(stem => ({ id: stem.id, gain: recipe?.gains?.[stem.id] !== undefined ? Math.min(1, 10 ** (recipe.gains[stem.id] / 20)) : 1,
-          muted: !stem.available || (recipe?.gains ? recipe.gains[stem.id] === undefined : stem.id !== selected?.id), solo: false })),
-        ...singerTracksForProject(project).map(singer => ({ ...singer, gain: recipe?.singer_gains?.[singer.singerId!] ?? 1,
-          solo: !!recipe?.singer_solo?.includes(singer.singerId!) })),
-      ] });
+      setTrackSelection({
+        key: trackKey,
+        tracks: [
+          ...sorted.map((stem) => ({
+            id: stem.id,
+            gain: recipe?.gains?.[stem.id] !== undefined ? Math.min(1, 10 ** (recipe.gains[stem.id] / 20)) : 1,
+            muted: !stem.available || (recipe?.gains ? recipe.gains[stem.id] === undefined : stem.id !== selected?.id),
+            solo: false,
+          })),
+          ...singerTracksForProject(project).map((singer) => ({
+            ...singer,
+            gain: recipe?.singer_gains?.[singer.singerId!] ?? 1,
+            solo: !!recipe?.singer_solo?.includes(singer.singerId!),
+          })),
+        ],
+      });
       for (const stem of available) {
-        void api<{ peaks: number[] }>(`/assets/${asset.id}/tracks/${stem.id}/waveform?bins=800`).then(wave => {
-          if (active) setCatalog(previous => previous?.key === trackKey ? { ...previous, peaks: { ...previous.peaks, [stem.id]: wave.peaks } } : previous);
-        }).catch(() => {});
+        void api<{ peaks: number[] }>(`/assets/${asset.id}/tracks/${stem.id}/waveform?bins=800`)
+          .then((wave) => {
+            if (active) {
+              setCatalog((previous) =>
+                previous?.key === trackKey ? { ...previous, peaks: { ...previous.peaks, [stem.id]: wave.peaks } } : previous,
+              );
+            }
+          })
+          .catch(() => {});
       }
-    }).catch(() => { if (active) setCatalog({ key: trackKey, stems: [], peaks: {} }); });
-    return () => { active = false; };
-  }, [trackKey, !!project, mixResetKey]);
+    };
+    if (initialStems) {
+      applyStemList(initialStems);
+      return () => {
+        active = false;
+      };
+    }
+    void api<{ stems: Stem[] }>(`/assets/${asset.id}/production`)
+      .then((result) => applyStemList(result.stems))
+      .catch(() => {
+        if (active) setCatalog({ key: trackKey, stems: [], peaks: {} });
+      });
+    return () => {
+      active = false;
+    };
+  }, [trackKey, !!project, mixResetKey, suspended]);
 
   useEffect(() => {
     setTime(restoreTime.current);
@@ -277,14 +384,27 @@ export default function Player({
     const media = video.current;
     const audio = audition.current;
     if (!media) return;
-    media.volume = volume;
     media.playbackRate = rate;
-    media.muted = original || mixerReady;
-    if (audio) {
-      audio.volume = volume;
-      audio.playbackRate = rate;
+    const videoNode = gainNodes.current.get(media);
+    if (videoNode) {
+      media.muted = false;
+      media.volume = 1;
+      videoNode.gain.value = original || mixerReady ? 0 : volume;
+    } else {
+      media.volume = volume;
+      media.muted = original || mixerReady;
     }
-  }, [volume, rate, original, mixerReady, mediaKey]);
+    if (audio) {
+      audio.playbackRate = rate;
+      const auditionNode = gainNodes.current.get(audio);
+      if (auditionNode) {
+        audio.volume = 1;
+        auditionNode.gain.value = !mixerReady && original ? volume : 0;
+      } else {
+        audio.volume = volume;
+      }
+    }
+  }, [volume, rate, original, mixerReady, mediaKey, effectiveKey, playing]);
 
   useEffect(() => {
     const media = video.current;
@@ -302,9 +422,10 @@ export default function Player({
         onTime(media.currentTime);
       }
       if (mixerReady) syncTrackAudio(media, trackElements.current, tracks, volume,
-        { ...(mixRecipe ? { setVolume: gainWriter } : {}), onError: id => setError(`${stems.find(stem => stem.id === id)?.label || id}音轨未能开始播放；请暂停后重播或重新启用该轨。`) });
+        { ...(mixRecipe || pitchBus.current ? { setVolume: gainWriter } : {}), onError: id => setError(`${stems.find(stem => stem.id === id)?.label || id}音轨未能开始播放；请暂停后重播或重新启用该轨。`) });
       const audio = audition.current;
-      if (original && audio) syncTrackAudio(media, { source: audio }, auditionTracks, volume);
+      if (original && audio) syncTrackAudio(media, { source: audio }, auditionTracks, volume,
+        gainNodes.current.has(audio) ? { setVolume: gainWriter } : {});
       frame = requestAnimationFrame(tick);
     };
     if (playing) frame = requestAnimationFrame(tick);
@@ -312,9 +433,18 @@ export default function Player({
   }, [playing, original, onTime, loopA, loopB, mediaKey, mixerReady, tracks, volume]);
 
   useEffect(() => {
-    if (mixerReady && video.current) syncTrackAudio(video.current, trackElements.current, tracks, volume,
-      { ...(mixRecipe ? { setVolume: gainWriter } : {}), onError: id => setError(`${stems.find(stem => stem.id === id)?.label || id}音轨未能开始播放；请暂停后重播或重新启用该轨。`) });
-  }, [mixerReady, tracks, volume, rate, playing]);
+    if (pitchBus.current) prepareMixAudio(false);
+    for (const [id, audio] of Object.entries(trackElements.current)) {
+      if (!audio) continue;
+      if ((suspended || (audible[id] || 0) <= 0) && audio.hasAttribute("src")) {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+      }
+    }
+    if (!suspended && mixerReady && video.current) syncTrackAudio(video.current, trackElements.current, tracks, volume,
+      { ...(mixRecipe || pitchBus.current ? { setVolume: gainWriter } : {}), onError: id => setError(`${stems.find(stem => stem.id === id)?.label || id}音轨未能开始播放；请暂停后重播或重新启用该轨。`) });
+  }, [suspended, mixerReady, tracks, volume, rate, playing]);
 
   useEffect(() => {
     const media = video.current;
@@ -375,12 +505,21 @@ export default function Player({
   const audible = mixerReady ? effectiveTrackVolumes(tracks, 1) : {};
   const audibleIds = stems.filter(stem => stem.available && audible[stem.id] > 0).map(stem => stem.id);
   const mixLabel = !audibleIds.length ? "全部静音" : audibleIds.length === 1 && audibleIds[0] === "source" ? "原声"
-    : audibleIds.length === 1 && audibleIds[0] === "instrumental" ? "伴奏" : "分轨混音";
-  const trackRows: TrackRow[] = stems.filter(stem => stem.available || ["source", "instrumental", "male", "female"].includes(stem.id)).map(stem => {
+    : audibleIds.length === 1 && audibleIds[0] === "instrumental" ? "伴奏"
+    : audibleIds.length === 2 && audibleIds.includes("instrumental") && audibleIds.includes("harmony") ? "带和声伴奏"
+    : "分轨混音";
+  const tuningBadge = [
+    effectiveKey !== 0 ? `${effectiveKey > 0 ? "+" : ""}${effectiveKey} 半音` : "",
+    Math.abs(rate - 1) >= 0.01 ? `${Number(rate.toFixed(2))}×` : "",
+  ].filter(Boolean).join(" · ");
+  const trackRows: TrackRow[] = stems.filter(stem => stem.available || ["source", "instrumental", "male", "female", "harmony"].includes(stem.id)).map(stem => {
     const state = tracks.find(track => track.id === stem.id);
     const segments = (stem.id === "male" || stem.id === "female") && project?.singer_mode === "voices"
-      ? project.cues.filter(cue => cue.role === stem.id && !!cue.singer_id || cue.role === "duet").map(cue => ({ start: cue.start, end: cue.end,
-          label: cue.singer_id ? project.singers?.[cue.singer_id]?.display_name || cue.singer_id : "合唱", color: singerTimelineColor(cue, project) })) : undefined;
+      ? project.cues.filter(cue => !isHarmonyCue(cue) && (cue.role === stem.id && !!cue.singer_id || cue.role === "duet")).map(cue => ({ start: cue.start, end: cue.end,
+          label: cue.singer_id ? project.singers?.[cue.singer_id]?.display_name || cue.singer_id : "合唱", color: singerTimelineColor(cue, project) }))
+      : stem.id === "harmony" && project?.cues.some(isHarmonyCue)
+        ? project.cues.filter(isHarmonyCue).map(cue => ({ start: cue.start, end: cue.end, label: `和声 · ${cueText(cue)}`, color: HARMONY_TIMELINE_COLOR }))
+        : undefined;
     return { id: stem.id, label: stem.label, color: trackColors[stem.id] || "#9aadc1", available: stem.available,
       unavailableReason: failedIds.has(stem.id) ? "读取失败" : undefined,
       peaks: catalog?.key === trackKey ? catalog.peaks[stem.id] : undefined, segments,
@@ -408,8 +547,20 @@ export default function Player({
         seekTo(video.current.currentTime + shortcut);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (suspended || !keyboardEnabled) return;
+      if (event.key !== " " && event.key !== "Spacebar") return;
+      const target = event.target as Element | null;
+      if (target?.closest?.("button[data-playback-passthrough]")) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+    };
   }, [mediaKey, suspended, keyboardEnabled, onTime, mixerReady, tracks, volume]);
 
   const extraControls = <>
@@ -417,7 +568,7 @@ export default function Player({
       <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", my: 1 }}>
         {trackPresets.map(preset => {
           const missing = preset.ids.some(id => !stems.some(stem => stem.id === id && stem.available));
-          const canPrepare = !!onPreparePreset && preset.ids.every(id => ["instrumental", "female", "male", "vocals"].includes(id));
+          const canPrepare = !!onPreparePreset && preset.ids.every(id => ["instrumental", "harmony", "female", "male", "vocals"].includes(id));
           return <Button key={preset.label} size="small" disabled={missing && !canPrepare} onClick={() => missing ? onPreparePreset?.(preset.ids, preset.label) : usePreset(preset.ids)}>{missing && canPrepare ? "准备" : ""}{preset.label}</Button>;
         })}
       </Stack>
@@ -425,34 +576,131 @@ export default function Player({
         onToggleMute={id => setTrack(id, track => ({ ...track, muted: !track.muted, solo: track.muted ? track.solo : false }))}
         onToggleSolo={id => setTrack(id, track => ({ ...track, solo: !track.solo, muted: false }))}
         onGainChange={(id, gain) => setTrack(id, track => ({ ...track, gain }))} />
-      {onApplyTrackMix && <Button size="small" variant="outlined" disabled={!audibleIds.length}
-        onClick={() => {
-          const { singerGains, singerSolo } = exportSingerMix(tracks);
-          onApplyTrackMix(exportTrackGains(tracks, audibleIds), singerGains, singerSolo);
-        }}>应用到混音配方</Button>}
       {audibleIds.length > 1 && audibleIds.some(id => ["source", "processed", "vocals"].includes(id)) &&
         <Typography variant="caption" color="warning.main">原声、当前混音或完整人声与其他轨道可能重复叠加，请试听检查音量。</Typography>}
       {singerTracks.length > 0 && <Typography variant="caption" color="text.secondary">展开男声或女声可调整角色片段。控制按歌词时间作用于性别声轨；同时演唱的同声部共享音频，重叠时采用较高音量。</Typography>}
     </>}
-    <Stack direction="row" sx={{ gap: 1, mt: 1, flexWrap: "wrap", alignItems: "center" }}>
-      <Button size="small" onClick={() => { setLoopA(time); setLoopB(null); }}>设置 A · {loopA === null ? "起点" : formatTime(loopA)}</Button>
-      <Button size="small" disabled={loopA === null || time <= loopA + .15} onClick={() => setLoopB(time)}>设置 B · {loopB === null ? "终点" : formatTime(loopB)}</Button>
-      <Button size="small" disabled={loopA === null && !practiceStatus} onClick={() => { stopPractice(); video.current?.pause(); setLoopA(null); setLoopB(null); }}>停止练习 / 清除循环</Button>
-      {loopA !== null && loopB !== null && <Chip size="small" label="A–B 循环练唱" color="secondary" />}
-    </Stack>
-    {project && onSavePractice && <div className="practice-controls">
-      <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", my: 1 }}>
-        <TextField size="small" type="number" label="重复次数" value={repeats} onChange={event => setRepeats(Number(event.target.value))} sx={{ width: 110 }} />
-        <TextField size="small" type="number" label="预备拍数" value={countIn} onChange={event => setCountIn(Number(event.target.value))} sx={{ width: 110 }} />
-        <TextField size="small" type="number" label="预备拍 BPM" value={bpm} onChange={event => setBpm(Number(event.target.value))} sx={{ width: 130 }} />
-        <TextField size="small" type="number" label="间隔休息（秒）" value={rest} onChange={event => setRest(Number(event.target.value))} sx={{ width: 150 }} />
+    {Boolean(onSavePractice) && (
+      <Stack spacing={1} sx={{ mt: 1.25 }}>
+        <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", alignItems: "center" }}>
+          <Button size="small" variant="outlined" onClick={() => { setLoopA(time); setLoopB(null); }}>
+            设 A 起点{loopA === null ? "" : ` (${formatTime(loopA)})`}
+          </Button>
+          <Button size="small" variant="outlined" disabled={loopA === null || time <= loopA + 0.15} onClick={() => setLoopB(time)}>
+            设 B 终点{loopB === null ? "" : ` (${formatTime(loopB)})`}
+          </Button>
+          {(loopA !== null || Boolean(practiceStatus)) && (
+            <Button size="small" onClick={() => { stopPractice(); video.current?.pause(); setLoopA(null); setLoopB(null); }}>
+              清除循环
+            </Button>
+          )}
+          {loopA !== null && loopB !== null && <Chip size="small" label="A–B 循环跟唱中" color="secondary" />}
+          {practiceStatus && <Chip size="small" variant="outlined" label={practiceStatus} />}
+        </Stack>
+
+        {project && (project.practice_bookmarks || []).length > 0 && (
+          <Stack direction="row" sx={{ gap: 0.75, flexWrap: "wrap", alignItems: "center" }}>
+            <Typography variant="caption" color="text.secondary">
+              练习书签：
+            </Typography>
+            {(project.practice_bookmarks || []).map((bookmark) => (
+              <Chip
+                key={bookmark.id}
+                size="small"
+                variant="outlined"
+                label={`${bookmark.name} (${bookmark.rate}×)`}
+                onClick={() => {
+                  setPracticeName(bookmark.name);
+                  setRepeats(bookmark.repeats);
+                  setCountIn(bookmark.count_in);
+                  setBpm(bookmark.bpm);
+                  setRest(bookmark.rest);
+                  startPractice(bookmark);
+                }}
+                onDelete={
+                  practiceSaving
+                    ? undefined
+                    : () => onSavePractice!(project.practice_bookmarks!.filter((item) => item.id !== bookmark.id))
+                }
+              />
+            ))}
+          </Stack>
+        )}
+
+        {project && (
+          <details className="practice-controls">
+            <summary>跟唱预备拍、保存循环书签与按句练唱</summary>
+            <Stack spacing={1.5} sx={{ mt: 1.5 }}>
+              <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
+                <TextField size="small" type="number" label="重复次数" value={repeats} onChange={(e) => setRepeats(Number(e.target.value))} sx={{ width: 105 }} />
+                <TextField size="small" type="number" label="预备拍数" value={countIn} onChange={(e) => setCountIn(Number(e.target.value))} sx={{ width: 105 }} />
+                <TextField size="small" type="number" label="预备拍 BPM" value={bpm} onChange={(e) => setBpm(Number(e.target.value))} sx={{ width: 120 }} />
+                <TextField size="small" type="number" label="间隔休息(秒)" value={rest} onChange={(e) => setRest(Number(e.target.value))} sx={{ width: 130 }} />
+              </Stack>
+              <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", alignItems: "center" }}>
+                <TextField size="small" label="当前 A–B 书签名" value={practiceName} onChange={(e) => setPracticeName(e.target.value)} />
+                <Button
+                  size="small"
+                  variant="outlined"
+                  disabled={practiceSaving || loopA === null || loopB === null || !practiceName.trim()}
+                  onClick={() => {
+                    const bookmark = {
+                      id: crypto.randomUUID(),
+                      name: practiceName.trim(),
+                      start: loopA! - settings.lyric_offset,
+                      end: loopB! - settings.lyric_offset,
+                      rate,
+                      repeats,
+                      count_in: countIn,
+                      bpm,
+                      rest,
+                    };
+                    try {
+                      practiceDelay(bookmark, true);
+                      onSavePractice!([...(project.practice_bookmarks || []), bookmark]);
+                    } catch (cause) {
+                      setError((cause as Error).message);
+                    }
+                  }}
+                >
+                  保存为练习书签
+                </Button>
+              </Stack>
+              {project.cues.length > 0 && (
+                <div>
+                  <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 0.5 }}>
+                    点击任意一句歌词即可单句循环跟唱：
+                  </Typography>
+                  <div className="practice-cues">
+                    {project.cues.map((cue, index) => (
+                      <Button
+                        key={index}
+                        size="small"
+                        onClick={() =>
+                          startPractice({
+                            id: "current",
+                            name: cue.tokens.map((t) => t.text).join(""),
+                            start: cue.start,
+                            end: cue.end,
+                            rate,
+                            repeats,
+                            count_in: countIn,
+                            bpm,
+                            rest,
+                          })
+                        }
+                      >
+                        {formatTime(cue.start)} · {cue.tokens.map((t) => t.text).join("")}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </Stack>
+          </details>
+        )}
       </Stack>
-      <Typography variant="body2">点击一句歌词，从该句开始练习。练习速度属于当前歌曲；音高处理可在混音页制作试听。</Typography>
-      <div className="practice-cues">{project.cues.map((cue, index) => <Button key={index} onClick={() => startPractice({ id: "current", name: cue.tokens.map(token => token.text).join(""), start: cue.start, end: cue.end, rate, repeats, count_in: countIn, bpm, rest })}>{formatTime(cue.start)} · {cue.tokens.map(token => token.text).join("")}</Button>)}</div>
-      <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", mt: 2 }}><TextField size="small" label="书签名称" value={practiceName} onChange={event => setPracticeName(event.target.value)} /><Button disabled={practiceSaving || loopA === null || loopB === null || !practiceName.trim()} onClick={() => { const bookmark = { id: crypto.randomUUID(), name: practiceName.trim(), start: loopA! - settings.lyric_offset, end: loopB! - settings.lyric_offset, rate, repeats, count_in: countIn, bpm, rest }; try { practiceDelay(bookmark, true); onSavePractice([...(project.practice_bookmarks || []), bookmark]); } catch (cause) { setError((cause as Error).message); } }}>保存练习书签</Button></Stack>
-      {(project.practice_bookmarks || []).map(bookmark => <Stack key={bookmark.id} direction="row" spacing={1}><Button onClick={() => { setPracticeName(bookmark.name); setRepeats(bookmark.repeats); setCountIn(bookmark.count_in); setBpm(bookmark.bpm); setRest(bookmark.rest); startPractice(bookmark); }}>{bookmark.name} · {bookmark.rate}× · {bookmark.repeats} 次</Button><Button disabled={practiceSaving} onClick={() => onSavePractice(project.practice_bookmarks!.filter(item => item.id !== bookmark.id))}>删除书签</Button></Stack>)}
-      {practiceStatus && <Typography role="status">{practiceStatus}</Typography>}
-    </div>}
+    )}
     {error && <Alert severity="warning" sx={{ mt: 1 }} onClose={() => setError("")}>{error}</Alert>}
   </>;
 
@@ -463,7 +711,7 @@ export default function Player({
         <video
           key={mediaKey}
           ref={video}
-          src={mediaUrl(asset.id, false, project?.preview)}
+          src={suspended ? undefined : mediaUrl(asset.id, false, project?.preview)}
           playsInline
           aria-keyshortcuts="ArrowLeft ArrowRight Space"
           autoPlay={autoPlay}
@@ -474,9 +722,16 @@ export default function Player({
           onPause={() => setPlaying(false)}
           onLoadedMetadata={(event) => {
             setDuration(event.currentTarget.duration);
-            event.currentTarget.volume = volume;
             event.currentTarget.playbackRate = rate;
-            event.currentTarget.muted = original || mixerReady;
+            const videoNode = gainNodes.current.get(event.currentTarget);
+            if (videoNode) {
+              event.currentTarget.muted = false;
+              event.currentTarget.volume = 1;
+              videoNode.gain.value = original || mixerReady ? 0 : volume;
+            } else {
+              event.currentTarget.volume = volume;
+              event.currentTarget.muted = original || mixerReady;
+            }
             seekTo(Math.min(restoreTime.current, event.currentTarget.duration), true);
           }}
           onTimeUpdate={(event) => {
@@ -493,11 +748,13 @@ export default function Player({
             setPlaying(false);
             onEnded?.();
           }}
-          onError={() =>
-            setError(
-              "媒体暂时无法播放。生成预览可能需要一点时间；也请检查浏览器是否支持该视频。",
-            )
-          }
+          onError={() => {
+            if (!suspended) {
+              setError(
+                "媒体暂时无法播放。生成预览可能需要一点时间；也请检查浏览器是否支持该视频。",
+              );
+            }
+          }}
           onClick={toggle}
         />
         {asset.kind === "project" && project && !mixerReady && (
@@ -511,13 +768,21 @@ export default function Player({
             }}
           />
         )}
-        {mixerReady && stems.filter(stem => stem.available).map(stem => <audio key={stem.id}
-          ref={trackRef(stem.id)}
-          src={trackAudioUrl(asset.id, stem.id)} preload="metadata"
-          onLoadedMetadata={() => { if (video.current) syncTrackAudio(video.current, trackElements.current, tracks, volume, { ...(mixRecipe ? { setVolume: gainWriter } : {}) }); }}
-          onError={() => disableFailedTrack(stem.id, stem.label)} />)}
+        {!suspended && mixerReady && stems.filter(stem => stem.available).map(stem => {
+          const active = (audible[stem.id] || 0) > 0;
+          return <audio key={stem.id}
+            ref={trackRef(stem.id)}
+            src={active ? trackAudioUrl(asset.id, stem.id) : undefined}
+            preload={active ? "metadata" : "none"}
+            onLoadedMetadata={() => {
+              if (pitchBus.current) prepareMixAudio(false);
+              if (video.current) syncTrackAudio(video.current, trackElements.current, tracks, volume, { ...(mixRecipe || pitchBus.current ? { setVolume: gainWriter } : {}) });
+            }}
+            onError={() => { if (active) disableFailedTrack(stem.id, stem.label); }} />;
+        })}
         <div className="stage-top">
           <Chip size="small" label={project ? mixerReady ? mixLabel : original || !canSwitchTrack ? "原声" : "伴奏" : "播放中"} />
+          {tuningBadge && <Chip size="small" label={tuningBadge} />}
           <span className="stage-title">{asset.title}</span>
         </div>
         {!playing && time === 0 && (
@@ -575,21 +840,47 @@ export default function Player({
           }}
         >
           <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
+            <Tooltip title="从头重唱">
+              <IconButton
+                data-playback-passthrough=""
+                aria-label="从头播放"
+                onClick={() => {
+                  seekTo(0);
+                }}
+              >
+                <ReplayRounded />
+              </IconButton>
+            </Tooltip>
+            <Tooltip title="后退 5 秒 (←)">
+              <IconButton
+                data-playback-passthrough=""
+                aria-label="后退 5 秒"
+                onClick={() => {
+                  seekTo(Math.max(0, time - 5));
+                }}
+              >
+                <Replay5Rounded />
+              </IconButton>
+            </Tooltip>
             <IconButton
-              aria-label="从头播放"
-              onClick={() => {
-                seekTo(0);
-              }}
-            >
-              <ReplayRounded />
-            </IconButton>
-            <IconButton
+              data-playback-passthrough=""
               className="play-control"
               aria-label={playing ? "暂停" : "播放"}
               onClick={toggle}
             >
               {playing ? <PauseRounded /> : <PlayArrowRounded />}
             </IconButton>
+            <Tooltip title="前进 5 秒 (→)">
+              <IconButton
+                data-playback-passthrough=""
+                aria-label="前进 5 秒"
+                onClick={() => {
+                  seekTo(Math.min(duration || time + 5, time + 5));
+                }}
+              >
+                <Forward5Rounded />
+              </IconButton>
+            </Tooltip>
             <VolumeUpRounded
               sx={{ fontSize: 18, ml: 1, color: "text.secondary" }}
             />
@@ -615,7 +906,13 @@ export default function Player({
             <Select
               size="small"
               value={rate}
-              onChange={(event) => { stopPractice(); setRate(Number(event.target.value)); rememberSong(asset.id, { rate: Number(event.target.value) }, true); }}
+              onChange={(event) => {
+                const nextRate = Number(event.target.value);
+                stopPractice();
+                setRate(nextRate);
+                onRateChange?.(nextRate);
+                rememberSong(asset.id, { rate: nextRate }, true);
+              }}
               inputProps={{ "aria-label": "播放速度" }}
               sx={{ fontSize: 12 }}
             >
@@ -629,7 +926,6 @@ export default function Player({
         </Stack>
         {!splitMixer && extraControls}
       </div>
-      {!compact && outputControls && <OutputControls asset={asset} clock={clock} />}
     </div>
     {splitMixer && <div className="player-extension panel">{extraControls}</div>}
     </>

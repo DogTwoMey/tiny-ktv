@@ -4,9 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from biliktv.media import credentials
+from biliktv.core import config as runtime, credentials
 from biliktv.lyrics import lyrics_api
-from biliktv.core import config as runtime
+from biliktv.media import downkyi
 
 
 class MemoryKeyring:
@@ -98,17 +98,17 @@ def test_portable_bridge_command_prefers_native_then_dotnet(tmp_path, monkeypatc
     monkeypatch.setattr(runtime, 'ROOT', tmp_path)
     monkeypatch.setattr(runtime, 'PACKAGED', False)
     monkeypatch.setattr(runtime, '_WINDOWS', False)
-    monkeypatch.setattr(runtime.shutil, 'which', lambda name: '/usr/bin/dotnet')
+    monkeypatch.setattr(downkyi.shutil, 'which', lambda name: '/usr/bin/dotnet')
     directory = tmp_path / '.build'
     directory.mkdir()
     assembly = directory / 'BiliKtv.Bridge.dll'
     assembly.touch()
-    assert runtime.bridge_command() == ['/usr/bin/dotnet', str(assembly)]
+    assert downkyi.bridge_command(tmp_path) == ['/usr/bin/dotnet', str(assembly)]
     apphost = directory / 'BiliKtv.Bridge'
     apphost.touch()
     apphost.chmod(0o755)
-    assert runtime.bridge_command() == [str(apphost)]
+    assert downkyi.bridge_command(tmp_path) == [str(apphost)]
     apphost.unlink()
     assembly.unlink()
-    with pytest.raises(RuntimeError, match='dotnet publish'):
-        runtime.bridge_command()
+    with pytest.raises(downkyi.BridgeError, match='dotnet publish'):
+        downkyi.bridge_command(tmp_path)

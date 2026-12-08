@@ -14,14 +14,14 @@ export function jobDestination(job: Job, assets: Asset[]): { label: string; rout
   if (!source) return undefined;
   const project = projectAsset(source, assets);
   const operation = job.operation || "";
-  if (operation.startsWith("harmony") || operation.startsWith("practice_")) {
-    return { label: "打开练唱与和弦", route: { page: "studio", assetId: project.id, tab: "practice" } };
+  if (operation.startsWith("harmony")) {
+    return { label: "打开和弦谱面", route: { page: "studio", assetId: project.id, tab: "harmony" } };
   }
   if (["produce", "export"].includes(operation)) {
-    return { label: "查看导出结果", route: { page: "studio", assetId: project.id, tab: "export" } };
+    return { label: "查看导出结果", route: { page: "studio", assetId: project.id, tab: "mix", task: "output" } };
   }
-  if (["preview_mix", "separate", "stem"].includes(operation)) {
-    return { label: "打开音轨混音", route: { page: "studio", assetId: project.id, tab: "mix" } };
+  if (operation.startsWith("practice_") || ["preview_mix", "separate", "stem"].includes(operation)) {
+    return { label: "打开伴奏与混音", route: { page: "studio", assetId: project.id, tab: "mix" } };
   }
   if (project.kind === "project") {
     return { label: "进入工作台", route: { page: "studio", assetId: project.id, tab: "lyrics" } };

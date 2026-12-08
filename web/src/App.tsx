@@ -30,17 +30,17 @@ import {
   blockerLabels,
   operationBlockers,
   type Blocker,
-  type Operation,
+  type CapabilitiesSnapshot,
   type OperationContext,
   type OperationRequest,
   type Preflight,
 } from "./capabilities";
 import LibraryView, { JobListPanel } from "./features/library/LibraryView";
 import PartyRoom from "./features/room/PartyRoom";
-import { jobDestination, jobTitle, libraryProjects, processingJobs, projectAsset } from "./jobs";
+import RuntimePanel from "./features/settings/RuntimePanel";
+import { jobDestination, jobTitle, processingJobs, projectAsset } from "./jobs";
 import { newRequestId, type SingingQueue } from "./party";
-import RuntimePanel from "./RuntimePanel";
-import { defaults, type Asset, type Job, type StudioState } from "./types";
+import { defaults, type Asset, type Job, type StudioPage, type StudioState, type StudioTab, type WorkspaceTask } from "./types";
 import {
   libraryView,
   parseRoute,
@@ -51,11 +51,8 @@ import {
   writeLocal,
   writeSession,
   type EditActions,
-  type LibraryView as LibraryViewState,
-  type StudioPage,
-  type StudioTab,
+  type LibraryFilterState,
   type WorkspaceRoute,
-  type WorkspaceTask,
 } from "./workspace";
 
 const SongStudio = lazy(() => import("./features/studio/SongStudio"));
@@ -65,7 +62,7 @@ const EMPTY_STATE: StudioState = {
   jobs: [],
   library: [],
   settings: defaults,
-  capabilities: { bilibili: false, dlna: false },
+  capabilities: { sources: [], bilibili: false, dlna: false },
 };
 
 export default function App() {
@@ -91,6 +88,7 @@ export default function App() {
     requests: OperationRequest[];
     blockers: Blocker[];
     context?: OperationContext;
+    snapshot?: CapabilitiesSnapshot;
   }>();
   const [preparationBusy, setPreparationBusy] = useState(false);
   const [preparationError, setPreparationError] = useState("");
@@ -244,14 +242,14 @@ export default function App() {
   const preflight: Preflight = async (requests, context) => {
     if (!requests.length) return true;
     const originRoute = routeRef.current;
-    const caps = await api<{ operations?: Operation[] }>("/capabilities");
+    const caps = await api<CapabilitiesSnapshot>("/capabilities");
     if (originRoute !== routeRef.current || (context?.isCurrent && !context.isCurrent())) return false;
     // Cached weights on disk are verified by the worker subprocess on launch without blocking UI.
     const blockers = operationBlockers(caps.operations, requests).filter((b) => b.code !== "unverified_weights");
     if (!blockers.length) return true;
     prepResolveRef.current?.(false);
     setPreparationError("");
-    setPreparation({ requests, blockers, context });
+    setPreparation({ requests, blockers, context, snapshot: caps });
     return new Promise<boolean>((resolve) => {
       prepResolveRef.current = resolve;
     });
@@ -264,11 +262,11 @@ export default function App() {
     setPreparationBusy(true);
     setPreparationError("");
     try {
-      const caps = await api<{ operations?: Operation[] }>("/capabilities");
+      const caps = await api<CapabilitiesSnapshot>("/capabilities");
       if (resolver !== prepResolveRef.current) return;
       const blockers = operationBlockers(caps.operations, pending.requests).filter((b) => b.code !== "unverified_weights");
       if (blockers.length) {
-        setPreparation({ ...pending, blockers });
+        setPreparation({ ...pending, blockers, snapshot: caps });
         return;
       }
       prepResolveRef.current = undefined;
@@ -478,9 +476,8 @@ export default function App() {
   const lastStudioTarget = useMemo(() => {
     const last = parseRoute(readLocal("biliktv-last-studio"));
     const fromSaved = last?.assetId ? state.library.find((a) => a.id === last.assetId && a.kind === "project") : undefined;
-    if (fromSaved) return { asset: fromSaved, tab: last?.tab || ("lyrics" as StudioTab) };
-    const firstProj = libraryProjects(state.library).find((a) => a.kind === "project");
-    return firstProj ? { asset: firstProj, tab: "lyrics" as StudioTab } : undefined;
+    if (fromSaved) return { asset: fromSaved, tab: last?.tab || ("mix" as StudioTab) };
+    return undefined;
   }, [state.library]);
 
   const activeQueueCount = useMemo(
@@ -491,25 +488,19 @@ export default function App() {
   );
   const runningJobCount = processingJobs(state.jobs).length;
 
-  const navItems: { id: StudioPage; label: string; short: string; icon: React.ReactNode; disabled?: boolean }[] = [
-    { id: "library", label: "曲库与添加歌曲", short: "曲库", icon: <LibraryMusicRounded /> },
-    {
-      id: "studio",
-      label: "歌曲制作工作台",
-      short: "工作台",
-      icon: <TuneRounded />,
-      disabled: !studioAsset && !lastStudioTarget,
-    },
+  const navItems: { id: StudioPage; label: string; short: string; icon: React.ReactNode }[] = [
+    { id: "library", label: "我的曲库", short: "曲库", icon: <LibraryMusicRounded /> },
     { id: "stage", label: "KTV 欢唱房", short: "欢唱房", icon: <MicRounded /> },
-    { id: "settings", label: "设置与 AI 模型", short: "设置", icon: <SettingsOutlined /> },
+    { id: "settings", label: "设置与模型", short: "设置", icon: <SettingsOutlined /> },
   ];
+
+  const isNavActive = (pageId: StudioPage) =>
+    pageId === "library"
+      ? currentRoute.page === "library" || currentRoute.page === "studio"
+      : currentRoute.page === pageId;
 
   const handleNavClick = (pageId: StudioPage) => {
     if (pageId === currentRoute.page) return;
-    if (pageId === "studio") {
-      if (lastStudioTarget) openStudio(lastStudioTarget.asset, lastStudioTarget.tab);
-      return;
-    }
     guardedNavigate(() => applyRoute({ page: pageId }));
   };
 
@@ -541,8 +532,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                disabled={item.disabled}
-                className={`nav-item ${currentRoute.page === item.id ? "active" : ""}`}
+                className={`nav-item ${isNavActive(item.id) ? "active" : ""}`}
                 onClick={() => handleNavClick(item.id)}
               >
                 {item.icon}
@@ -561,16 +551,33 @@ export default function App() {
         <div className="workspace">
           <header className="topbar">
             <div className="breadcrumb">
-              <span>BiliKTV</span>
-              <span>/</span>
-              <strong>
-                {currentRoute.page === "studio" && studioAsset
-                  ? `工作台 · ${studioAsset.title}`
-                  : navItems.find((n) => n.id === currentRoute.page)?.label}
-              </strong>
+              {currentRoute.page === "studio" && studioAsset ? (
+                <>
+                  <button type="button" className="breadcrumb-link" onClick={() => handleNavClick("library")}>
+                    我的曲库
+                  </button>
+                  <span>/</span>
+                  <strong>{studioAsset.title}</strong>
+                </>
+              ) : (
+                <>
+                  <span>BiliKTV</span>
+                  <span>/</span>
+                  <strong>{navItems.find((n) => n.id === currentRoute.page)?.label}</strong>
+                </>
+              )}
             </div>
 
             <div className="topbar-right">
+              {lastStudioTarget && currentRoute.page !== "studio" && (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  icon={<TuneRounded />}
+                  label={`继续编辑：${lastStudioTarget.asset.title.slice(0, 16)}${lastStudioTarget.asset.title.length > 16 ? "…" : ""}`}
+                  onClick={() => openStudio(lastStudioTarget.asset, lastStudioTarget.tab)}
+                />
+              )}
               {currentStageSongId && currentRoute.page !== "stage" && (
                 <Chip
                   size="small"
@@ -675,12 +682,12 @@ export default function App() {
                       settings={state.settings}
                       capabilities={state.capabilities}
                       view={libraryState}
-                      onView={(next: LibraryViewState) => {
+                      onView={(next: LibraryFilterState) => {
                         setLibraryState(next);
                         writeSession("biliktv-library-view", next);
                       }}
                       onSing={singNow}
-                      onOpenStudio={(asset, tab) => openStudio(asset, tab)}
+                      onOpenStudio={(asset, tab, task) => openStudio(asset, tab, task)}
                       onQueue={(asset) => void addQueue(asset)}
                       onJob={handleNewJob}
                       onOpenJob={openJob}
@@ -718,6 +725,7 @@ export default function App() {
                   {currentRoute.page === "settings" && (
                     <SettingsView
                       settings={state.settings}
+                      capabilities={state.capabilities}
                       onSave={(saved) => setState((prev) => ({ ...prev, settings: saved }))}
                     />
                   )}
@@ -755,8 +763,7 @@ export default function App() {
             <button
               key={item.id}
               type="button"
-              disabled={item.disabled}
-              className={currentRoute.page === item.id ? "active" : ""}
+              className={isNavActive(item.id) ? "active" : ""}
               onClick={() => handleNavClick(item.id)}
             >
               <Badge color="secondary" variant="dot" invisible={item.id !== "stage" || activeQueueCount === 0}>
@@ -783,6 +790,7 @@ export default function App() {
             </Alert>
             {preparation && (
               <RuntimePanel
+                initialSnapshot={preparation.snapshot}
                 preferredModel={
                   preparation.requests.find((r) => ["transcribe", "align"].includes(r.id))?.model_id ||
                   state.settings.model
