@@ -592,6 +592,7 @@ export default function SettingsView({
                 <MenuItem value="transcribe">AI 本地自动听写打轴（推荐）</MenuItem>
                 <MenuItem value="import">手动粘贴 LRC / TXT</MenuItem>
                 <MenuItem value="online">联网搜索歌词（需配 API）</MenuItem>
+                <MenuItem value="video">识别视频画面内嵌歌词</MenuItem>
                 <MenuItem value="none">暂不添加歌词</MenuItem>
               </TextField>
               <TextField

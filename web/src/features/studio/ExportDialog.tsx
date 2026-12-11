@@ -106,6 +106,7 @@ export default function ExportDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [trackedJobId, setTrackedJobId] = useState("");
 
   useEffect(() => {
     writeLocal(`biliktv-output:${asset.id}`, { format, burn });
@@ -134,7 +135,37 @@ export default function ExportDialog({
       ["produce", "export"].includes(job.operation || "") &&
       (job.status === "queued" || job.status === "running"),
   );
+  const trackedExportJob = trackedJobId ? jobs.find((job) => job.id === trackedJobId) : undefined;
+  const pendingExportJob =
+    activeExportJob ||
+    (trackedExportJob && (trackedExportJob.status === "queued" || trackedExportJob.status === "running")
+      ? trackedExportJob
+      : undefined);
   const exports = projectExports(asset.id, assets).sort((a, b) => b.created_at - a.created_at);
+
+  useEffect(() => {
+    if (activeExportJob && !trackedJobId) {
+      setTrackedJobId(activeExportJob.id);
+    }
+  }, [activeExportJob?.id, trackedJobId]);
+
+  useEffect(() => {
+    if (!trackedExportJob || trackedExportJob.status === "queued" || trackedExportJob.status === "running") return;
+    setTrackedJobId("");
+    if (trackedExportJob.status === "completed") {
+      setMessage("成品导出已完成，可在下方直接下载或点击「去欢唱 / 投屏」。");
+    } else if (trackedExportJob.status === "cancelled") {
+      setError("导出任务已取消。");
+    } else if (trackedExportJob.status === "failed") {
+      setError(trackedExportJob.error || "导出失败，请重试。");
+    }
+  }, [trackedExportJob?.id, trackedExportJob?.status]);
+
+  useEffect(() => {
+    if (!message) return;
+    const timer = window.setTimeout(() => setMessage(""), 8000);
+    return () => window.clearTimeout(timer);
+  }, [message]);
 
   const patchExportMix = async (patch: Partial<MixSettings>) => {
     const nextMix = { ...mix, ...patch };
@@ -186,8 +217,8 @@ export default function ExportDialog({
           throw err;
         }
       }
+      setTrackedJobId(job.id);
       onJob(job);
-      setMessage("已加入后台导出队列，完成后将自动出现在下方成品列表中。");
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
@@ -375,12 +406,12 @@ export default function ExportDialog({
             <Button
               variant="contained"
               startIcon={
-                busy || activeExportJob ? <CircularProgress size={18} color="inherit" /> : <DownloadRounded />
+                busy || pendingExportJob ? <CircularProgress size={18} color="inherit" /> : <DownloadRounded />
               }
-              disabled={busy || Boolean(activeExportJob) || (format !== "project" && !hasGains)}
+              disabled={busy || Boolean(pendingExportJob) || (format !== "project" && !hasGains)}
               onClick={() => void handleExport()}
             >
-              {activeExportJob
+              {pendingExportJob
                 ? "正在后台渲染导出…"
                 : `开始导出 ${FORMAT_CARDS.find((c) => c.id === format)?.title.split(" ")[0]}`}
             </Button>
@@ -411,13 +442,11 @@ export default function ExportDialog({
             )}
           </Stack>
 
-          {activeExportJob && (
-            <div>
-              <Typography variant="caption" color="text.secondary">
-                {activeExportJob.stage || "正在合成音视频…"}
-              </Typography>
-              <LinearProgress sx={{ mt: 0.75, height: 4, borderRadius: 2 }} />
-            </div>
+          {pendingExportJob && (
+            <Alert severity="info" icon={<CircularProgress size={18} />}>
+              <div>正在后台导出：{pendingExportJob.stage || "正在合成音视频…"}</div>
+              <LinearProgress sx={{ mt: 1, height: 4, borderRadius: 2 }} />
+            </Alert>
           )}
 
           {exports.length > 0 && (

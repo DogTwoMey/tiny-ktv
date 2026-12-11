@@ -55,13 +55,26 @@ def character_timing_ready(text, source_words):
                                       for word in source_words)
 
 
+def _character_words_acceptable(text, cue, words, minimum_probability):
+    if not character_timing_ready(text, words) or not aligned_words(cue, words):
+        return False
+    tq = timing_quality(words, minimum_probability)
+    if not tq["uncertain"]:
+        return True
+    if minimum_probability < .35 and tq["probability"] >= minimum_probability:
+        acoustic = [w for w in words if any(c.isalnum() for c in w.get("word", ""))]
+        return bool(acoustic) and all(w["end"] > w["start"] for w in acoustic) and not _has_severe_word_gap(acoustic)
+    return False
+
+
 def refine_character_segments(model, source, segments, language, minimum_probability=.35):
     """Try short, bounded Chinese character alignment using the loaded model."""
     if language != "zh" or not hasattr(model, "align"):
         return segments, 0
     import whisper
     audio, attempted, refined, seconds = None, 0, 0, 0
-    for segment in segments:
+    audio_duration = None
+    for seg_idx, segment in enumerate(segments):
         text = segment.get("text", "").strip()
         if not any("\u3400" <= char <= "\u9fff" for char in text):
             continue
@@ -70,34 +83,61 @@ def refine_character_segments(model, source, segments, language, minimum_probabi
         length = end - start
         cue = {"start": start, "end": end, "tokens": [{"text": text, "ruby": ""}]}
         current = segment.get("words", [])
-        if (character_timing_ready(text, current) and not timing_quality(current, minimum_probability)["uncertain"]
-                and aligned_words(cue, current)):
+        if _character_words_acceptable(text, cue, current, minimum_probability):
             continue
         if (not .02 <= length <= 12 or len(units) > 48 or attempted >= CHARACTER_REFINE_LIMIT
                 or seconds + length > CHARACTER_REFINE_SECONDS):
             continue
         if audio is None:
             audio = whisper.load_audio(str(source))
+            audio_duration = len(audio) / 16000.0 if len(audio) else end + 1.0
         clip = audio[max(0, round(start * 16000)):round(end * 16000)]
         if len(clip) < 320:
             continue
-        attempted += 1
-        seconds += length
-        try:
-            aligned = model.align(clip, "\n".join(units), language=language,
-                                  **{**ALIGN_OPTIONS, "token_step": 100})
-        except (ValueError, RuntimeError):
-            continue
-        if aligned is None:
-            continue
-        words = [{**word, "start": round(float(word["start"]) + start, 3),
-                  "end": round(float(word["end"]) + start, 3)}
-                 for item in aligned.to_dict().get("segments", []) for word in item.get("words", [])]
-        if (not character_timing_ready(text, words) or timing_quality(words, minimum_probability)["uncertain"]
-                or not aligned_words(cue, words)):
-            continue
-        segment["words"] = words
-        refined += 1
+        prev_end = float(segments[seg_idx - 1]["end"]) if seg_idx > 0 else 0.0
+        next_start = float(segments[seg_idx + 1]["start"]) if seg_idx + 1 < len(segments) else max(end, float(audio_duration or end))
+        matched_words = None
+        for sep, orig_split in (("\n", True), (" ", False)):
+            if attempted >= CHARACTER_REFINE_LIMIT:
+                break
+            attempted += 1
+            if orig_split:
+                seconds += length
+            try:
+                aligned = model.align(clip, sep.join(units), language=language,
+                                      **{**ALIGN_OPTIONS, "original_split": orig_split, "token_step": 100})
+            except (ValueError, RuntimeError):
+                continue
+            if aligned is None:
+                continue
+            words = [
+                {
+                    **word,
+                    "word": word["word"].strip() if not orig_split and word["word"].strip() else word["word"],
+                    "start": round(float(word["start"]) + start, 3),
+                    "end": round(float(word["end"]) + start, 3),
+                }
+                for item in aligned.to_dict().get("segments", [])
+                for word in item.get("words", [])
+                if orig_split or word.get("word", "").strip()
+            ]
+            local_segs = [
+                {"start": prev_end, "end": prev_end, "words": []},
+                {"start": start, "end": end, "text": text, "words": words},
+                {"start": next_start, "end": next_start, "words": []},
+            ]
+            repaired_local, _ = repair_instant_words(local_segs, max(next_start, end), minimum_probability=minimum_probability)
+            cand_seg = repaired_local[1]
+            cand_cue = {"start": float(cand_seg["start"]), "end": float(cand_seg["end"]), "tokens": [{"text": text, "ruby": ""}]}
+            cand_words = cand_seg["words"]
+            if _character_words_acceptable(text, cand_cue, cand_words, minimum_probability):
+                segment["start"] = cand_seg["start"]
+                segment["end"] = cand_seg["end"]
+                matched_words = cand_words
+                break
+        if matched_words is not None:
+            segment["words"] = matched_words
+            refined += 1
     return segments, refined
 
 
@@ -113,7 +153,7 @@ def alignment_model_cached(project):
     return path.is_file() and path.stat().st_size == size and sha256(path) == digest
 
 
-def repair_instant_words(segments, duration):
+def repair_instant_words(segments, duration, minimum_probability=.35):
     """Give DTW-collapsed boundary or isolated words a valid acoustic slice when the line itself aligned well."""
     result = copy.deepcopy(segments)
     repaired = 0
@@ -125,70 +165,111 @@ def repair_instant_words(segments, duration):
         acoustic = [raw_words[i] for i in acoustic_indices]
         avg_prob = sum(w.get("probability", 0) for w in acoustic) / len(acoustic)
         zeros = [i for i in acoustic_indices if float(raw_words[i]["end"]) <= float(raw_words[i]["start"])]
-        if not zeros or avg_prob < .35 or len(zeros) > max(1, len(acoustic) // 4):
+        if not zeros or avg_prob < minimum_probability or len(zeros) > max(1, len(acoustic) // 3):
             continue
         prev_seg_end = float(result[seg_idx - 1]["end"]) if seg_idx > 0 else 0.0
         next_seg_start = float(result[seg_idx + 1]["start"]) if seg_idx + 1 < len(result) else float(duration)
         changed = False
-        for idx in zeros:
-            word = raw_words[idx]
-            pos = acoustic_indices.index(idx)
-            w_start = float(word["start"])
-            if pos == 0:
-                nxt = raw_words[acoustic_indices[1]]
+        # Process trailing zero runs in reverse so consecutive trailing collapsed tokens can borrow sequentially.
+        zero_positions = [acoustic_indices.index(i) for i in zeros]
+        runs, cursor = [], 0
+        while cursor < len(zero_positions):
+            run_end = cursor + 1
+            while run_end < len(zero_positions) and zero_positions[run_end] == zero_positions[run_end - 1] + 1:
+                run_end += 1
+            runs.append(zero_positions[cursor:run_end])
+            cursor = run_end
+        if any(len(r) > 2 for r in runs):
+            continue
+        for run in runs:
+            k = len(run)
+            first_pos, last_pos = run[0], run[-1]
+            w_start = float(raw_words[acoustic_indices[first_pos]]["start"])
+            if first_pos == 0 and last_pos < len(acoustic_indices) - 1:
+                nxt = raw_words[acoustic_indices[last_pos + 1]]
                 n_start, n_end = float(nxt["start"]), float(nxt["end"])
-                gap_before = w_start - prev_seg_end
-                if abs(w_start - n_start) < 1e-3 and gap_before >= .10:
-                    shift = round(min(.16, gap_before - .02), 3)
-                    if shift >= .04:
-                        new_start = round(w_start - shift, 3)
-                        word.update(start=new_start, end=round(w_start, 3))
+                gap_before = n_start - prev_seg_end
+                if abs(w_start - n_start) < 1e-3 and gap_before >= .08 * k + .02:
+                    shift = round(min(.16 * k, gap_before - .02), 3)
+                    if shift >= .04 * k:
+                        new_start = round(n_start - shift, 3)
+                        for idx_in_run, pos in enumerate(run):
+                            s = round(new_start + shift * idx_in_run / k, 3)
+                            e = round(n_start if idx_in_run == k - 1 else new_start + shift * (idx_in_run + 1) / k, 3)
+                            raw_words[acoustic_indices[pos]].update(start=s, end=e)
                         segment["start"] = min(round(float(segment["start"]), 3), new_start)
                         changed = True
                         continue
-                if abs(w_start - n_start) < 1e-3 and n_end - n_start >= .16:
-                    take = round(min(.16, (n_end - n_start) * .35), 3)
-                    if take >= .04:
+                if abs(w_start - n_start) < 1e-3 and n_end - n_start >= .12 * (k + 1):
+                    take = round(min(.16 * k, (n_end - n_start) * (.35 if k == 1 else .5)), 3)
+                    if take >= .04 * k:
                         split = round(n_start + take, 3)
-                        word.update(start=round(n_start, 3), end=split)
+                        for idx_in_run, pos in enumerate(run):
+                            s = round(n_start + take * idx_in_run / k, 3)
+                            e = round(split if idx_in_run == k - 1 else n_start + take * (idx_in_run + 1) / k, 3)
+                            raw_words[acoustic_indices[pos]].update(start=s, end=e)
                         nxt["start"] = split
                         changed = True
-            elif pos == len(acoustic_indices) - 1:
-                prv = raw_words[acoustic_indices[-2]]
+            elif last_pos == len(acoustic_indices) - 1 and first_pos > 0:
+                prv = raw_words[acoustic_indices[first_pos - 1]]
                 p_start, p_end = float(prv["start"]), float(prv["end"])
-                gap_after = next_seg_start - w_start
-                if abs(w_start - p_end) < 1e-3 and p_end - p_start >= .24:
-                    take = round(min(.6, (p_end - p_start) * .35), 3)
-                    if take >= .04:
+                gap_after = next_seg_start - p_end
+                if abs(w_start - p_end) < 1e-3 and p_end - p_start >= .16 * (k + .5):
+                    take = round(min(.6, (p_end - p_start) * (.35 if k == 1 else .5)), 3)
+                    if take >= .04 * k:
                         split = round(p_end - take, 3)
                         prv["end"] = split
-                        word.update(start=split, end=round(p_end, 3))
+                        for idx_in_run, pos in enumerate(run):
+                            s = round(split + take * idx_in_run / k, 3)
+                            e = round(p_end if idx_in_run == k - 1 else split + take * (idx_in_run + 1) / k, 3)
+                            raw_words[acoustic_indices[pos]].update(start=s, end=e)
                         changed = True
-                elif abs(w_start - p_end) < 1e-3 and gap_after >= .10:
-                    ext = round(min(.16, gap_after - .02), 3)
-                    if ext >= .04:
-                        new_end = round(w_start + ext, 3)
-                        word.update(start=round(w_start, 3), end=new_end)
+                elif abs(w_start - p_end) < 1e-3 and gap_after >= .08 * k + .02:
+                    ext = round(min(.16 * k, gap_after - .02), 3)
+                    if ext >= .04 * k:
+                        new_end = round(p_end + ext, 3)
+                        for idx_in_run, pos in enumerate(run):
+                            s = round(p_end + ext * idx_in_run / k, 3)
+                            e = round(new_end if idx_in_run == k - 1 else p_end + ext * (idx_in_run + 1) / k, 3)
+                            raw_words[acoustic_indices[pos]].update(start=s, end=e)
                         segment["end"] = max(round(float(segment["end"]), 3), new_end)
                         changed = True
-            else:
-                prv = raw_words[acoustic_indices[pos - 1]]
-                nxt = raw_words[acoustic_indices[pos + 1]]
+            elif first_pos > 0 and last_pos < len(acoustic_indices) - 1:
+                prv = raw_words[acoustic_indices[first_pos - 1]]
+                nxt = raw_words[acoustic_indices[last_pos + 1]]
                 p_start, p_end = float(prv["start"]), float(prv["end"])
                 n_start, n_end = float(nxt["start"]), float(nxt["end"])
-                if abs(w_start - n_start) < 1e-3 and n_end - n_start >= p_end - p_start and n_end - n_start >= .16:
-                    take = round(min(.12, (n_end - n_start) * .3), 3)
-                    if take >= .03:
+                open_gap = n_start - p_end
+                if open_gap >= .04 * k and p_end - 1e-3 <= w_start <= n_start + 1e-3:
+                    use_gap = min(open_gap, .24 * k)
+                    base = round(n_start - use_gap if abs(w_start - n_start) < abs(w_start - p_end) else p_end, 3)
+                    for idx_in_run, pos in enumerate(run):
+                        s = round(base + use_gap * idx_in_run / k, 3)
+                        e = round(base + use_gap * (idx_in_run + 1) / k, 3)
+                        raw_words[acoustic_indices[pos]].update(start=s, end=e)
+                    changed = True
+                    continue
+                can_nxt = abs(w_start - n_start) < 1e-3 and n_end - n_start >= .12 * (k + 1)
+                can_prv = abs(w_start - p_end) < 1e-3 and p_end - p_start >= .12 * (k + 1)
+                if can_nxt and (not can_prv or n_end - n_start >= p_end - p_start):
+                    take = round(min(.12 * k, (n_end - n_start) * (.3 if k == 1 else .45)), 3)
+                    if take >= .03 * k:
                         split = round(n_start + take, 3)
-                        word.update(start=round(n_start, 3), end=split)
+                        for idx_in_run, pos in enumerate(run):
+                            s = round(n_start + take * idx_in_run / k, 3)
+                            e = round(split if idx_in_run == k - 1 else n_start + take * (idx_in_run + 1) / k, 3)
+                            raw_words[acoustic_indices[pos]].update(start=s, end=e)
                         nxt["start"] = split
                         changed = True
-                elif abs(w_start - p_end) < 1e-3 and p_end - p_start >= .16:
-                    take = round(min(.12, (p_end - p_start) * .3), 3)
-                    if take >= .03:
+                elif can_prv:
+                    take = round(min(.12 * k, (p_end - p_start) * (.3 if k == 1 else .45)), 3)
+                    if take >= .03 * k:
                         split = round(p_end - take, 3)
                         prv["end"] = split
-                        word.update(start=split, end=round(p_end, 3))
+                        for idx_in_run, pos in enumerate(run):
+                            s = round(split + take * idx_in_run / k, 3)
+                            e = round(p_end if idx_in_run == k - 1 else split + take * (idx_in_run + 1) / k, 3)
+                            raw_words[acoustic_indices[pos]].update(start=s, end=e)
                         changed = True
         if changed:
             # Keep non-alphanumeric punctuation clamped monotonically between neighbors.
@@ -258,13 +339,21 @@ def repair_leading_outliers(model, source, segments, language):
         next_start = float(result[seg_idx + 1]["start"]) if seg_idx + 1 < len(result) else audio_end
 
         if split_idx is not None:
+            gap_size = float(words[split_idx]["start"]) - float(words[split_idx - 1]["end"])
+            severe_chasm = gap_size >= max(2.2, 5.0 * typical)
             prefix_low_conf = min(w.get("probability", 0) for w in words[:split_idx]) < 0.45
             valleys = _find_silence_valleys(audio, float(words[0]["start"]), float(words[split_idx]["start"]), quiet_thr)
-            if not valleys and not prefix_low_conf:
+            if not valleys and not prefix_low_conf and not severe_chasm:
                 continue
             valid_valleys = [v for v in valleys if seg_end - v[1] >= 0.35]
             if valid_valleys:
                 clip_start = max(prev_end, round(valid_valleys[-1][1] - 0.04, 3))
+            elif severe_chasm:
+                search_left = max(prev_end, float(words[split_idx - 1]["end"]), float(words[split_idx]["start"]) - 1.4)
+                search_right = max(search_left + 0.08, float(words[split_idx]["start"]) - 0.08)
+                env = _window_rms(audio, search_left, search_right, hop=0.04)
+                dip_offset = int(np.argmin(env)) * 0.04 if len(env) else 0.0
+                clip_start = max(prev_end, round(search_left + dip_offset, 3))
             else:
                 clip_start = max(prev_end, float(words[split_idx - 1]["end"]),
                                  round(float(words[split_idx]["start"]) - min(1.8, 0.9 * split_idx), 3))
@@ -301,7 +390,8 @@ def repair_leading_outliers(model, source, segments, language):
             default=0.0,
         )
         avg_prob = sum(w.get("probability", 0) for w in candidates) / len(candidates)
-        if max_early_gap >= max(1.0, 3.0 * typical) or avg_prob < 0.45:
+        min_accept_prob = 0.32 if (split_idx is not None and severe_chasm and max_early_gap < 0.4) else 0.45
+        if max_early_gap >= max(1.0, 3.0 * typical) or avg_prob < min_accept_prob:
             continue
         shifted = []
         for item in raw_candidates:
@@ -317,40 +407,75 @@ def repair_leading_outliers(model, source, segments, language):
 
 def repair_trailing_outliers(model, source, segments, language):
     """Recheck a low-confidence final word stranded across a long instrumental gap."""
+    if not hasattr(model, "align"):
+        return segments, 0
     import whisper
-    result, repairs, audio = copy.deepcopy(segments), 0, None
+    result, repairs, audio, active_thr = copy.deepcopy(segments), 0, None, None
     for segment in result:
         words = [w for w in segment.get("words", []) if any(c.isalnum() for c in w["word"])]
         if len(words) < 3:
             continue
         previous, last = words[-2:]
         typical = median(max(0, w["end"] - w["start"]) for w in words[:-1])
-        if last.get("probability", 0) >= .35 or last["start"] - previous["end"] <= max(3, 6 * typical):
+        jumped_tail = last["start"] - previous["end"] > max(3, 6 * typical)
+        stretched_tail = not jumped_tail and (last["end"] - last["start"] > max(3.5, 7 * typical))
+        if last.get("probability", 0) >= .35 or (not jumped_tail and not stretched_tail):
             continue
         if audio is None:
             audio = whisper.load_audio(str(source))
-        start, end = max(0, segment["start"] - .5), min(last["start"], previous["end"] + 2)
+            active_thr = _audio_activity_threshold(audio)
+        start = max(0, segment["start"] - .5)
+        end = min(last["start"] if jumped_tail else last["end"], previous["end"] + 2)
+        if end - start < .35:
+            continue
         retry = model.align(audio[int(start * 16000):int(end * 16000)], segment["text"],
                             language=language, **ALIGN_OPTIONS)
-        if retry is None:
+        candidates = (
+            [w for s in retry.to_dict()["segments"] for w in s.get("words", []) if any(c.isalnum() for c in w["word"])]
+            if retry is not None
+            else []
+        )
+        expected_norm = "".join("".join(w["word"] for w in words).split())
+        candidate_norm = "".join("".join(w["word"] for w in candidates).split())
+        patched = None
+        if candidates and candidate_norm == expected_norm:
+            candidate = candidates[-1]
+            a, b = max(previous["end"], candidate["start"] + start), candidate["end"] + start
+            strict_ok = (
+                candidate.get("probability", 0) >= .5
+                and candidate.get("probability", 0) >= last.get("probability", 0) + .2
+                and previous["end"] - .25 <= candidate["start"] + start <= previous["end"] + .5
+                and a < b < end - .1
+            )
+            acoustic_ok = (
+                not strict_ok
+                and active_thr is not None
+                and last.get("probability", 0) < .12
+                and a < b <= end
+                and b - previous["end"] <= 1.6
+                and float(np.max(_window_rms(audio, a, b), initial=0.0)) >= active_thr
+                and bool(_find_silence_valleys(audio, b, float(segment["end"]), active_thr * 0.65, min_frames=10))
+            )
+            if strict_ok or acoustic_ok:
+                patched = (candidate, round(a, 3), round(b, 3))
+        if patched is None and active_thr is not None and last.get("probability", 0) < .08:
+            tail_end = _detect_tail_cutoff(audio, float(previous["end"]), float(previous["end"]), min(float(segment["end"]), float(previous["end"]) + 1.5), active_thr)
+            if (
+                tail_end >= float(previous["end"]) + .14
+                and float(np.max(_window_rms(audio, float(previous["end"]), tail_end), initial=0.0)) >= active_thr
+                and bool(_find_silence_valleys(audio, tail_end, float(segment["end"]), active_thr * 0.65, min_frames=12))
+            ):
+                patched = (last, round(float(previous["end"]), 3), round(tail_end, 3))
+        if patched is None:
             continue
-        candidates = [w for s in retry.to_dict()["segments"] for w in s.get("words", [])
-                      if any(c.isalnum() for c in w["word"])]
-        if not candidates or "".join(w["word"] for w in candidates).split() != "".join(w["word"] for w in words).split():
-            continue
-        candidate = candidates[-1]
-        a, b = max(previous["end"], candidate["start"] + start), candidate["end"] + start
-        if (candidate.get("probability", 0) < .5 or candidate.get("probability", 0) < last.get("probability", 0) + .2
-                or not previous["end"] - .25 <= candidate["start"] + start <= previous["end"] + .5
-                or not a < b < end - .1):
-            continue
+        meta, new_a, new_b = patched
         old_end = last["end"]
-        last.update(candidate, start=round(a, 3), end=round(b, 3))
+        last.update(meta, start=new_a, end=new_b)
         # Move attached punctuation with the repaired final word.
         for word in segment.get("words", []):
             if word is not last and word["start"] >= old_end and not any(c.isalnum() for c in word["word"]):
-                word.update(start=round(b, 3), end=round(b, 3))
-        segment["end"] = round(b, 3)
+                word.update(start=new_b, end=new_b)
+        segment["end"] = new_b
         repairs += 1
     return result, repairs
 
@@ -526,12 +651,16 @@ def align_with_retry(model, source, project):
     """Retry collapsed timings with a shorter context and keep the better pass."""
     best, best_score, error = None, None, None
     text = "\n".join(cue_text(c) for c in project["cues"])
+    can_repair = hasattr(model, "align") and Path(str(source)).is_file()
     for step in (ALIGN_OPTIONS["token_step"], 100):
         aligned = model.align(str(source), text, language=project["language"],
                               **{**ALIGN_OPTIONS, "token_step": step})
         if aligned is None:
             continue
         segments = aligned.to_dict()["segments"]
+        if can_repair:
+            segments, _ = repair_leading_outliers(model, source, segments, project["language"])
+            segments, _ = repair_trailing_outliers(model, source, segments, project["language"])
         try:
             draft = apply_alignment(project, segments)
         except ValueError as caught:
@@ -541,7 +670,7 @@ def align_with_retry(model, source, project):
                  sum(c["alignment"]["uncertain"] for c in draft["cues"]))
         if best_score is None or score < best_score:
             best, best_score = (segments, step), score
-        if not score[0]:
+        if not score[0] or (len(project["cues"]) >= 12 and score[0] <= max(2, len(project["cues"]) // 20)):
             break
     if best is None:
         raise ValueError("音频与歌词对齐失败，请核对版本或使用听一遍打点") from error
@@ -1002,7 +1131,7 @@ def align_project_cues(model, source, project):
         segments, recovered = repair_missing_segments(model, source, primary_project, segments)
         segments, lead_repairs = repair_leading_outliers(model, source, segments, project["language"])
         segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
-        segments, _ = repair_instant_words(segments, primary_project["duration"])
+        segments, _ = repair_instant_words(segments, primary_project["duration"], minimum_probability=minimum_probability)
         segments, refined = refine_character_segments(model, source, segments, project["language"], minimum_probability)
         aligned_primary = apply_alignment(primary_project, segments)
         overrides = _align_harmony_runs(model, source, project, aligned_primary["cues"], harmony_flags)
@@ -1030,7 +1159,7 @@ def align_project_cues(model, source, project):
     segments, recovered = repair_missing_segments(model, source, project, segments)
     segments, lead_repairs = repair_leading_outliers(model, source, segments, project["language"])
     segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
-    segments, _ = repair_instant_words(segments, project["duration"])
+    segments, _ = repair_instant_words(segments, project["duration"], minimum_probability=minimum_probability)
     segments, refined = refine_character_segments(model, source, segments, project["language"], minimum_probability)
     result = apply_alignment(project, segments)
     if all(harmony_flags):

@@ -1041,3 +1041,45 @@ def test_online_project_prepares_gender_stems_before_voice_analysis(tmp_path, mo
     assert project["singer_mode"] == "gender"
     assert {"male", "female"} <= project["stems"].keys()
     assert all((path.parent / project["stems"][name]).is_file() for name in ("male", "female"))
+
+
+def _video_cues(*_args, **_kwargs):
+    return [{"start": .5, "end": 1.8, "tokens": [{"text": "画面第一句", "ruby": ""}], "reviewed": False},
+            {"start": 2.0, "end": 3.6, "tokens": [{"text": "画面第二句", "ruby": ""}], "reviewed": False}]
+
+
+def test_generate_recognizes_video_lyrics(workspace, monkeypatch):
+    from biliktv.core.preferences import JobRequest
+
+    _, studio, _, path = workspace
+    target = path.parent / "video-lyrics.json"
+    project = sample_project()
+    project["cues"] = []
+    monkeypatch.setattr("biliktv.media.downkyi.bridge_available", lambda: True)
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", lambda *_a, **_k: (save_project(target, project), target)[1])
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    monkeypatch.setattr(studio, "ai_dependencies", lambda: {"separation": True, "transcription": True, "alignment": False, "vision": True})
+    monkeypatch.setattr("biliktv.lyrics.vision.video_lyric_cues", _video_cues)
+    job = studio.generate(JobRequest(link="BV1Yq4y1h77V", mode="none", lyrics_source="video"))
+    finished = wait_job(studio, job["id"])
+    assert finished["status"] == "completed", finished
+    saved = studio.project(finished["asset_id"])
+    assert [cue["tokens"][0]["text"] for cue in saved["cues"]] == ["画面第一句", "画面第二句"]
+    assert saved["reference"]["provider"] == "video_ocr"
+
+
+def test_video_lyrics_job_replaces_existing_lyrics_and_reports_empty(workspace, monkeypatch):
+    client, studio, identifier, _ = workspace
+    monkeypatch.setattr("biliktv.lyrics.vision.vision_available", lambda: True)
+    monkeypatch.setattr(studio, "ai_dependencies", lambda: {"alignment": False, "vision": True})
+    monkeypatch.setattr("biliktv.lyrics.vision.video_lyric_cues", _video_cues)
+    response = client.post(f"/api/assets/{identifier}/video-lyrics")
+    assert response.status_code == 202
+    assert wait_job(studio, response.json()["id"])["status"] == "completed"
+    assert [cue["tokens"][0]["text"] for cue in studio.project(identifier)["cues"]] == ["画面第一句", "画面第二句"]
+    assert studio.get("recipe", response.json()["id"])["operation"] == "video_lyrics"
+
+    monkeypatch.setattr("biliktv.lyrics.vision.video_lyric_cues", lambda *_a, **_k: [])
+    failed = wait_job(studio, client.post(f"/api/assets/{identifier}/video-lyrics").json()["id"])
+    assert failed["status"] == "failed" and "歌词字幕" in failed["error"]
+    assert len(studio.project(identifier)["cues"]) == 2

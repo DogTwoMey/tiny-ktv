@@ -115,6 +115,7 @@ export default function MixWorkbench({
   const [stemName, setStemName] = useState("harmony");
   const [previewJobId, setPreviewJobId] = useState("");
   const [previewAssetId, setPreviewAssetId] = useState("");
+  const [trackedJobId, setTrackedJobId] = useState("");
   const [readyPreset, setReadyPreset] = useState<PreparedPreset>();
 
   const stemInput = useRef<HTMLInputElement>(null);
@@ -134,6 +135,16 @@ export default function MixWorkbench({
       (job.project_id || job.source_asset_id || job.asset_id) === asset.id &&
       (job.status === "queued" || job.status === "running"),
   );
+  const trackedJob = trackedJobId ? jobs.find((job) => job.id === trackedJobId) : undefined;
+  const pendingJob =
+    activeJob || (trackedJob && (trackedJob.status === "queued" || trackedJob.status === "running") ? trackedJob : undefined);
+
+  const handleStemJob = (launched: Job) => {
+    setTrackedJobId(launched.id);
+    setMessage("");
+    setError("");
+    onJob(launched);
+  };
 
   const loadProduction = async (applyPreset?: PreparedPreset) => {
     try {
@@ -159,8 +170,35 @@ export default function MixWorkbench({
         ["separate", "stem"].includes(job.operation || "") &&
         job.status === "completed",
     )?.id;
+    setTrackedJobId("");
+    setMessage("");
+    setError("");
     void loadProduction();
   }, [asset.id]);
+
+  useEffect(() => {
+    if (activeJob && ["separate", "stem"].includes(activeJob.operation || "") && !trackedJobId) {
+      setTrackedJobId(activeJob.id);
+    }
+  }, [activeJob?.id, activeJob?.operation, trackedJobId]);
+
+  useEffect(() => {
+    if (!trackedJob || trackedJob.status === "queued" || trackedJob.status === "running") return;
+    setTrackedJobId("");
+    if (trackedJob.status === "failed" || trackedJob.status === "cancelled") {
+      if (pendingPresetRef.current?.jobId === trackedJob.id) {
+        pendingPresetRef.current = undefined;
+      }
+      setMessage("");
+      setError(trackedJob.status === "cancelled" ? "分轨处理已取消。" : trackedJob.error || "分轨处理失败，请重试。");
+    }
+  }, [trackedJob?.id, trackedJob?.status]);
+
+  useEffect(() => {
+    if (!message) return;
+    const timer = window.setTimeout(() => setMessage(""), 8000);
+    return () => window.clearTimeout(timer);
+  }, [message]);
 
   // Reload stems automatically when separation or external stem import completes.
   useEffect(() => {
@@ -347,8 +385,7 @@ export default function MixWorkbench({
           split_harmony: needHarmony,
         });
         pendingPresetRef.current = { jobId: job.id, ids, label };
-        onJob(job);
-        setMessage(`正在提取「${label}」所需分轨，完成后将自动切换。`);
+        handleStemJob(job);
       } catch (cause) {
         setError((cause as Error).message);
       } finally {
@@ -384,9 +421,9 @@ export default function MixWorkbench({
           {message}
         </Alert>
       )}
-      {activeJob && (
-        <Alert severity="info" sx={{ mb: 2 }}>
-          后台处理中：{activeJob.stage || activeJob.title}（播放试听不受影响）
+      {pendingJob && (
+        <Alert severity="info" icon={<CircularProgress size={18} />} sx={{ mb: 2 }}>
+          后台处理中：{pendingJob.stage || pendingJob.title}（播放试听不受影响）
         </Alert>
       )}
       {readyPreset && (
@@ -522,8 +559,7 @@ export default function MixWorkbench({
                       split_voices: willSplitVoices,
                       split_harmony: splitHarmony,
                     });
-                    onJob(job);
-                    setMessage("已加入分轨提取队列，完成后将自动挂载到混音台。");
+                    handleStemJob(job);
                   } catch (cause) {
                     setError((cause as Error).message);
                   } finally {
@@ -598,8 +634,7 @@ export default function MixWorkbench({
                         try {
                           if (dirtyRef.current) await persistMix();
                           const uploaded = await uploadBinary<{ id: string }>(selected, selected.name);
-                          onJob(await post<Job>(`/assets/${asset.id}/stems`, { upload_id: uploaded.id, name: stemName }));
-                          setMessage("外部分轨已上传，正在对齐导入。");
+                          handleStemJob(await post<Job>(`/assets/${asset.id}/stems`, { upload_id: uploaded.id, name: stemName }));
                         } catch (cause) {
                           setError((cause as Error).message);
                         } finally {

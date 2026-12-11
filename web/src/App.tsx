@@ -168,19 +168,32 @@ export default function App() {
   // #endregion
 
   // #region State Sync (SSE + Visibility Fallback)
+  const refreshInFlightRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
+
   const refresh = useCallback(async () => {
+    if (refreshInFlightRef.current) {
+      refreshQueuedRef.current = true;
+      return;
+    }
+    refreshInFlightRef.current = true;
     try {
-      const value = await api<StudioState>("/state");
-      setState({ ...value, settings: { ...defaults, ...value.settings } });
-      setConnected(true);
-      setError("");
-      setReady(true);
-      setAuthOpen(false);
+      do {
+        refreshQueuedRef.current = false;
+        const value = await api<StudioState>("/state");
+        setState({ ...value, settings: { ...defaults, ...value.settings } });
+        setConnected(true);
+        setError("");
+        setReady(true);
+        setAuthOpen(false);
+      } while (refreshQueuedRef.current);
     } catch (cause) {
       setConnected(false);
       const problem = cause as ApiError;
       if (problem.status === 401 || problem.status === 403) setAuthOpen(true);
       else setError(problem.message);
+    } finally {
+      refreshInFlightRef.current = false;
     }
   }, []);
 
@@ -488,6 +501,14 @@ export default function App() {
   );
   const runningJobCount = processingJobs(state.jobs).length;
 
+  useEffect(() => {
+    if (runningJobCount === 0) return;
+    const fastTimer = setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 2000);
+    return () => clearInterval(fastTimer);
+  }, [runningJobCount, refresh]);
+
   const navItems: { id: StudioPage; label: string; short: string; icon: React.ReactNode }[] = [
     { id: "library", label: "我的曲库", short: "曲库", icon: <LibraryMusicRounded /> },
     { id: "stage", label: "KTV 欢唱房", short: "欢唱房", icon: <MicRounded /> },
@@ -639,26 +660,37 @@ export default function App() {
                 「{jobTitle(failure, state.library)}」处理未完成：{failure.error || "请检查网络或本地运行环境后重试"}
               </Alert>
             )}
-            {completion && (
-              <Alert
-                severity="success"
-                sx={{ mb: 2 }}
-                onClose={() => setCompletion(undefined)}
-                action={
-                  <Button
-                    size="small"
-                    onClick={() => {
-                      openJob(completion);
-                      setCompletion(undefined);
-                    }}
+            {completion &&
+              (() => {
+                const dest = jobDestination(completion, state.library);
+                const sameActiveWorkbench =
+                  currentRoute.page === "studio" &&
+                  dest?.route.page === "studio" &&
+                  dest.route.assetId === currentRoute.assetId &&
+                  !dest.route.task &&
+                  dest.route.tab === (currentRoute.tab || "mix");
+                if (sameActiveWorkbench) return null;
+                return (
+                  <Alert
+                    severity="success"
+                    sx={{ mb: 2 }}
+                    onClose={() => setCompletion(undefined)}
+                    action={
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          openJob(completion);
+                          setCompletion(undefined);
+                        }}
+                      >
+                        {dest?.label || "立即查看"}
+                      </Button>
+                    }
                   >
-                    {jobDestination(completion, state.library)?.label || "立即查看"}
-                  </Button>
-                }
-              >
-                「{jobTitle(completion, state.library)}」处理已完成！
-              </Alert>
-            )}
+                    「{jobTitle(completion, state.library)}」处理已完成！
+                  </Alert>
+                );
+              })()}
 
             <Suspense
               fallback={

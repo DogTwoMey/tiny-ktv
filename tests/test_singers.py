@@ -190,3 +190,52 @@ def test_reanalysis_preserves_valid_opposite_gender_overlap(tmp_path):
     validate(result)
     assert [cue["role"] for cue in result["cues"]] == ["male", "female"]
     assert result["cues"][0]["role_score"] == 0
+
+
+def test_auto_role_names_never_duplicate_on_cluster_reorder_while_preserving_custom_names():
+    from biliktv.media.singers import _display_names
+
+    previous = {
+        "cues": [
+            {"singer_id": "female-1"},
+            {"singer_id": "female-2"},
+            {"singer_id": "female-4"},
+            {"singer_id": "female-4"},
+            {"singer_id": "female-5"},
+            {"singer_id": "female-6"},
+        ],
+        "singers": {
+            "female-1": {"display_name": "女声 1", "color": "#FF91C3"},
+            "female-2": {"display_name": "墨清弦", "color": "#123456"},
+            "female-4": {"display_name": "女声 4", "color": "#F1BE77"},
+            "female-5": {"display_name": "女声 5", "color": "#FB7185"},
+            "female-6": {"display_name": "女声 6", "color": "#C084FC"},
+        },
+    }
+    # Reordered clusters: new female-6 overlaps old female-4, while new female-4 is a fresh cluster
+    new_cues = [
+        {"singer_id": "female-1"},
+        {"singer_id": "female-3"},
+        {"singer_id": "female-6"},
+        {"singer_id": "female-6"},
+        {"singer_id": "female-4"},
+        {"singer_id": "female-5"},
+    ]
+    names = _display_names(previous, new_cues, "voices")
+    display_list = [v["display_name"] for v in names.values()]
+    assert len(display_list) == len(set(display_list))
+    assert names["female-3"] == {"display_name": "墨清弦", "color": "#123456"}
+    assert names["female-4"]["display_name"] == "女声 4"
+    assert names["female-6"]["display_name"] == "女声 6"
+    assert names["female-4"]["color"] != names["female-6"]["color"]
+
+
+def test_short_identical_refrain_pair_does_not_spawn_spurious_singer_cluster():
+    a = unit_vector(np.array([1.0, 0.0, 0.0, 0.0]))
+    b = unit_vector(np.array([0.0, 1.0, 0.0, 0.0]))
+    hook = unit_vector(np.array([0.48, 0.0, 0.87, 0.0]))
+    items = [(0, a), (1, a), (2, b), (3, b), (4, hook), (5, hook)]
+    meta = [("第一句甲", 3.5), ("第二句甲", 3.8), ("第一句乙", 3.4), ("第二句乙", 3.6), ("你可还记得", 1.8), ("你可还记得", 1.9)]
+    groups = cluster_embeddings(items, distance_threshold=0.47, max_singers=8, line_meta=meta)
+    assert len(groups) == 2
+

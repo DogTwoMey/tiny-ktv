@@ -43,6 +43,7 @@ export default function RecordingReview({
   const [clip, setClip] = useState<Blob>();
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [trackedJobId, setTrackedJobId] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const reference = useRef<HTMLAudioElement>(null);
   const voice = useRef<HTMLAudioElement>(null);
@@ -87,6 +88,24 @@ export default function RecordingReview({
   }, [asset.id]);
 
   useEffect(() => {
+    if (activeJob && !trackedJobId) setTrackedJobId(activeJob.id);
+  }, [activeJob?.id, trackedJobId]);
+
+  useEffect(() => {
+    if (!trackedJobId) return;
+    const tracked = jobs.find((j) => j.id === trackedJobId);
+    if (!tracked || ["queued", "running"].includes(tracked.status)) return;
+    setTrackedJobId("");
+    if (tracked.status === "completed") {
+      void load();
+      setMessage("练习录音已保存，可在上方选择回听与对比音高。");
+    } else {
+      setMessage("");
+      setError(tracked.status === "cancelled" ? "录音保存已取消。" : tracked.error || "录音保存失败。");
+    }
+  }, [jobs, trackedJobId]);
+
+  useEffect(() => {
     if (latestJob) void load();
   }, [latestJob?.id]);
 
@@ -118,14 +137,13 @@ export default function RecordingReview({
   const upload = async (file: Blob, name: string) => {
     if (file.size > 256 * 1024 ** 2) throw new Error("练习录音最多 256 MiB。");
     const uploaded = await uploadBinary<{ id: string }>(file, name);
-    onJob(
-      await post<Job>(`/assets/${asset.id}/practice-recordings`, {
-        upload_id: uploaded.id,
-        revision: project.revision,
-        offset: Number(offset),
-      }),
-    );
-    setMessage("录音正在保存，可在任务面板查看进度。");
+    const job = await post<Job>(`/assets/${asset.id}/practice-recordings`, {
+      upload_id: uploaded.id,
+      revision: project.revision,
+      offset: Number(offset),
+    });
+    setTrackedJobId(job.id);
+    onJob(job);
   };
 
   const startRecording = async () => {

@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
 import { creationDefaults, isCompleteSource, mergeCreationDefaults, smartLyricsSource } from "./features/library/creation";
+import { describeAssetCard } from "./features/library/LibraryView";
 import QuickCreateCard from "./features/library/QuickCreateCard";
 import { jobDestination, jobTitle, visibleJobs } from "./jobs";
 import { defaults, hasAvailableSource, type Asset, type Job, type StudioCapabilities } from "./types";
@@ -138,4 +139,54 @@ it("advances review through remaining items and stops after the last confirmatio
   expect(nextReviewIndex([{}, { reviewed: true }], 1)).toBe(0);
   expect(nextReviewIndex([{ reviewed: true }, { reviewed: true }], 1)).toBe(-1);
   expect(nextReviewIndex([], 0)).toBe(-1);
+});
+
+it("summarizes compact song cards with tuning, stem breakdown, musical key, and lyric progress", () => {
+  const richSong: Asset = {
+    id: "karma",
+    title: "FUZI × MAAS - Circle of Karma",
+    kind: "project",
+    created_at: 1,
+    duration: 266,
+    language: "en",
+    artist: "FUZI × MAAS",
+    cue_count: 59,
+    word_timed_count: 59,
+    reviewed_count: 59,
+    has_stems: true,
+    stem_kinds: ["instrumental", "harmony", "male", "female"],
+    singer_count: 3,
+    has_harmony: true,
+    musical_key: "Cm",
+    mix_key: -3,
+    mix_tempo: 0.95,
+  };
+  const summary = describeAssetCard(richSong, 2);
+  expect(summary.metaItems).toEqual(["英语", "4:26"]);
+  expect(summary.tuningItems).toEqual(["-3 半音", "0.95×"]);
+  expect(summary.badges.map((b) => b.label)).toEqual([
+    "男女声分轨 · 3角色 + 和声",
+    "59 句逐字 · 已校完",
+    "Cm 调 · 和弦谱",
+    "2 个成片",
+  ]);
+
+  const unalignedSong: Asset = {
+    id: "todo",
+    title: "布虎记",
+    kind: "project",
+    created_at: 2,
+    duration: 268,
+    language: "zh",
+    artist: "洛天依",
+    cue_count: 55,
+    has_stems: false,
+    todo: { align: 4, "lyrics-review": 12 },
+  };
+  const pendingSummary = describeAssetCard(unalignedSong, 0);
+  expect(pendingSummary.metaItems).toEqual(["洛天依", "中文", "4:28"]);
+  expect(pendingSummary.badges).toEqual([
+    { label: "原声媒体", tone: "muted" },
+    { label: "55 句 · 4 待对齐", tone: "warning" },
+  ]);
 });

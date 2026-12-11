@@ -178,7 +178,12 @@ export interface Project {
   lyrics_search?: { status: string; message?: string };
   singers?: Record<string, { display_name: string; color?: string }>;
   singer_identity?: SingerIdentityAnalysis;
-  singer_analysis?: Record<string, unknown>;
+  singer_analysis?: {
+    mode?: string;
+    assigned?: number;
+    uncertain?: number;
+    [key: string]: unknown;
+  };
   role_colors?: Partial<Record<LyricRole, string>>;
   singer_mode?: "off" | "gender" | "voices";
   subtitle_style?: LyricStyle;
@@ -221,7 +226,7 @@ export interface Settings {
   theme: "dark" | "light" | "system";
   default_mode: "all" | "none" | "male" | "female";
   default_key: number;
-  lyrics_source: "online" | "transcribe" | "import" | "none";
+  lyrics_source: "online" | "transcribe" | "import" | "video" | "none";
   language: LanguageCode;
   model: "turbo" | "small" | "large-v3";
   singer_mode: "off" | "gender" | "voices";
@@ -257,9 +262,17 @@ export interface Asset {
   created_at: number;
   duration?: number;
   language?: string;
+  artist?: string | null;
   cue_count?: number;
+  word_timed_count?: number;
+  reviewed_count?: number;
   has_stems?: boolean;
+  stem_kinds?: string[];
+  singer_count?: number;
   has_harmony?: boolean;
+  musical_key?: string | null;
+  mix_key?: number;
+  mix_tempo?: number;
   readiness?: string[];
   todo?: Partial<Record<WorkspaceTask, number>>;
   production?: { format?: string; mix?: Partial<MixSettings> };
@@ -290,6 +303,7 @@ export interface StudioCapabilities {
     separation?: boolean;
     transcription?: boolean;
     alignment?: boolean;
+    vision?: boolean;
   };
   output?: boolean;
   production?: boolean;

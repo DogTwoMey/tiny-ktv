@@ -1,6 +1,14 @@
 import { expect, it } from "vitest";
-import { activeEditorJob, visibleJobs, libraryProjects, projectAsset, processingJobs, jobDestination } from "./jobs";
-import type { Asset, Job } from "./types";
+import {
+  activeEditorJob,
+  describeCompletedEditorJob,
+  visibleJobs,
+  libraryProjects,
+  projectAsset,
+  processingJobs,
+  jobDestination,
+} from "./jobs";
+import type { Asset, Job, Project } from "./types";
 
 it("groups outputs by project ID and keeps same-title projects separate", () => {
   const project: Asset = { id: "one", kind: "project", title: "Song", created_at: 1 };
@@ -62,4 +70,64 @@ it("locks only the project with a queued or running job and releases it on compl
   expect(activeEditorJob([{ ...queued, status: "completed" }, unrelated], "song")).toBeUndefined();
   expect(activeEditorJob([{ ...queued, status: "failed" }, unrelated], "song")).toBeUndefined();
   expect(activeEditorJob([unrelated], "song")).toBeUndefined();
+});
+
+it("summarizes terminal singer and alignment jobs truthfully from reloaded project state", () => {
+  const baseProject: Project = {
+    version: 3,
+    title: "布虎记",
+    language: "zh",
+    video: "video.mp4",
+    audio: "audio.wav",
+    duration: 268,
+    key: 0,
+    cues: [
+      { start: 10, end: 14, tokens: [{ text: "第一句", ruby: "" }], reviewed: true },
+      { start: 15, end: 19, tokens: [{ text: "第二句", ruby: "" }], reviewed: true },
+    ],
+  };
+  const singerJob: Job = {
+    id: "s1",
+    title: "布虎记 · 演唱者识别",
+    operation: "singers",
+    status: "completed",
+    stage: "完成",
+    created_at: 10,
+    asset_id: "song",
+  };
+
+  expect(
+    describeCompletedEditorJob(singerJob, {
+      ...baseProject,
+      singers: { "female-1": { display_name: "女声 1" }, "female-2": { display_name: "女声 2" } },
+      singer_analysis: { assigned: 2, uncertain: 0 },
+    }),
+  ).toEqual({
+    text: "演唱者角色识别已完成：已自动着色 2 句歌词（共 2 个角色）。",
+    severity: "success",
+  });
+
+  expect(
+    describeCompletedEditorJob(singerJob, {
+      ...baseProject,
+      cues: baseProject.cues.map((c) => ({ ...c, alignment: { estimated: true } })),
+      singer_analysis: { assigned: 0, uncertain: 0 },
+    }),
+  ).toEqual({
+    text: "当前歌词尚未对齐时间轴（仍为预估时间），请先执行「AI 自动打轴」后再识别演唱角色。",
+    severity: "warning",
+  });
+
+  expect(
+    describeCompletedEditorJob(
+      { ...singerJob, id: "a1", operation: "align", title: "布虎记 · 歌词对齐" },
+      {
+        ...baseProject,
+        cues: [baseProject.cues[0], { ...baseProject.cues[1], alignment: { estimated: true } }],
+      },
+    ),
+  ).toEqual({
+    text: "AI 歌词打轴已完成：已对齐 1 / 2 句歌词时间轴。",
+    severity: "success",
+  });
 });

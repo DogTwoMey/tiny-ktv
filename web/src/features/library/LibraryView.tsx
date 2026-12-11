@@ -35,7 +35,16 @@ import { del, downloadUrl, post, uploadBinary } from "../../api";
 import type { Preflight } from "../../capabilities";
 import { jobDestination, jobTitle, libraryProjects, processingJobs, projectExports, visibleJobs } from "../../jobs";
 import { formatTime } from "../../lyrics";
-import { hasAvailableSource, type Asset, type Job, type Settings, type StudioCapabilities, type StudioTab, type WorkspaceTask } from "../../types";
+import {
+  LANGUAGE_OPTIONS,
+  hasAvailableSource,
+  type Asset,
+  type Job,
+  type Settings,
+  type StudioCapabilities,
+  type StudioTab,
+  type WorkspaceTask,
+} from "../../types";
 import { songContext, type LibraryFilterState } from "../../workspace";
 import QuickCreateCard from "./QuickCreateCard";
 
@@ -47,6 +56,104 @@ const JOB_STATUS_LABELS: Record<Job["status"], string> = {
   failed: "失败",
   cancelled: "已取消",
 };
+
+const LANGUAGE_LABELS: Record<string, string> = Object.fromEntries(
+  LANGUAGE_OPTIONS.filter(([code]) => code !== "auto"),
+);
+const BAND_STEM_IDS = new Set(["drums", "bass", "guitar", "keys", "other"]);
+
+export interface CardBadge {
+  label: string;
+  tone: "ready" | "accent" | "warning" | "muted";
+}
+
+// Build compact, high-density metadata and capability badges for a library song card.
+export function describeAssetCard(asset: Asset, exportCount = 0): {
+  metaItems: string[];
+  tuningItems: string[];
+  badges: CardBadge[];
+} {
+  const metaItems: string[] = [];
+  if (asset.artist && !asset.title.toLocaleLowerCase().includes(asset.artist.toLocaleLowerCase())) {
+    metaItems.push(asset.artist);
+  }
+  if (asset.kind !== "project") {
+    metaItems.push(asset.kind === "bundle" ? "工程压缩包" : asset.kind === "audio" ? "24-bit 音频" : "视频成片");
+  } else if (asset.language && LANGUAGE_LABELS[asset.language]) {
+    metaItems.push(LANGUAGE_LABELS[asset.language]);
+  }
+  if (asset.duration && asset.duration > 0) {
+    metaItems.push(formatTime(asset.duration));
+  }
+
+  const tuningItems: string[] = [];
+  if (asset.mix_key) {
+    tuningItems.push(`${asset.mix_key > 0 ? "+" : ""}${asset.mix_key} 半音`);
+  }
+  if (asset.mix_tempo && Math.abs(asset.mix_tempo - 1) >= 0.01) {
+    tuningItems.push(`${Number(asset.mix_tempo.toFixed(2))}×`);
+  }
+
+  const badges: CardBadge[] = [];
+  if (asset.kind === "project") {
+    const stems = new Set(asset.stem_kinds || (asset.has_stems ? ["instrumental"] : []));
+    const hasGender = stems.has("male") || stems.has("female");
+    const hasHarmonyStem = stems.has("harmony");
+    const hasBand = [...stems].some((id) => BAND_STEM_IDS.has(id));
+    let stemLabel = "原声媒体";
+    let stemTone: CardBadge["tone"] = "muted";
+    if (hasGender) {
+      stemLabel = "男女声分轨";
+      if ((asset.singer_count || 0) > 2) stemLabel += ` · ${asset.singer_count}角色`;
+      if (hasHarmonyStem) stemLabel += " + 和声";
+      stemTone = "ready";
+    } else if (hasHarmonyStem) {
+      stemLabel = "伴奏 + 独立和声";
+      stemTone = "ready";
+    } else if (stems.has("instrumental") || asset.has_stems) {
+      stemLabel = "已分离伴奏";
+      stemTone = "ready";
+    }
+    if (hasBand && stemTone !== "muted") stemLabel += " + 乐器";
+    else if (hasBand) {
+      stemLabel = "含外部乐器轨";
+      stemTone = "ready";
+    }
+    badges.push({ label: stemLabel, tone: stemTone });
+
+    const total = asset.cue_count || 0;
+    const unaligned = asset.todo?.align || 0;
+    if (!total) {
+      badges.push({ label: "待添加歌词", tone: "warning" });
+    } else if (unaligned > 0) {
+      badges.push({ label: `${total} 句 · ${unaligned} 待对齐`, tone: "warning" });
+    } else {
+      const hasWordTiming = (asset.word_timed_count || 0) >= Math.ceil(total * 0.5);
+      const kind = hasWordTiming ? "逐字" : "行级";
+      const reviewed = asset.reviewed_count ?? Math.max(0, total - (asset.todo?.["lyrics-review"] ?? total));
+      if (reviewed >= total) {
+        badges.push({ label: `${total} 句${kind} · 已校完`, tone: "ready" });
+      } else if (reviewed > 0) {
+        badges.push({ label: `${total} 句${kind} · 已校 ${reviewed}/${total}`, tone: "muted" });
+      } else {
+        badges.push({ label: `${total} 句${kind}轴`, tone: "muted" });
+      }
+    }
+
+    if (asset.has_harmony) {
+      badges.push({
+        label: asset.musical_key ? `${asset.musical_key} 调 · 和弦谱` : "含和弦谱",
+        tone: "accent",
+      });
+    }
+  }
+
+  if (exportCount > 0) {
+    badges.push({ label: `${exportCount} 个成片`, tone: "accent" });
+  }
+
+  return { metaItems, tuningItems, badges };
+}
 
 export function JobListPanel({
   jobs,
@@ -297,7 +404,7 @@ export default function LibraryView({
         <div>
           <Typography variant="h5">我的曲库</Typography>
           <Typography variant="body2" color="text.secondary">
-            {projects.length ? `共 ${projects.length} 首歌曲 · 点击「去欢唱」立即开唱，或点「编辑歌曲」调整伴奏与歌词` : "制作完成的歌曲会自动收纳在这里"}
+            {projects.length ? `共 ${projects.length} 首歌曲 · 点击「去欢唱」立即开唱，「点歌」加入队列，或点「编辑」调整伴奏与歌词` : "制作完成的歌曲会自动收纳在这里"}
           </Typography>
         </div>
         <Button startIcon={<FileUploadOutlined />} variant="outlined" size="small" onClick={() => setImportOpen(true)}>
@@ -363,47 +470,15 @@ export default function LibraryView({
         )
       ) : (
         <div className="asset-grid">
-          {filtered.map((asset, index) => {
+          {filtered.map((asset) => {
             const exports = projectExports(asset.id, assets);
             const activeJobs = processingJobs(jobs).filter(
               (job) => (job.project_id || job.source_asset_id || job.asset_id) === asset.id,
             );
             const playable = asset.kind !== "bundle";
+            const summary = describeAssetCard(asset, exports.length);
             return (
               <article className="asset-card" key={asset.id} id={`asset-${asset.id}`}>
-                <div className={`asset-cover cover-${index % 4}`}>
-                  <div className="cover-lines" />
-                  <GraphicEqRounded className="cover-symbol" />
-                  <Stack direction="row" spacing={0.75} sx={{ zIndex: 1 }}>
-                    <Chip
-                      size="small"
-                      label={
-                        asset.kind === "project"
-                          ? asset.has_stems
-                            ? "伴奏工程"
-                            : "原声工程"
-                          : asset.kind === "bundle"
-                            ? "压缩包"
-                            : "成片媒体"
-                      }
-                    />
-                    {asset.duration ? <Chip size="small" label={formatTime(asset.duration)} /> : null}
-                  </Stack>
-                  <Tooltip title={playable ? "去 KTV 欢唱房立即开唱" : "下载工程包"}>
-                    <button
-                      className="cover-play"
-                      aria-label={`欢唱 ${asset.title}`}
-                      onClick={() =>
-                        playable
-                          ? leave(asset, () => onSing(asset))
-                          : (window.location.href = downloadUrl(asset.id))
-                      }
-                    >
-                      {playable ? <MicRounded /> : <DownloadRounded />}
-                    </button>
-                  </Tooltip>
-                </div>
-
                 <div className="asset-content">
                   <div className="asset-header-row">
                     <button
@@ -421,30 +496,41 @@ export default function LibraryView({
                     <IconButton
                       size="small"
                       aria-label="更多操作"
+                      sx={{ mt: -0.5, mr: -0.75, flexShrink: 0 }}
                       onClick={(event) => setMenuAnchor({ el: event.currentTarget, asset })}
                     >
                       <MoreVertRounded fontSize="small" />
                     </IconButton>
                   </div>
 
-                  <Stack direction="row" sx={{ gap: 0.75, flexWrap: "wrap", my: 1 }}>
-                    {asset.kind === "project" && (
-                      <Chip
-                        size="small"
-                        variant="outlined"
-                        color={asset.cue_count ? "default" : "warning"}
-                        label={asset.cue_count ? `${asset.cue_count} 句歌词` : "待添加歌词"}
-                      />
-                    )}
-                    {asset.has_harmony && <Chip size="small" variant="outlined" label="含和弦谱" />}
-                    {exports.length > 0 && <Chip size="small" variant="outlined" color="secondary" label={`${exports.length} 个导出成品`} />}
-                    {asset.readiness?.includes("待对齐") && <Chip size="small" color="warning" variant="outlined" label="歌词待对齐" />}
-                  </Stack>
+                  {(summary.metaItems.length > 0 || summary.tuningItems.length > 0) && (
+                    <div className="asset-meta-line">
+                      {summary.metaItems.length > 0 && <span>{summary.metaItems.join(" · ")}</span>}
+                      {summary.tuningItems.map((tag) => (
+                        <span key={tag} className="asset-tuning-tag">
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {summary.badges.length > 0 && (
+                    <div className="asset-badges">
+                      {summary.badges.map((badge) => (
+                        <span key={badge.label} className={`asset-badge tone-${badge.tone}`}>
+                          {badge.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
 
                   {activeJobs.map((job) => (
-                    <Alert key={job.id} severity="info" sx={{ py: 0, mb: 1 }}>
-                      {job.stage || "处理中…"}
-                    </Alert>
+                    <div key={job.id} className="asset-inline-job">
+                      <Typography variant="caption" color="primary">
+                        {job.stage || "后台处理中…"}
+                      </Typography>
+                      <LinearProgress sx={{ mt: 0.5, height: 3, borderRadius: 2 }} />
+                    </div>
                   ))}
 
                   <div className="asset-primary-actions">
@@ -458,6 +544,18 @@ export default function LibraryView({
                         去欢唱
                       </Button>
                     )}
+                    {playable && (
+                      <Tooltip title="加入欢唱房队列（不离开曲库）">
+                        <Button
+                          variant="outlined"
+                          size="small"
+                          startIcon={<PlaylistAddRounded />}
+                          onClick={() => onQueue(asset)}
+                        >
+                          点歌
+                        </Button>
+                      </Tooltip>
+                    )}
                     {asset.kind !== "bundle" ? (
                       <Button
                         variant="outlined"
@@ -465,7 +563,7 @@ export default function LibraryView({
                         startIcon={<TuneRounded />}
                         onClick={() => leave(asset, () => onOpenStudio(asset))}
                       >
-                        编辑歌曲
+                        编辑
                       </Button>
                     ) : (
                       <Button

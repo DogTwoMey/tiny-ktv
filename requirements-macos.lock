@@ -41,6 +41,8 @@ click==8.5.0
     #   uvicorn
 cloudpickle==3.1.2
     # via joblib
+colorlog==6.12.0
+    # via rapidocr
 cython==3.3.0
     # via diffq
 decorator==5.3.1
@@ -164,6 +166,8 @@ numpy==2.5.3
     #   stable-ts
     #   torchvision
     #   transformers
+omegaconf==2.4.0
+    # via rapidocr
 onnx-weekly==1.24.0.dev20260914
     # via
     #   audio-separator
@@ -176,6 +180,8 @@ openai-whisper==20250625
     # via
     #   bili-ktv (pyproject.toml)
     #   stable-ts
+opencv-python-headless==5.1.0.95
+    # via rapidocr
 packaging==26.3
     # via
     #   audio-separator
@@ -196,6 +202,8 @@ protobuf==7.36.2
     # via
     #   onnx-weekly
     #   onnxruntime
+pyclipper==1.4.0
+    # via rapidocr
 pycparser==3.0
     # via cffi
 pydantic==2.13.5
@@ -217,6 +225,8 @@ pyyaml==6.0.3
     #   ml-collections
     #   transformers
 qrcode==8.2
+    # via bili-ktv (pyproject.toml)
+rapidocr==3.10.1
     # via bili-ktv (pyproject.toml)
 regex==2026.9.10
     # via
@@ -246,6 +256,8 @@ scipy==1.18.1
     #   scikit-learn
 setuptools==84.0.0
     # via torch
+shapely==2.2.0
+    # via rapidocr
 six==1.17.0
     # via audio-separator
 soundfile==0.14.0

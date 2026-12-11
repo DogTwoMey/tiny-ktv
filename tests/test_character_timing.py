@@ -165,3 +165,46 @@ def test_auto_online_alignment_can_use_retained_source_directly(tmp_path, monkey
     alignment.align_project(project(), tmp_path, runner, separate_source=False)
     alignment.align_project(project(), tmp_path, runner)
     assert seen == [("review.wav", True), ("review.wav", False)]
+
+
+def test_space_separated_character_refinement_recovers_long_chinese_lines_when_newline_collapses(monkeypatch):
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_audio=lambda _: np.zeros(80000)))
+    segments = [
+        {
+            "text": "书里糖纸脆了",
+            "start": 0.5,
+            "end": 3.5,
+            "words": [{"word": "书里糖纸", "start": 0.5, "end": 2.3, "probability": 0.8}, {"word": "脆了", "start": 2.3, "end": 3.5, "probability": 0.8}],
+        }
+    ]
+    calls = []
+
+    def align(_clip, text, **options):
+        calls.append((text, options["original_split"]))
+        if options["original_split"]:
+            return SimpleNamespace(
+                to_dict=lambda: {
+                    "segments": [
+                        {"words": [{"word": ch, "start": 0.0 if ch in ("糖", "了") else i * 0.4, "end": 0.0 if ch in ("糖", "了") else (i + 1) * 0.4, "probability": 0.6}]}
+                        for i, ch in enumerate("书里糖纸脆了")
+                    ]
+                }
+            )
+        return SimpleNamespace(
+            to_dict=lambda: {
+                "segments": [
+                    {
+                        "words": [
+                            {"word": f" {ch}", "start": round(i * 0.45, 3), "end": round((i + 1) * 0.45, 3), "probability": 0.75}
+                            for i, ch in enumerate("书里糖纸脆了")
+                        ]
+                    }
+                ]
+            }
+        )
+
+    result, count = refine_character_segments(SimpleNamespace(align=align), "source.wav", copy.deepcopy(segments), "zh")
+    assert count == 1
+    assert calls == [("书\n里\n糖\n纸\n脆\n了", True), ("书 里 糖 纸 脆 了", False)]
+    assert [w["word"] for w in result[0]["words"]] == list("书里糖纸脆了")
+

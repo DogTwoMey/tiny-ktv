@@ -3,6 +3,7 @@ import {
   Alert,
   Button,
   Chip,
+  CircularProgress,
   IconButton,
   MenuItem,
   Popover,
@@ -30,9 +31,9 @@ import {
   ZoomInRounded,
   ZoomOutRounded,
 } from "@mui/icons-material";
-import { put } from "../../api";
+import { api, put } from "../../api";
 import type { Preflight } from "../../capabilities";
-import { activeEditorJob } from "../../jobs";
+import { activeEditorJob, describeCompletedEditorJob } from "../../jobs";
 import {
   HARMONY_TIMELINE_COLOR,
   activeCues,
@@ -136,7 +137,14 @@ export default function LyricsWorkbench({
   const [textError, setTextError] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
+  const [message, setMessageState] = useState("");
+  const [messageSeverity, setMessageSeverity] = useState<"success" | "info" | "warning">("success");
+  const [trackedJobId, setTrackedJobId] = useState("");
+
+  const setMessage = (next: string, severity: "success" | "info" | "warning" = "success") => {
+    setMessageState(next);
+    setMessageSeverity(severity);
+  };
 
   // Filtering, shifting & timeline zoom
   const [filter, setFilter] = useState(
@@ -175,13 +183,80 @@ export default function LyricsWorkbench({
   const dirtyRef = useRef(false);
   const savingRef = useRef(false);
   const latestProjectRef = useRef(project);
+  const latestAssetIdRef = useRef(asset.id);
+  const mountedRef = useRef(true);
   const timeRef = useRef(time);
 
   latestProjectRef.current = project;
+  latestAssetIdRef.current = asset.id;
   timeRef.current = time;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const activeJob = activeEditorJob(jobs, asset.id);
+  const trackedJob = trackedJobId ? jobs.find((j) => j.id === trackedJobId) : undefined;
+  const pendingJob =
+    activeJob || (trackedJob && (trackedJob.status === "queued" || trackedJob.status === "running") ? trackedJob : undefined);
   const cue = project.cues[selected];
+
+  useEffect(() => {
+    setTrackedJobId("");
+    setMessageState("");
+    setError("");
+  }, [asset.id]);
+
+  useEffect(() => {
+    if (activeJob && !trackedJobId) {
+      setTrackedJobId(activeJob.id);
+    }
+  }, [activeJob?.id, trackedJobId]);
+
+  // Transition live background job state into concrete completion or failure feedback.
+  useEffect(() => {
+    if (!trackedJob || trackedJob.status === "queued" || trackedJob.status === "running") return;
+    setTrackedJobId("");
+    const targetAssetId = asset.id;
+    if (trackedJob.status === "completed" || trackedJob.status === "review") {
+      void (async () => {
+        try {
+          const fresh = await api<Project>(`/assets/${targetAssetId}/project`);
+          if (!mountedRef.current || latestAssetIdRef.current !== targetAssetId) return;
+          if (!dirtyRef.current && !savingRef.current) {
+            latestProjectRef.current = fresh;
+            onProjectChange(fresh);
+          }
+          const summary = describeCompletedEditorJob(trackedJob, fresh);
+          setMessage(summary.text, summary.severity);
+        } catch (cause) {
+          if (mountedRef.current && latestAssetIdRef.current === targetAssetId) {
+            setError((cause as Error).message);
+          }
+        }
+      })();
+    } else if (trackedJob.status === "cancelled") {
+      setMessage("后台处理已取消。", "info");
+    } else {
+      setError(trackedJob.error || "后台处理失败，请重试。");
+    }
+  }, [trackedJob?.id, trackedJob?.status, asset.id]);
+
+  useEffect(() => {
+    if (!message || messageSeverity !== "success") return;
+    const timer = window.setTimeout(() => setMessageState(""), 8000);
+    return () => window.clearTimeout(timer);
+  }, [message, messageSeverity]);
+
+  const handleJob = (launched: Job) => {
+    setTrackedJobId(launched.id);
+    setMessageState("");
+    setError("");
+    onJob(launched);
+  };
 
   // Sync textInput and inline time drafts whenever selected cue or external project revision changes.
   useEffect(() => {
@@ -724,13 +799,13 @@ export default function LyricsWorkbench({
         </Alert>
       )}
       {message && (
-        <Alert severity="success" sx={{ mb: 2 }} onClose={() => setMessage("")}>
+        <Alert severity={messageSeverity} sx={{ mb: 2 }} onClose={() => setMessageState("")}>
           {message}
         </Alert>
       )}
-      {activeJob && (
-        <Alert severity="info" sx={{ mb: 2 }}>
-          正在后台处理：{activeJob.stage || activeJob.title}（可正常播放试听，完成后自动刷新歌词轴）
+      {pendingJob && (
+        <Alert severity="info" icon={<CircularProgress size={18} />} sx={{ mb: 2 }}>
+          正在后台处理：{pendingJob.stage || pendingJob.title}（可正常播放试听，完成后自动刷新歌词轴）
         </Alert>
       )}
       {(() => {
@@ -1703,7 +1778,7 @@ export default function LyricsWorkbench({
         selected={selected}
         cue={cue}
         style={style}
-        activeJob={activeJob}
+        activeJob={pendingJob}
         busy={busy}
         error={error}
         importOpen={importOpen}
@@ -1714,7 +1789,7 @@ export default function LyricsWorkbench({
         isDirty={() => dirtyRef.current}
         setBusy={setBusy}
         setError={setError}
-        setMessage={setMessage}
+        setMessage={(text) => setMessage(text)}
         setImportOpen={setImportOpen}
         setAlignDialogOpen={setAlignDialogOpen}
         setSingerDialogOpen={setSingerDialogOpen}
@@ -1728,7 +1803,7 @@ export default function LyricsWorkbench({
           markDirty(false);
           setSelected(0);
         }}
-        onJob={onJob}
+        onJob={handleJob}
         onOpenSettings={onOpenSettings}
         preflight={preflight}
       />

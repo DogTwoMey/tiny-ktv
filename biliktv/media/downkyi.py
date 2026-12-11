@@ -201,13 +201,14 @@ class DownkyiSession:
 
     def acquire(self, directory: Path, page: int = 1) -> dict:
         target_page = page or self.link.page
-        try:
-            return self._bridge.call("download", id=self.link.id, page=target_page, directory=str(directory))
-        except BridgeError as error:
-            if "（NETWORK）" not in str(error):
-                raise
-            time.sleep(1.2)
-            return self._bridge.call("download", id=self.link.id, page=target_page, directory=str(directory))
+        # NOTE: Each attempt re-requests playurl, so Bilibili may hand out a healthier CDN node.
+        for attempt in range(3):
+            try:
+                return self._bridge.call("download", id=self.link.id, page=target_page, directory=str(directory))
+            except BridgeError as error:
+                if "（NETWORK）" not in str(error) or attempt == 2:
+                    raise
+                time.sleep(1.2 * (attempt + 1))
 
     def close(self) -> None:
         self._bridge.close()

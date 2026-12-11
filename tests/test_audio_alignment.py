@@ -767,3 +767,72 @@ def test_repair_leading_outliers_rescues_interlude_stranded_prefix():
     assert repaired[1]["words"][0]["start"] >= 104.35
     assert repaired[1]["words"][2]["start"] - repaired[1]["words"][1]["end"] < 0.2
 
+
+def test_trailing_outlier_with_spaces_and_vocal_tail_rescued_across_long_outro_silence():
+    import sys
+    import numpy as np
+    from types import SimpleNamespace
+    from biliktv.lyrics.alignment import repair_trailing_outliers
+
+    sr = 16000
+    wav = np.zeros(30 * sr, dtype=np.float32)
+    t = np.arange(30 * sr, dtype=np.float32) / sr
+    tone = 0.14 * np.sin(2 * np.pi * 260 * t)
+    # Singing spans 10.0..15.8s, followed by 10s of outro silence until 26.0s
+    wav[int(10.0 * sr):int(15.8 * sr)] = tone[int(10.0 * sr):int(15.8 * sr)]
+
+    segments = [
+        {
+            "text": "而你突然捧起我 说我回来了",
+            "start": 10.1,
+            "end": 25.3,
+            "words": [
+                {"word": " 而", "start": 10.1, "end": 10.6, "probability": 0.94},
+                {"word": "你", "start": 10.6, "end": 11.2, "probability": 0.99},
+                {"word": "突", "start": 11.2, "end": 11.8, "probability": 0.93},
+                {"word": "然", "start": 11.8, "end": 12.4, "probability": 1.0},
+                {"word": "捧起我", "start": 12.4, "end": 13.5, "probability": 0.8},
+                {"word": " 说", "start": 13.5, "end": 14.3, "probability": 0.6},
+                {"word": "我", "start": 14.3, "end": 14.7, "probability": 0.86},
+                {"word": "回", "start": 14.7, "end": 15.1, "probability": 0.99},
+                {"word": "来了", "start": 25.3, "end": 25.3, "probability": 0.0},
+            ],
+        }
+    ]
+
+    def fake_align(_clip, _text, **_kwargs):
+        return SimpleNamespace(
+            to_dict=lambda: {
+                "segments": [
+                    {
+                        "words": [
+                            {"word": "而", "start": 0.5, "end": 1.0, "probability": 0.9},
+                            {"word": "你", "start": 1.0, "end": 1.6, "probability": 0.9},
+                            {"word": "突", "start": 1.6, "end": 2.2, "probability": 0.9},
+                            {"word": "然", "start": 2.2, "end": 2.8, "probability": 0.9},
+                            {"word": "捧起我", "start": 2.8, "end": 3.9, "probability": 0.8},
+                            {"word": "说", "start": 3.9, "end": 4.7, "probability": 0.7},
+                            {"word": "我", "start": 4.7, "end": 5.1, "probability": 0.8},
+                            {"word": "回", "start": 5.1, "end": 5.5, "probability": 0.9},
+                            {"word": "来了", "start": 5.5, "end": 6.1, "probability": 0.25},
+                        ]
+                    }
+                ]
+            }
+        )
+
+    old_whisper = sys.modules.get("whisper")
+    sys.modules["whisper"] = SimpleNamespace(load_audio=lambda _: wav)
+    try:
+        repaired, count = repair_trailing_outliers(SimpleNamespace(align=fake_align), "vocals.wav", segments, "zh")
+    finally:
+        if old_whisper is None:
+            sys.modules.pop("whisper", None)
+        else:
+            sys.modules["whisper"] = old_whisper
+
+    assert count == 1
+    assert 15.1 <= repaired[0]["end"] <= 15.9
+    assert repaired[0]["words"][-1]["start"] < repaired[0]["words"][-1]["end"]
+
+

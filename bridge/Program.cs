@@ -177,11 +177,50 @@ sealed class MemoryCookies : IBilibiliCookieProvider
 
 static class MediaDownload
 {
+    static readonly string[] OfficialHosts = { "bilivideo.com", "bilivideo.cn", "bilibili.com", "akamaized.net" };
+    // NOTE: Bilibili playurl hands out third-party PCDN nodes (often on ports 4483/8082); keep them as last resort.
+    static readonly string[] PcdnHosts = { "mountaintoys.cn", "szbdyd.com" };
+
+    const double MinBytesPerSecond = 96 * 1024;
+
+    static bool HostIn(Uri uri, IEnumerable<string> domains) =>
+        domains.Any(d => uri.Host.Equals(d, StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith("." + d, StringComparison.OrdinalIgnoreCase));
+
+    // NOTE: Official upos nodes 302 to rotating third-party edge domains, so redirect targets only need to be public hosts.
+    static bool IsPublicHost(Uri uri)
+    {
+        var host = uri.IdnHost.TrimEnd('.');
+        if (IPAddress.TryParse(host.Trim('[', ']'), out var ip))
+        {
+            if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal || ip.IsIPv6Multicast)
+                return false;
+            var b = ip.MapToIPv4().GetAddressBytes();
+            return ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork
+                || !(b[0] is 0 or 10 or 127 || b[0] >= 224 || (b[0] == 169 && b[1] == 254) || (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168) || (b[0] == 100 && b[1] is >= 64 and <= 127));
+        }
+        return host.Contains('.') && !new[] { "localhost", "local", "lan", "internal", "home.arpa" }
+            .Any(s => host.Equals(s, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + s, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // Lower is better: official upos/cn-* nodes, then official MCDN, then PCDN.
+    static int Rank(string address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri)) return 9;
+        if (HostIn(uri, PcdnHosts)) return 3;
+        if (uri.Host.Contains(".mcdn.", StringComparison.OrdinalIgnoreCase) || !uri.IsDefaultPort) return 2;
+        return HostIn(uri, OfficialHosts) ? 0 : 9;
+    }
+
     // Media requests never receive the account Cookie header. Validate each redirect.
     public static async Task Fetch(string address, IReadOnlyList<string> backups, string target, CancellationToken ct)
     {
-        foreach (var candidate in new[] { address }.Concat(backups))
+        var candidates = new[] { address }.Concat(backups).Where(c => !string.IsNullOrEmpty(c))
+            .Distinct().Select((c, i) => (c, i)).OrderBy(x => Rank(x.c)).ThenBy(x => x.i).Select(x => x.c).ToList();
+        bool debug = Environment.GetEnvironmentVariable("BILIKTV_BRIDGE_DEBUG") == "1";
+        for (int index = 0; index < candidates.Count; index++)
         {
+            var candidate = candidates[index];
+            bool hasFallback = index + 1 < candidates.Count;
             try
             {
                 using var handler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false };
@@ -189,11 +228,12 @@ static class MediaDownload
                 var uri = new Uri(candidate);
                 for (int redirect = 0; redirect < 6; redirect++)
                 {
-                    bool trusted = new[] { "bilivideo.com", "bilivideo.cn", "bilibili.com", "akamaized.net" }
-                        .Any(d => uri.Host == d || uri.Host.EndsWith("." + d, StringComparison.OrdinalIgnoreCase));
-                    if (!trusted || uri.UserInfo.Length != 0 || !uri.IsDefaultPort || uri.Scheme is not ("https" or "http"))
+                    bool trusted = redirect == 0 ? HostIn(uri, OfficialHosts) || HostIn(uri, PcdnHosts) : IsPublicHost(uri);
+                    if (debug) Console.Error.WriteLine($"media hop {uri.Scheme}://{uri.Host}:{uri.Port} trusted={trusted}");
+                    if (!trusted || uri.UserInfo.Length != 0 || uri.Scheme is not ("https" or "http"))
                         throw new HttpRequestException();
-                    if (uri.Scheme == "http") uri = new UriBuilder(uri) { Scheme = "https", Port = -1 }.Uri;
+                    // NOTE: CDN nodes on custom ports (e.g. MCDN :8082) serve TLS on the same port.
+                    if (uri.Scheme == "http") uri = new UriBuilder(uri) { Scheme = "https", Port = uri.IsDefaultPort ? -1 : uri.Port }.Uri;
                     using var request = new HttpRequestMessage(HttpMethod.Get, uri);
                     request.Headers.Referrer = new Uri("https://www.bilibili.com/");
                     request.Headers.UserAgent.ParseAdd("Mozilla/5.0");
@@ -207,6 +247,7 @@ static class MediaDownload
                     await using var output = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None, 131072, true);
                     var buffer = new byte[131072];
                     long total = 0;
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
                     while (true)
                     {
                         stall.CancelAfter(TimeSpan.FromSeconds(60));
@@ -214,6 +255,10 @@ static class MediaDownload
                         if (count == 0) break;
                         await output.WriteAsync(buffer.AsMemory(0, count), ct);
                         total += count;
+                        // NOTE: Some PCDN nodes trickle bytes forever; give up so a fallback (or a fresh playurl retry) can win.
+                        double elapsed = clock.Elapsed.TotalSeconds;
+                        if (hasFallback ? elapsed > 15 && total / elapsed < MinBytesPerSecond : elapsed > 30 && total / elapsed < MinBytesPerSecond / 3)
+                            throw new HttpRequestException();
                     }
                     if (total == 0 || response.Content.Headers.ContentLength is { } expected && expected != total)
                         throw new HttpRequestException();
@@ -222,6 +267,7 @@ static class MediaDownload
             }
             catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException)
             {
+                if (debug) Console.Error.WriteLine($"media candidate {index} failed: {e.GetType().Name} {(e as HttpRequestException)?.StatusCode}");
                 File.Delete(target);
                 ct.ThrowIfCancellationRequested();
             }

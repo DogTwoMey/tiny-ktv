@@ -66,10 +66,9 @@ export default function SongStudio({
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "dirty" | "error">("saved");
   const [exportOpen, setExportOpen] = useState(initialTask === "output");
   const loadSeq = useRef(0);
-  const seenCompletedJobRef = useRef<string | undefined>(undefined);
-  const saveStatusRef = useRef(saveStatus);
+  const seenJobStatusesRef = useRef<Map<string, Job["status"]>>(new Map());
+  const pendingReloadRef = useRef(false);
   const localActionsRef = useRef<EditActions | undefined>(undefined);
-  saveStatusRef.current = saveStatus;
 
   const registerActions = useCallback(
     (actions: EditActions) => {
@@ -98,12 +97,8 @@ export default function SongStudio({
 
   useEffect(() => {
     setProject(undefined);
-    seenCompletedJobRef.current = jobs.find(
-      (j) =>
-        (j.project_id || j.source_asset_id || j.asset_id) === asset.id &&
-        ["singers", "align", "separate", "stem", "lyrics", "harmony"].includes(j.operation || "") &&
-        j.status === "completed",
-    )?.id;
+    seenJobStatusesRef.current = new Map(jobs.map((j) => [j.id, j.status]));
+    pendingReloadRef.current = false;
     void loadProject();
     return () => {
       loadSeq.current++;
@@ -112,17 +107,22 @@ export default function SongStudio({
 
   // Reload project seamlessly when background AI operations complete and editor is clean.
   useEffect(() => {
-    const latest = jobs.find(
-      (j) =>
+    const prev = seenJobStatusesRef.current;
+    for (const j of jobs) {
+      if (
         (j.project_id || j.source_asset_id || j.asset_id) === asset.id &&
         ["singers", "align", "separate", "stem", "lyrics", "harmony"].includes(j.operation || "") &&
-        j.status === "completed",
-    );
-    if (!latest || latest.id === seenCompletedJobRef.current) return;
-    if (saveStatusRef.current === "dirty" || saveStatusRef.current === "saving") return;
-    seenCompletedJobRef.current = latest.id;
+        j.status === "completed" &&
+        prev.get(j.id) !== "completed"
+      ) {
+        pendingReloadRef.current = true;
+      }
+    }
+    seenJobStatusesRef.current = new Map(jobs.map((j) => [j.id, j.status]));
+    if (!pendingReloadRef.current || saveStatus === "dirty" || saveStatus === "saving") return;
+    pendingReloadRef.current = false;
     void loadProject();
-  }, [jobs, asset.id]);
+  }, [jobs, asset.id, saveStatus]);
 
   if (!project) {
     return (
@@ -175,6 +175,7 @@ export default function SongStudio({
                 <Typography variant="caption" color="text.secondary">
                   {project.cues.length} 句歌词 ·{" "}
                   {project.stems && (project.stems.instrumental || project.stems.vocals) ? "已分离伴奏" : "原声媒体"}
+                  {Object.keys(project.singers || {}).length > 0 ? ` · ${Object.keys(project.singers || {}).length} 个角色` : ""}
                   {project.harmony?.analysis?.segments?.length ? " · 含和弦谱" : ""}
                 </Typography>
               </Stack>

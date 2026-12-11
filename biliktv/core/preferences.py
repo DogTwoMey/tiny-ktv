@@ -13,7 +13,7 @@ class Preferences(BaseModel):
     theme: Literal["dark", "light", "system"] = "light"
     default_mode: Literal["all", "none", "male", "female"] = "all"
     default_key: int = Field(default=0, ge=-12, le=12)
-    lyrics_source: Literal["online", "transcribe", "import", "none"] = "transcribe"
+    lyrics_source: Literal["online", "transcribe", "import", "video", "none"] = "transcribe"
     language: LanguageCode = "auto"
     model: WhisperModelId = "turbo"
     singer_mode: Literal["off", "gender", "voices"] = "gender"
@@ -35,7 +35,7 @@ class JobRequest(BaseModel):
     key: int = Field(default=0, ge=-12, le=12)
     separation_quality: Literal["standard", "quality"] = "standard"
     separation_model: Literal["vocal", "gender"] | None = None
-    lyrics_source: Literal["online", "transcribe", "import", "none"] = "transcribe"
+    lyrics_source: Literal["online", "transcribe", "import", "video", "none"] = "transcribe"
     lyrics_song: str = Field(default="", max_length=200)
     lyrics_artist: str = Field(default="", max_length=100)
     lyrics_text: str = Field(default="", max_length=10000)

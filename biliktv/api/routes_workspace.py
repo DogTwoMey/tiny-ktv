@@ -176,6 +176,11 @@ def align(identifier: str, value: AlignInput | None = None, ctx: AppContext = De
     return ctx.studio.align(identifier, value.model_dump(exclude_none=True, exclude_unset=True) if value else None)
 
 
+@router.post("/api/assets/{identifier}/video-lyrics", status_code=202)
+def video_lyrics(identifier: str, ctx: AppContext = Depends(get_ctx)):
+    return ctx.studio.video_lyrics(identifier)
+
+
 @router.post("/api/assets/{identifier}/singers", status_code=202)
 def singers(identifier: str, value: SingerInput, ctx: AppContext = Depends(get_ctx)):
     return ctx.studio.identify_singers(identifier, value.mode)

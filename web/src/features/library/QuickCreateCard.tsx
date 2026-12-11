@@ -186,7 +186,8 @@ export default function QuickCreateCard({
     !busy &&
     hasSource &&
     (options.lyrics !== "online" || (Boolean(lyricsSong.trim()) && capabilities.online_lyrics !== false)) &&
-    (options.lyrics !== "import" || Boolean(lyricsText.trim()));
+    (options.lyrics !== "import" || Boolean(lyricsText.trim())) &&
+    (options.lyrics !== "video" || capabilities.ai?.vision !== false);
 
   const linkPlaceholder = remoteReady
     ? activeProvider?.placeholder || "粘贴在线视频链接或分享文案…"
@@ -382,7 +383,7 @@ export default function QuickCreateCard({
                 <Typography variant="subtitle2" sx={{ mb: 1 }}>
                   2. 歌词准备方式
                 </Typography>
-                <div className="choice-cards four-col">
+                <div className="choice-cards five-col">
                   <button
                     type="button"
                     className={`choice-card ${options.lyrics === "transcribe" ? "active" : ""}`}
@@ -412,11 +413,22 @@ export default function QuickCreateCard({
                   </button>
                   <button
                     type="button"
+                    className={`choice-card ${options.lyrics === "video" ? "active" : ""}`}
+                    onClick={() => choose("lyrics", "video")}
+                  >
+                    <strong>
+                      识别画面歌词
+                      {capabilities.ai?.vision === false && <Chip size="small" label="需组件" sx={{ ml: 0.5 }} />}
+                    </strong>
+                    <span>读取视频自带的歌词字幕（OCR），按显示时间打轴</span>
+                  </button>
+                  <button
+                    type="button"
                     className={`choice-card ${options.lyrics === "none" ? "active" : ""}`}
                     onClick={() => choose("lyrics", "none")}
                   >
                     <strong>暂不加歌词</strong>
-                    <span>原视频已有内嵌字幕，或进工作台后再补</span>
+                    <span>原视频已有内嵌字幕且无需逐句编辑，或进工作台后再补</span>
                   </button>
                 </div>
               </div>

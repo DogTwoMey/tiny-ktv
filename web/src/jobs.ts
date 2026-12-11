@@ -1,4 +1,5 @@
-import type { Asset, Job } from "./types";
+import { isHarmonyCue } from "./lyrics";
+import type { Asset, Job, Project } from "./types";
 import type { WorkspaceRoute } from "./workspace";
 
 export function jobTitle(job: Job, assets: Asset[]) {
@@ -35,6 +36,45 @@ export function activeEditorJob(jobs: Job[], assetId: string): Job | undefined {
       (job.project_id || job.source_asset_id || job.asset_id) === assetId &&
       (job.status === "queued" || job.status === "running"),
   );
+}
+
+// Summarize concrete completion feedback once an editor background job finishes and project data reloads.
+export function describeCompletedEditorJob(
+  job: Job,
+  project: Project,
+): { text: string; severity: "success" | "info" | "warning" } {
+  if (job.operation === "singers") {
+    const assigned = typeof project.singer_analysis?.assigned === "number" ? project.singer_analysis.assigned : 0;
+    const roleCount = Object.keys(project.singers || {}).length;
+    const hasTimed = project.cues.some((c) => !isHarmonyCue(c) && !c.alignment?.estimated && c.end > c.start);
+    if (job.title.includes("参考身份匹配") && project.singer_identity) {
+      return { text: "参考声纹匹配已完成，角色结果已同步。", severity: "success" };
+    }
+    if (assigned > 0) {
+      return {
+        text: `演唱者角色识别已完成：已自动着色 ${assigned} 句歌词${roleCount > 0 ? `（共 ${roleCount} 个角色）` : ""}。`,
+        severity: "success",
+      };
+    }
+    if (!hasTimed) {
+      return {
+        text: "当前歌词尚未对齐时间轴（仍为预估时间），请先执行「AI 自动打轴」后再识别演唱角色。",
+        severity: "warning",
+      };
+    }
+    return {
+      text: "已完成演唱者分析，但各句声部能量接近，未自动改写角色（可手动指定）。",
+      severity: "info",
+    };
+  }
+  if (job.operation === "align") {
+    const alignedCount = project.cues.filter((c) => !c.alignment?.estimated).length;
+    return {
+      text: `AI 歌词打轴已完成：已对齐 ${alignedCount} / ${project.cues.length} 句歌词时间轴。`,
+      severity: "success",
+    };
+  }
+  return { text: `后台处理已完成：${job.title}`, severity: "success" };
 }
 
 export function projectAsset(asset: Asset, assets: Asset[]): Asset {

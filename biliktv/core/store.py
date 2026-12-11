@@ -35,6 +35,10 @@ def acquire_worker_lock(path: Path):
         raise
 
 
+_NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+_TRACK_KINDS = ("instrumental", "harmony", "male", "female", "drums", "bass", "guitar", "keys", "other")
+
+
 class ProjectSummaryCache:
     """Cache parsed project readiness and revision hashes by file stat signature."""
 
@@ -58,11 +62,34 @@ class ProjectSummaryCache:
             preview_name = project.get("preview", "preview.mp4")
             playable = (path.parent / preview_name).is_file()
             cues = project["cues"]
-            segments = ((project.get("harmony") or {}).get("analysis") or {}).get("segments", [])
+            harmony_analysis = (project.get("harmony") or {}).get("analysis") or {}
+            segments = harmony_analysis.get("segments", [])
+            stems = project.get("stems") or {}
+            stem_kinds = [k for k in _TRACK_KINDS if isinstance(stems.get(k), str) and stems[k]]
+            mix = project.get("mix_settings") or {}
+            mix_key = mix.get("key", project.get("key", 0))
+            mix_tempo = mix.get("tempo", 1.0)
+            key_obj = harmony_analysis.get("key")
+            musical_key = (
+                f"{_NOTE_NAMES[key_obj['root']]}{'m' if key_obj.get('mode') == 'minor' else ''}"
+                if isinstance(key_obj, dict) and type(key_obj.get("root")) is int and 0 <= key_obj["root"] < 12
+                else None
+            )
+            artist = ((project.get("reference") or {}).get("artist") or "").strip() or None
+            word_timed_count = sum(bool(cue.get("words")) for cue in cues)
+            reviewed_count = sum(
+                bool(cue.get("reviewed"))
+                and not bool(
+                    (cue.get("alignment") or {}).get("estimated")
+                    or (cue.get("alignment") or {}).get("uncertain")
+                    or (cue.get("alignment") or {}).get("word_detail") == "unavailable"
+                )
+                for cue in cues
+            )
             todo = {
                 "import": int(not cues),
                 "align": sum(bool((cue.get("alignment") or {}).get("estimated")) for cue in cues),
-                "lyrics-review": sum(not cue.get("reviewed") for cue in cues),
+                "lyrics-review": len(cues) - reviewed_count,
                 "harmony-review": sum(not seg.get("reviewed") for seg in segments),
             }
             readiness = ["可编辑", "可播放" if playable else "媒体不可用"]
@@ -77,9 +104,17 @@ class ProjectSummaryCache:
                 "preview_name": preview_name,
                 "duration": project["duration"],
                 "language": project["language"],
+                "artist": artist,
                 "cue_count": len(cues),
-                "has_stems": bool(project.get("stems", {}).get("instrumental")),
+                "word_timed_count": word_timed_count,
+                "reviewed_count": reviewed_count,
+                "has_stems": bool(stems.get("instrumental")),
+                "stem_kinds": stem_kinds,
+                "singer_count": len(project.get("singers") or {}),
                 "has_harmony": bool(segments),
+                "musical_key": musical_key,
+                "mix_key": int(mix_key) if type(mix_key) in (int, float) else 0,
+                "mix_tempo": round(float(mix_tempo), 2) if type(mix_tempo) in (int, float) else 1.0,
                 "readiness": readiness,
                 "todo": todo,
             }

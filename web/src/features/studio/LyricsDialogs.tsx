@@ -19,7 +19,7 @@ import {
 import { FileUploadOutlined, SearchRounded } from "@mui/icons-material";
 import { api, post } from "../../api";
 import type { OperationRequest, Preflight } from "../../capabilities";
-import { parseLrc, reflowCues, roleLabels, singerTimelineColor, timingWarning } from "../../lyrics";
+import { isHarmonyCue, parseLrc, reflowCues, roleLabels, singerTimelineColor, timingWarning } from "../../lyrics";
 import {
   lyricCandidates,
   normalizeLyricSongTitle,
@@ -95,7 +95,7 @@ export default function LyricsDialogs({
   onOpenSettings,
   preflight,
 }: Props) {
-  const [importTab, setImportTab] = useState<"paste" | "online">(project.lyrics_search ? "online" : "paste");
+  const [importTab, setImportTab] = useState<"paste" | "online" | "video">(project.lyrics_search ? "online" : "paste");
   const [importText, setImportText] = useState("");
   const [lineLimit, setLineLimit] = useState(14);
   const [trustMaster, setTrustMaster] = useState(false);
@@ -114,6 +114,10 @@ export default function LyricsDialogs({
   );
   const [fonts, setFonts] = useState<string[]>([]);
   const lyricFileRef = useRef<HTMLInputElement>(null);
+  const hasTimedCues = useMemo(
+    () => project.cues.some((c) => !isHarmonyCue(c) && !c.alignment?.estimated && c.end > c.start),
+    [project.cues],
+  );
 
   useEffect(() => {
     if (!styleDialogOpen || fonts.length > 0) return;
@@ -213,6 +217,21 @@ export default function LyricsDialogs({
     }
   };
 
+  const handleRecognizeVideoLyrics = async () => {
+    setBusy("video-lyrics");
+    setError("");
+    try {
+      if (isDirty()) await persistEdits();
+      onJob(await post<Job>(`/assets/${asset.id}/video-lyrics`));
+      setImportOpen(false);
+      setMessage("已开始识别画面歌词，完成后会自动替换当前歌词。");
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy("");
+    }
+  };
+
   const handleRunAlign = async () => {
     setBusy("align");
     setError("");
@@ -249,7 +268,6 @@ export default function LyricsDialogs({
       const job = await post<Job>(`/assets/${asset.id}/align`, { ...options, trust_master: alignTrusted });
       onJob(job);
       setAlignDialogOpen(false);
-      setMessage("已启动 AI 逐字对齐，后台完成后将自动更新歌词轴。");
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
@@ -271,9 +289,24 @@ export default function LyricsDialogs({
           <Tabs value={importTab} onChange={(_, v) => setImportTab(v)} sx={{ mb: 2 }}>
             <Tab value="paste" label="粘贴 LRC / 纯文本文件" />
             <Tab value="online" label="联网检索原版歌词" />
+            <Tab value="video" label="识别视频画面歌词" />
           </Tabs>
 
-          {importTab === "online" ? (
+          {importTab === "video" ? (
+            <Stack spacing={2}>
+              <Typography variant="body2" color="text.secondary">
+                适用于视频本身带有歌词字幕的 MV / 翻唱。本地 OCR 会逐帧读取画面文字，自动忽略水印、标题和翻译行，
+                按字幕在画面上出现的时间生成歌词行；已缓存对齐模型时还会自动与音轨逐字对齐。
+              </Typography>
+              {capabilities.ai?.vision === false ? (
+                <Alert severity="warning">当前安装缺少画面文字识别组件（rapidocr），请在工作室主机安装完整 AI 环境。</Alert>
+              ) : (
+                project.cues.length > 0 && (
+                  <Alert severity="info">识别成功后会替换当前工程的全部歌词行。</Alert>
+                )
+              )}
+            </Stack>
+          ) : importTab === "online" ? (
             <Stack spacing={2}>
               {capabilities.online_lyrics === false ? (
                 <Alert
@@ -467,13 +500,24 @@ export default function LyricsDialogs({
           <Button disabled={Boolean(busy)} onClick={() => setImportOpen(false)}>
             取消
           </Button>
-          <Button
-            variant="contained"
-            disabled={Boolean(busy) || !importText.trim()}
-            onClick={() => void handleApplyImportedLyrics()}
-          >
-            {project.cues.length > 0 ? "替换当前工程歌词" : "导入到工程"}
-          </Button>
+          {importTab === "video" ? (
+            <Button
+              variant="contained"
+              disabled={Boolean(busy) || capabilities.ai?.vision === false}
+              startIcon={busy === "video-lyrics" ? <CircularProgress size={16} color="inherit" /> : undefined}
+              onClick={() => void handleRecognizeVideoLyrics()}
+            >
+              开始识别画面歌词
+            </Button>
+          ) : (
+            <Button
+              variant="contained"
+              disabled={Boolean(busy) || !importText.trim()}
+              onClick={() => void handleApplyImportedLyrics()}
+            >
+              {project.cues.length > 0 ? "替换当前工程歌词" : "导入到工程"}
+            </Button>
+          )}
         </DialogActions>
       </Dialog>
 
@@ -528,6 +572,29 @@ export default function LyricsDialogs({
             </Alert>
           )}
           <Stack spacing={2.5} sx={{ pt: 1 }}>
+            {!hasTimedCues && (
+              <Alert
+                severity="warning"
+                action={
+                  <Button
+                    color="inherit"
+                    size="small"
+                    sx={{ whiteSpace: "nowrap" }}
+                    onClick={() => {
+                      setSingerDialogOpen(false);
+                      if (project.cues.length === 0) setImportOpen(true);
+                      else setAlignDialogOpen(true);
+                    }}
+                  >
+                    {project.cues.length === 0 ? "去导入歌词" : "去自动打轴"}
+                  </Button>
+                }
+              >
+                {project.cues.length === 0
+                  ? "当前工程尚无歌词，请先导入歌词并对齐时间轴后再识别演唱角色。"
+                  : "当前歌词尚未对齐时间轴（仍为预估时间），需先完成打轴后才能按每句演唱区间识别角色。"}
+              </Alert>
+            )}
             <div>
               <Typography variant="subtitle2" sx={{ mb: 1 }}>
                 AI 自动识别每句演唱角色
@@ -547,7 +614,7 @@ export default function LyricsDialogs({
                 </TextField>
                 <Button
                   variant="contained"
-                  disabled={Boolean(busy) || Boolean(activeJob)}
+                  disabled={!hasTimedCues || Boolean(busy) || Boolean(activeJob)}
                   sx={{ whiteSpace: "nowrap" }}
                   onClick={async () => {
                     setBusy("singers");
@@ -573,7 +640,6 @@ export default function LyricsDialogs({
                       await persistEdits();
                       onJob(await post<Job>(`/assets/${asset.id}/singers`, { mode: singerMode }));
                       setSingerDialogOpen(false);
-                      setMessage("正在后台识别演唱者角色，完成后将自动着色。");
                     } catch (c) {
                       setError((c as Error).message);
                     } finally {

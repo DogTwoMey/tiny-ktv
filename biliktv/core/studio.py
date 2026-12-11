@@ -178,9 +178,17 @@ class Studio:
                         todo=todo,
                         duration=summary["duration"],
                         language=summary["language"],
+                        artist=summary["artist"],
                         cue_count=summary["cue_count"],
+                        word_timed_count=summary["word_timed_count"],
+                        reviewed_count=summary["reviewed_count"],
                         has_stems=summary["has_stems"],
+                        stem_kinds=summary["stem_kinds"],
+                        singer_count=summary["singer_count"],
                         has_harmony=summary["has_harmony"],
+                        musical_key=summary["musical_key"],
+                        mix_key=summary["mix_key"],
+                        mix_tempo=summary["mix_tempo"],
                     )
             elif Path(asset["path"]).is_file():
                 public["readiness"] = ["可下载" if asset["kind"] == "bundle" else "可播放"]
@@ -195,6 +203,7 @@ class Studio:
             "separation": ("torch", "audio_separator", "onnxruntime"),
             "transcription": ("torch", "whisper", "stable_whisper"),
             "alignment": ("torch", "stable_whisper"),
+            "vision": ("rapidocr", "onnxruntime", "cv2"),
         }
         return {kind: all(importlib.util.find_spec(name) is not None for name in names) for kind, names in groups.items()}
 
@@ -676,13 +685,71 @@ class Studio:
             media_only = (
                 operation in ("export", "import", "produce", "preview_mix", "stem", "workspace")
                 or (operation == "harmony" and recipe.get("model", "spectral") == "spectral")
-                or (operation == "generate" and request.get("mode") == "none" and request.get("lyrics_source") not in ("online", "transcribe"))
+                or (operation == "generate" and request.get("mode") == "none" and request.get("lyrics_source") not in ("online", "transcribe", "video"))
             )
             executor = self.media_executor if media_only else self.executor
             self.futures[identifier] = (executor.submit(work), asset_id)
             snapshot = dict(job)
         self.notify("jobs", {"job_id": identifier})
         return snapshot
+
+    # Replace project lyrics with hard-coded subtitles recognized from video frames, then align when possible.
+    def recognize_video_lyrics(self, path: Path, project: dict, runner, progress, *, detect_language: bool = True) -> dict:
+        from ..lyrics.alignment import align_project, alignment_model_cached
+        from ..lyrics.subtitles import annotate
+        from ..lyrics.vision import cues_text, guess_language, video_lyric_cues
+
+        project = copy.deepcopy(project)
+        progress("正在识别画面歌词…")
+        video = self.project_media(path, project, "video")
+        cues = video_lyric_cues(video, project["duration"], project["language"], runner, progress)
+        runner.check()
+        if not cues:
+            project["lyrics_search"] = {"status": "not_found", "message": "画面中没有识别到稳定的歌词字幕，可改用听写打轴或导入歌词。"}
+            progress("未识别到画面歌词")
+            return project
+        text = cues_text(cues)
+        language = guess_language(text) if detect_language else None
+        if language and language != project["language"]:
+            project["language"] = language
+            for cue in cues:
+                cue["tokens"] = annotate("".join(token["text"] for token in cue["tokens"]), language)
+        project["cues"] = cues
+        project["reference"] = {"text": text, "sources": [], "status": "lyrics_found", "provider": "video_ocr", "reviewed": False}
+        project.pop("lyrics_search", None)
+        validate(project)
+        try:
+            if alignment_model_cached(project) and self.ai_dependencies()["alignment"]:
+                progress(f"已识别 {len(cues)} 行画面歌词，正在与音轨对齐…")
+                project = align_project(project, path.parent, runner, progress, separate_source=False)
+                runner.check()
+        except (RuntimeError, ValueError, OSError):
+            runner.check()
+            progress("声学对齐未完成，已保留画面字幕时间，可在歌词时间轴中重新对齐")
+        progress(f"已从画面识别 {len(cues)} 行歌词")
+        return project
+
+    def video_lyrics(self, identifier: str) -> dict:
+        from ..lyrics.vision import vision_available
+
+        if not vision_available():
+            raise ValueError("当前安装缺少画面文字识别组件（rapidocr）；请运行 install-ai 或 uv pip sync 安装完整环境")
+        with self.lock:
+            project = self.project(identifier)
+            path = Path(self.get("asset", identifier)["path"])
+
+            def action(runner, progress, _):
+                result = self.recognize_video_lyrics(path, project, runner, progress, detect_language=False)
+                if (result.get("lyrics_search") or {}).get("status") == "not_found":
+                    raise ValueError("画面中没有识别到稳定的歌词字幕")
+                result.pop("revision", None)
+                result.pop("source_fingerprint", None)
+                with self.lock:
+                    self.check_revision(identifier, project["revision"])
+                    self.write_project_file(path, result)
+                return self.get("asset", identifier)
+
+            return self.submit(project["title"] + " · 识别画面歌词", action, identifier, {"operation": "video_lyrics", "asset_id": identifier})
 
     def generate(self, request: JobRequest) -> dict:
         request = request.model_copy(update={"key": 0})
@@ -707,6 +774,9 @@ class Studio:
             self.require_ai("separation")
         if request.lyrics_source == "transcribe":
             self.require_ai("transcription")
+        if request.lyrics_source == "video":
+            if not self.ai_dependencies()["vision"]:
+                raise ValueError("当前安装缺少画面文字识别组件（rapidocr）；请运行 install-ai 或 uv pip sync 安装完整环境")
         preferences = self.settings()
 
         def action(runner, progress, identifier):
@@ -798,6 +868,9 @@ class Studio:
                         project["lyrics_search"] = {"status": "error", "message": str(error)[:300]}
                         project["reference"] = {"text": "", "sources": [], "status": "error", "song": title, "artist": artist}
                         save_project(path, project)
+                if request.lyrics_source == "video":
+                    project = self.recognize_video_lyrics(path, project, runner, progress, detect_language=request.language == "auto")
+                    save_project(path, project)
                 if request.lyrics_source == "import" and request.lyrics_text.strip():
                     project["cues"] = imported_cues(request.lyrics_text, project["duration"], project["language"], request.lyrics_format or "txt")
                     project["reference"] = {"text": request.lyrics_text, "sources": [], "status": "lyrics_found", "reviewed": False}
@@ -1099,6 +1172,8 @@ class Studio:
                 return result["job"]
             if operation == "align":
                 return self.align(recipe["asset_id"], recipe.get("options"))
+            if operation == "video_lyrics":
+                return self.video_lyrics(recipe["asset_id"])
             if operation == "singers":
                 return self.identify_singers(recipe["asset_id"], recipe.get("mode", "gender"))
             if operation == "produce":

@@ -2,6 +2,7 @@
 import copy
 from pathlib import Path
 from collections import Counter
+import re
 
 import numpy as np
 import soundfile as sf
@@ -84,9 +85,18 @@ def _assign_spectral(cues, features, role):
     return len(confident)
 
 
+_AUTO_ROLE_NAME_RE = re.compile(r"^(?:男声|女声)\s*\d+$")
+
+
+def _norm_lyric_key(cue) -> str:
+    text = "".join(t.get("text", "") for t in cue.get("tokens", []))
+    return "".join(ch for ch in text if ch.isalnum())
+
+
 def _assign_neural(cues, features, role, encoder_name):
     threshold = DEFAULT_THRESHOLDS.get(encoder_name, 0.47)
-    groups = cluster_embeddings(features, distance_threshold=threshold, max_singers=MAX_SINGERS)
+    line_keys = [(_norm_lyric_key(cues[idx]), float(cues[idx]["end"]) - float(cues[idx]["start"])) for idx, _ in features]
+    groups = cluster_embeddings(features, distance_threshold=threshold, max_singers=MAX_SINGERS, line_meta=line_keys)
     for number, members in enumerate(groups, 1):
         for index, score in members:
             cues[index]["singer_id"] = f"{role}-{number}"
@@ -94,7 +104,7 @@ def _assign_neural(cues, features, role, encoder_name):
     return len(groups)
 
 
-# Preserve edited singer names when the new cluster matches earlier cue assignments.
+# Preserve user-edited singer names while keeping auto-numbered role labels unique and sequential.
 def _display_names(previous, cues, mode):
     old_cues = previous["cues"]
     old_names = previous.get("singers", {})
@@ -102,22 +112,32 @@ def _display_names(previous, cues, mode):
     for index, cue in enumerate(cues):
         if cue.get("singer_id"):
             grouped.setdefault(cue["singer_id"], []).append(index)
-    names, claimed = {}, set()
+    names, claimed, used_names = {}, set(), set()
     for singer_id, indices in grouped.items():
         if mode == "gender":
             old_id, existing = singer_id, old_names.get(singer_id, {})
         else:
-            overlaps = Counter(old_cues[index].get("singer_id") for index in indices)
-            old_id, count = overlaps.most_common(1)[0]
+            overlaps = Counter(old_cues[index].get("singer_id") for index in indices if index < len(old_cues))
+            old_id, count = overlaps.most_common(1)[0] if overlaps else (None, 0)
             existing = old_names.get(old_id, {}) if old_id and old_id not in claimed and count * 2 >= len(indices) else {}
-        if existing:
-            claimed.add(old_id)
         gender, number = singer_id.split("-", 1)
         palette = _SINGER_PALETTE.get(gender, ("#B8CCD4",))
+        palette_upper = {c.upper() for c in palette}
+        default_name = f"{'男声' if gender == 'male' else '女声'} {number}"
         default_color = palette[(max(1, int(number)) - 1) % len(palette)]
+
+        raw_name = (existing.get("display_name") or "").strip()
+        is_custom_name = bool(raw_name and not _AUTO_ROLE_NAME_RE.match(raw_name) and raw_name not in used_names)
+        raw_color = (existing.get("color") or "").strip()
+        is_custom_color = bool(raw_color and (is_custom_name or raw_color.upper() not in palette_upper))
+        if is_custom_name or is_custom_color:
+            claimed.add(old_id)
+
+        chosen_name = raw_name if is_custom_name else default_name
+        used_names.add(chosen_name)
         names[singer_id] = {
-            "display_name": existing.get("display_name") or f"{'男声' if gender == 'male' else '女声'} {number}",
-            "color": existing.get("color") or default_color,
+            "display_name": chosen_name,
+            "color": raw_color if is_custom_color else default_color,
         }
     return names
 # endregion

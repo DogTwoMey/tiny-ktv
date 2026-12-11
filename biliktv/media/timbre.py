@@ -298,6 +298,7 @@ def cluster_embeddings(
     *,
     distance_threshold: float = 0.47,
     max_singers: int = 8,
+    line_meta: list[tuple[str, float]] | None = None,
 ) -> list[list[tuple[int, float]]]:
     if len(items) < 2:
         return []
@@ -325,8 +326,24 @@ def cluster_embeddings(
         else:
             break
 
+    confident_candidates = [group for group in clusters if len(group) >= 2]
+    # NOTE: Short identical-text refrain pairs share strong phonetic Fbank activation; dissolve them into attachment pool.
+    if line_meta is not None and len(confident_candidates) > 1 and len(line_meta) == len(items):
+        filtered = [
+            group
+            for group in confident_candidates
+            if not (
+                len(group) == 2
+                and line_meta[group[0]][0]
+                and len({line_meta[p][0] for p in group}) == 1
+                and max(line_meta[p][1] for p in group) < 2.4
+            )
+        ]
+        if filtered:
+            confident_candidates = filtered
+
     confident = sorted(
-        [group for group in clusters if len(group) >= 2],
+        confident_candidates,
         key=lambda group: (-len(group), min(indices[p] for p in group)),
     )[:max_singers]
     if not confident:

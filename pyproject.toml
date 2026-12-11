@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bili-ktv"
-version = "0.9.1"
+version = "0.9.2"
 description = "Local karaoke studio, lyric timeline editor, harmony analyzer, and LAN party room"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -28,6 +28,7 @@ ai = [
   "audioread==3.1.0",
   "librosa==0.11.0",
   "openai-whisper==20250625",
+  "rapidocr==3.10.1",
   "stable-ts==2.19.1",
   "torchaudio>=2.11,<3",
   "transformers==4.57.6",
