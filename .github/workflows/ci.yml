@@ -66,6 +66,9 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "requirements-*.lock"
+      - name: Install CJK subtitle font
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
       - run: uv venv --python 3.12 .venv
       - name: Install core lock + test dependencies
         shell: bash
