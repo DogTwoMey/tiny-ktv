@@ -52,9 +52,9 @@ MIDI 使用 480 ticks/quarter 和固定 120 BPM 编码真实时间，时间分�
 | ChordMini BTC / ChordNet | `.models/harmony/chordmini` | `src/evaluation/test.py`、`config/ChordMini.yaml`；BTC 使用 `checkpoints/btc_model_best.pth`，ChordNet 使用 `checkpoints/2e1d_model_best.pth` | 该目录的 `.venv` |
 | ChordFormer | `.models/harmony/chordformer` | `chord_recognition.py`、`confor_head16.py`、`data/submission_chord_list.txt`、`cache_data/` 下五个 `chordformer_head16(1.0,1.0)_s*.best.sdict` | 该目录的 `.venv`，建议 Python 3.11 |
 
-源码运行时，上表目录相对于项目根目录；便携包运行时相对于 BiliKTV 数据目录。将官方仓库放在表中目录，并在各自 `.venv` 安装其依赖；BiliKTV 使用各模型的独立 Python 推理和解析标记，避免两套上游 PyTorch / NumPy 版本互相覆盖。ChordFormer 的 NumPy 1.24.3 依赖使 Python 3.11 更合适。也可设置 `BILIKTV_CHORDMINI_ROOT`、`BILIKTV_CHORDMINI_PYTHON`、`BILIKTV_CHORDFORMER_ROOT`、`BILIKTV_CHORDFORMER_PYTHON` 指向已准备的目录与解释器。更新模型接入代码、源码或环境后，用项目启动脚本重启工作室，再重新载入和声页；运行中的 Python 进程会保留已加载的模块。ChordMini / ChordFormer 的就绪状态检查所列文件及解释器是否存在；CREMA 使用下文的 GPU 推理记录和哈希校验。官方权重文件应是真实检查点，不能是 Git LFS 指针。
+源码运行时，上表目录相对于项目根目录；便携包运行时相对于 tiny-ktv 数据目录。将官方仓库放在表中目录，并在各自 `.venv` 安装其依赖；tiny-ktv 使用各模型的独立 Python 推理和解析标记，避免两套上游 PyTorch / NumPy 版本互相覆盖。ChordFormer 的 NumPy 1.24.3 依赖使 Python 3.11 更合适。也可设置 `BILIKTV_CHORDMINI_ROOT`、`BILIKTV_CHORDMINI_PYTHON`、`BILIKTV_CHORDFORMER_ROOT`、`BILIKTV_CHORDFORMER_PYTHON` 指向已准备的目录与解释器。更新模型接入代码、源码或环境后，用项目启动脚本重启工作室，再重新载入和声页；运行中的 Python 进程会保留已加载的模块。ChordMini / ChordFormer 的就绪状态检查所列文件及解释器是否存在；CREMA 使用下文的 GPU 推理记录和哈希校验。官方权重文件应是真实检查点，不能是 Git LFS 指针。
 
-ChordFormer 官方脚本在导入时固定选择 GPU 5；本项目的启动包装层在内存中改为可见 GPU 0，不改动用户的上游文件。该模型仍要求 CUDA，GPU 推理错误会直接失败。ChordMini 的两种模型由上游脚本自行选择可用设备。上游源码与权重不包含在 BiliKTV 中；尤其 ChordFormer 仓库没有明确的再分发许可，发布打包前需取得权利确认。当前已完成工程调用、数据转换与本机链路验证；真实歌曲识别效果尚未验收。
+ChordFormer 官方脚本在导入时固定选择 GPU 5；本项目的启动包装层在内存中改为可见 GPU 0，不改动用户的上游文件。该模型仍要求 CUDA，GPU 推理错误会直接失败。ChordMini 的两种模型由上游脚本自行选择可用设备。上游源码与权重不包含在 tiny-ktv 中；尤其 ChordFormer 仓库没有明确的再分发许可，发布打包前需取得权利确认。当前已完成工程调用、数据转换与本机链路验证；真实歌曲识别效果尚未验收。
 
 当前机器上各模型的源码提交、权重 SHA-256、隔离环境版本及实际分析链路验证见[本机安装记录](HARMONY_MODEL_INSTALL.md)。
 

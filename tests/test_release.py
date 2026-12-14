@@ -23,9 +23,9 @@ def test_native_audit_allowlist_blocks_vc_and_cuda_redistributables():
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell release extractor")
 def test_split_release_extracts_and_rejects_corruption(tmp_path):
-    original = tmp_path / "BiliKTV-test.zip"
+    original = tmp_path / "tiny-ktv-test.zip"
     with zipfile.ZipFile(original, "w") as archive:
-        archive.writestr("BiliKTV-test/runtime/app/data.txt", b"payload" * 200)
+        archive.writestr("tiny-ktv-test/runtime/app/data.txt", b"payload" * 200)
     parts = split_archive(original, part_bytes=512)
     assert len(parts) >= 2
     expected = file_sha256(original)
@@ -38,14 +38,14 @@ def test_split_release_extracts_and_rejects_corruption(tmp_path):
         if corrupt:
             (destination / parts[0].name).write_bytes(b"corrupted")
         write_extractors(destination, ROOT / "packaging/extract_release.ps1", original.name, expected, len(parts))
-        assert (destination / "Extract-BiliKTV.cmd").is_file()
+        assert (destination / "Extract-tiny-ktv.cmd").is_file()
         result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(destination / "Extract-BiliKTV.ps1")],
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(destination / "Extract-tiny-ktv.ps1")],
             capture_output=True,
         )
         if corrupt:
             assert result.returncode != 0
-            assert not (destination / "BiliKTV-test").exists()
+            assert not (destination / "tiny-ktv-test").exists()
         else:
             assert result.returncode == 0, result.stderr
-            assert (destination / "BiliKTV-test/runtime/app/data.txt").read_bytes() == b"payload" * 200
+            assert (destination / "tiny-ktv-test/runtime/app/data.txt").read_bytes() == b"payload" * 200

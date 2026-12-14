@@ -31,6 +31,6 @@ if (-not (Test-Path -LiteralPath $archive)) {
 }
 if ((Get-ArchiveHash $archive) -ne $expectedHash) { throw 'Archive checksum mismatch.' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-Write-Host 'Extracting BiliKTV Studio...'
+Write-Host 'Extracting tiny-ktv Studio...'
 [IO.Compression.ZipFile]::ExtractToDirectory($archive, $PSScriptRoot)
 Write-Host "Ready! Launch: $destination\start.cmd"

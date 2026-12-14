@@ -221,8 +221,8 @@ def test_studio_production_retimes_duet_lyrics_and_twelve_second_media_once(tmp_
             assert abs(media.duration / 1_000_000 - 16) < .11
             assert media.streams.audio[0].sample_rate == 48000
             frames = list(media.decode(video=0))
-            before = frames[20].to_ndarray(format="rgb24")
-            active = frames[50].to_ndarray(format="rgb24")
+            before = min(frames, key=lambda frame: abs(frame.time - 2)).to_ndarray(format="rgb24")
+            active = min(frames, key=lambda frame: abs(frame.time - 5)).to_ndarray(format="rgb24")
             assert np.count_nonzero(np.any(before != active, axis=2)) > 100
         assert snapshots[0]["duration"] == 16
         assert [(cue["role"], cue["start"], cue["end"]) for cue in snapshots[0]["cues"]] == [
@@ -231,7 +231,11 @@ def test_studio_production_retimes_duet_lyrics_and_twelve_second_media_once(tmp_
         runner.ffmpeg("-i", output, "-vn", "-ac", "1", decoded)
         audio, rate = sf.read(decoded)
         segment = audio[2*rate:3*rate]
-        frequency = np.fft.rfftfreq(len(segment), 1/rate)[np.argmax(abs(np.fft.rfft(segment)))]
+        # NOTE: Rubber Band can split the shifted sine into two close spectral peaks.
+        bins = np.fft.rfftfreq(len(segment), 1 / rate)
+        power = abs(np.fft.rfft(segment * np.hanning(len(segment)))) ** 2
+        peak = np.abs(bins - bins[power.argmax()]) <= 20
+        frequency = np.average(bins[peak], weights=power[peak])
         assert abs(frequency - 440 * 2 ** (4/12)) < 3
     finally:
         studio.close()

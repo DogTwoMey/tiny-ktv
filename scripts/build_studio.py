@@ -1,4 +1,4 @@
-"""Build reproducible BiliKTV Studio bundles (source, core, or full AI runtime)."""
+"""Build reproducible tiny-ktv Studio bundles (source, core, or full AI runtime)."""
 from __future__ import annotations
 
 import argparse
@@ -202,7 +202,7 @@ def assemble(root: Path, bridge: Path | None, destination: Path, rid: str) -> No
         path.chmod(0o755)
 
     (destination / "BUNDLE.md").write_text(
-        f"# BiliKTV Studio ({rid} · source profile)\n\n"
+        f"# tiny-ktv Studio ({rid} · source profile)\n\n"
         f"1. Install `uv` and Python 3.12, then run `install.{extension}` (or `install-core.{extension}` without local AI).\n"
         f"2. Run `start.{extension}` for local mode, or `start.{extension} --lan` to enable mobile QR jukebox.\n",
         encoding="utf-8",
@@ -245,6 +245,9 @@ def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_r
     ffmpeg = list(site.glob(f"imageio_ffmpeg/binaries/{ffmpeg_pattern}"))
     if len(ffmpeg) != 1 or not ffmpeg[0].is_file() or not (site / "fastapi").is_dir():
         raise ValueError("The core dependencies are incomplete")
+    deno = site / "bin" / ("deno.exe" if windows else "deno")
+    if not deno.is_file() or not all((site / name / "__init__.py").is_file() for name in ("deno", "yt_dlp", "yt_dlp_ejs")):
+        raise ValueError("The YouTube runtime dependencies are incomplete")
     for source in (python, site):
         if any(path.is_symlink() and not path.resolve().is_relative_to(source.resolve()) for path in source.rglob("*")):
             raise ValueError("A bundled runtime contains an external filesystem link")
@@ -267,6 +270,7 @@ def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_r
         else:
             copy_file(path, runtime / path.name)
 
+    copy_file(deno, runtime / ("Scripts" if windows else "bin") / deno.name)
     target = runtime / site_path
     for path in site.iterdir():
         if path.name == "bin" or (windows and path.name == "Library"):
@@ -306,7 +310,7 @@ def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_r
             "fi\n"
             'export PYTHONNOUSERSITE=1\n'
             'export BILIKTV_BUNDLE_ROOT="$(pwd)"\n'
-            "for executable in runtime/python/bin/python3.12 .build/BiliKtv.Bridge "
+            "for executable in runtime/python/bin/python3.12 runtime/python/bin/deno .build/BiliKtv.Bridge "
             "runtime/python/lib/python3.12/site-packages/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-*; do\n"
             '  if [ -f "$executable" ] && [ ! -x "$executable" ]; then chmod +x "$executable"; fi\n'
             "done\n"
@@ -315,11 +319,13 @@ def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_r
             newline="\n",
         )
 
+    manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
     profile = "runtime" if full_runtime else "core"
     (bundle / "BUNDLE.md").write_text(
-        f"# BiliKTV Studio ({rid} · {profile} profile)\n\n"
+        f"# tiny-ktv Studio ({rid} · {profile} profile)\n\n"
         f"Extract the archive and run `start.{extension}` (or `start.{extension} --lan` for mobile QR jukebox).\n"
-        "Python 3.12, FFmpeg, the browser Studio UI, and the .NET Bilibili bridge are bundled.\n"
+        "Python 3.12, FFmpeg, yt-dlp, yt-dlp-ejs, Deno, and the browser Studio UI are bundled.\n"
+        + ("The .NET Bilibili bridge is included.\n" if manifest["downkyi_included"] else "")
         + (
             "AI inference engines are included; download model weights on demand from Settings -> Local AI Models.\n"
             if full_runtime
@@ -328,7 +334,6 @@ def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_r
         encoding="utf-8",
     )
 
-    manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
     manifest.update(
         kind=f"{profile}-worker",
         python="3.12.13",
@@ -422,7 +427,7 @@ def build(
     if full_runtime and native_rid() != rid:
         raise ValueError("Build the complete AI runtime on its native platform")
 
-    name = f"BiliKTV-Studio-{version}-{rid}-{profile}-worker"
+    name = f"tiny-ktv-Studio-{version}-{rid}-{profile}-worker"
     target = output / f"{name}.zip"
     checksum = target.with_suffix(".zip.sha256")
     if target.exists() or checksum.exists():
@@ -581,7 +586,7 @@ def build(
                         info.create_system = 3
                         info.compress_type = zipfile.ZIP_DEFLATED
                         is_exec = (
-                            arcname.endswith(("/start.sh", "/bin/python3.12", "/.build/BiliKtv.Bridge"))
+                            arcname.endswith(("/start.sh", "/bin/python3.12", "/runtime/python/bin/deno", "/.build/BiliKtv.Bridge"))
                             or "/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-" in arcname
                         )
                         info.external_attr = (0o100755 if is_exec else 0o100644) << 16

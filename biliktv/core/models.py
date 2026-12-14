@@ -17,6 +17,7 @@ from pathlib import Path
 
 import requests
 
+from .. import USER_AGENT
 from .config import DATA_ROOT, MODEL_ROOT, PACKAGED, Cancelled
 
 # region Catalog
@@ -246,7 +247,7 @@ def ensure_file(
             try:
                 if start < size:
                     progress(start, size, "downloading")
-                    headers = {"User-Agent": "BiliKTV-Studio/1.0", "Accept-Encoding": "identity"}
+                    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
                     if start:
                         headers["Range"] = f"bytes={start}-"
                     with requests.get(candidate, headers=headers, stream=True, timeout=(10, 20)) as response:
@@ -355,7 +356,7 @@ def harmony_entries() -> list[dict]:
                 "label": status["label"],
                 "order": status["order"],
                 "capabilities": status["capabilities"],
-                "source": "BiliKTV 内置" if builtin else "本地扩展环境",
+                "source": "tiny-ktv 内置" if builtin else "本地扩展环境",
                 "description": "开箱即用的频谱和弦与参考调性解析。" if builtin else "使用本地独立虚拟环境运行的高级和弦识别扩展。",
                 "group": "harmony",
                 "runtime_status": "integrated",
@@ -673,7 +674,7 @@ def verify_sources(identifier: str | None = None, timeout: float = 12.0) -> list
                 try:
                     with requests.get(
                         candidate,
-                        headers={"User-Agent": "BiliKTV-Studio/1.0", "Accept-Encoding": "identity", "Range": "bytes=0-0"},
+                        headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity", "Range": "bytes=0-0"},
                         stream=True,
                         timeout=timeout,
                     ) as resp:

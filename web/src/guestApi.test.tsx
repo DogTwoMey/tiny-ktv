@@ -62,6 +62,7 @@ it("distinguishes rejected requests from unknown outcomes and bounds connection 
 
 it("renders the shared mobile workspace and Android host switch with disconnected mutations disabled", () => {
   const html = renderToStaticMarkup(<Guest android />);
+  expect(html).toContain("tiny-ktv · 来宾");
   expect(html).toContain('href="biliktv://guest"');
   expect(html).toContain('aria-label="来宾功能"');
   expect(html).toContain('aria-label="主机任务"');

@@ -38,7 +38,7 @@ def test_pitch_validation():
 
 def test_windows_filename():
     assert '/' not in safe_name('a/b:c?')
-    assert safe_name('CON').startswith('BiliKTV_')
+    assert safe_name('CON').startswith('tiny-ktv_')
 
 
 def test_cancelled_does_not_start_process():

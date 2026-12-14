@@ -24,6 +24,60 @@ it("keeps user choices while adapting creation defaults to capabilities", () => 
   expect(isCompleteSource("BV1Yq4")).toBe(false);
 });
 
+function renderCreateCard(capabilities: StudioCapabilities) {
+  return renderToStaticMarkup(
+    createElement(QuickCreateCard, {
+      settings: defaults,
+      capabilities,
+      onJob: () => {},
+      preflight: async () => true,
+      onOpenSettings: () => {},
+    }),
+  );
+}
+
+it("recognizes YouTube links in the shared video field", () => {
+  expect(isCompleteSource("https://www.youtube.com/watch?v=abcdefghijk")).toBe(true);
+  expect(isCompleteSource("分享视频：https://youtu.be/abcdefghijk?si=abc")).toBe(true);
+  expect(isCompleteSource("https://www.youtube.com/shorts/abcdefghijk")).toBe(true);
+});
+
+it("offers one input for available video sources and keeps local upload accessible", () => {
+  const bilibili = {
+    id: "downkyi",
+    name: "哔哩哔哩",
+    platform: "bilibili",
+    available: true,
+    placeholder: "粘贴哔哩哔哩视频链接、分享文案或 BV 号…",
+  };
+  const youtube = {
+    id: "youtube",
+    name: "YouTube",
+    platform: "youtube",
+    available: true,
+    placeholder: "粘贴 YouTube 视频链接…",
+  };
+  const videoInput = /<input[^>]*aria-label="在线视频链接"[^>]*>/g;
+  const both = renderCreateCard({ dlna: false, sources: [bilibili, youtube] });
+  expect(both).toContain("在线来源：哔哩哔哩、YouTube");
+  expect(both.match(videoInput)).toHaveLength(1);
+  expect(both).toContain('placeholder="粘贴在线视频链接或分享文案…"');
+  expect(both).toContain("上传本地音视频");
+
+  const noBili = { ...bilibili, available: false, unavailable_reason: "Downkyi 组件不可用" };
+  const noYoutube = { ...youtube, available: false, unavailable_reason: "YouTube 组件不可用" };
+  const youtubeOnly = renderCreateCard({ dlna: false, bilibili: false, sources: [noBili, youtube] });
+  expect(youtubeOnly).toContain(youtube.placeholder);
+  expect(youtubeOnly.match(videoInput)?.[0]).not.toContain(" disabled=");
+  expect(renderCreateCard({ dlna: false, sources: [bilibili, noYoutube] })).toContain(bilibili.placeholder);
+
+  const offline = renderCreateCard({ dlna: false, sources: [noBili, noYoutube] });
+  expect(offline.match(videoInput)?.[0]).toContain(" disabled=");
+  expect(offline).toContain(noBili.unavailable_reason);
+  expect(offline).toContain(noYoutube.unavailable_reason);
+  expect(offline).toContain("上传本地音视频");
+});
+
 it("degrades cleanly when Downkyi is unavailable and adapts dynamically to replacement source providers", () => {
   const offlineCaps: StudioCapabilities = {
     bilibili: false,
@@ -31,23 +85,17 @@ it("degrades cleanly when Downkyi is unavailable and adapts dynamically to repla
     sources: [
       {
         id: "downkyi",
-        name: "哔哩哔哩 (Downkyi)",
+        name: "哔哩哔哩",
         platform: "bilibili",
         available: false,
         unavailable_reason: "Downkyi 桥接程序缺失",
       },
     ],
   };
+  expect(hasAvailableSource({ dlna: false, bilibili: true })).toBe(true);
+  expect(hasAvailableSource({ dlna: false, bilibili: true, sources: [] })).toBe(false);
   expect(hasAvailableSource(offlineCaps)).toBe(false);
-  const offlineHtml = renderToStaticMarkup(
-    createElement(QuickCreateCard, {
-      settings: defaults,
-      capabilities: offlineCaps,
-      onJob: () => {},
-      preflight: async () => true,
-      onOpenSettings: () => {},
-    }),
-  );
+  const offlineHtml = renderCreateCard(offlineCaps);
   expect(offlineHtml).toContain("Downkyi 桥接程序缺失");
   expect(offlineHtml).toContain("选择本地音频或视频文件");
   expect(offlineHtml).toContain("一键生成 16 秒离线示例曲");
@@ -58,7 +106,7 @@ it("degrades cleanly when Downkyi is unavailable and adapts dynamically to repla
     sources: [
       {
         id: "downkyi",
-        name: "哔哩哔哩 (Downkyi)",
+        name: "哔哩哔哩",
         platform: "bilibili",
         available: false,
       },
@@ -72,15 +120,7 @@ it("degrades cleanly when Downkyi is unavailable and adapts dynamically to repla
     ],
   };
   expect(hasAvailableSource(replacedCaps)).toBe(true);
-  const replacedHtml = renderToStaticMarkup(
-    createElement(QuickCreateCard, {
-      settings: defaults,
-      capabilities: replacedCaps,
-      onJob: () => {},
-      preflight: async () => true,
-      onOpenSettings: () => {},
-    }),
-  );
+  const replacedHtml = renderCreateCard(replacedCaps);
   expect(replacedHtml).toContain("粘贴任意视频网页链接，或拖拽本地音视频");
   expect(replacedHtml).not.toContain("Downkyi 桥接程序缺失");
 });

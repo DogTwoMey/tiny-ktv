@@ -1,6 +1,6 @@
-# BiliKTV Studio 运行手册
+# tiny-ktv Studio 运行手册
 
-本手册说明 BiliKTV Studio 的启动模式、工作台操作、局域网点歌、投屏输出、数据备份与发布包构建。内部模块架构见 [工程架构指南](docs/ARCHITECTURE.md)。
+本手册说明 tiny-ktv Studio 的启动模式、工作台操作、局域网点歌、投屏输出、数据备份与发布包构建。内部模块架构见 [工程架构指南](docs/ARCHITECTURE.md)。
 
 ## 1. 启动与网络模式
 
@@ -11,14 +11,16 @@
 | 自定义反向代理 / 端口 | `.\start.cmd --lan --port 8930 --public-url https://ktv.example` | `sh start.sh --lan --port 8930 --public-url https://ktv.example` | 适用于局域网 HTTPS 域名代理；DLNA 电视地址可另传 `--cast-url` |
 
 - 重复运行 `start.cmd` 不会中断正在执行的后台分离或导出任务，而是自动在浏览器打开当前运行中的工作室实例。
-- 如需安全关闭后台服务，可在「设置与 AI 模型 → 存储、网络与诊断」中点击「停止 BiliKTV 服务」。
+- 如需安全关闭后台服务，可在「设置与 AI 模型 → 存储、网络与诊断」中点击「停止 tiny-ktv 服务」。
 
 ## 2. 界面导航与创作工作流
 
 界面分为四个直观区域：
 
 1. **曲库与添加歌曲**：
-   - 顶部卡片支持粘贴 B 站视频链接/BV 号（自动解析分 P）或直接上传本地视频、音频文件。
+   - 在「添加新歌曲」上传本地音视频，或粘贴 YouTube 视频链接、哔哩哔哩链接或 BV 号（自动解析分 P）。
+   - **YouTube**：支持普通视频、短链、Shorts、YouTube Music、嵌入链接和已生成回放的直播。先核对标题，点击「开始制作工程」后才下载音视频。链接含播放列表或时间戳时，导入当前视频全片。
+   - 请仅导入有权下载和使用的内容。工作室主机需要能访问视频和媒体流；需要账号验证、正在直播或尚未开播的视频无法导入。下载中可在任务列表取消。
    - 选择「伴奏处理方式」（提取伴奏+人声 / 仅保留原声）与「歌词准备方式」（AI 自动听写打轴 / 导入 LRC·TXT / 联网搜词 / 暂不加歌词）。
    - 若首次体验或处于离线环境，可点击「一键生成 16 秒离线示例曲」体验完整流程。
 2. **歌曲制作工作台**（所有修改均自动防抖保存，支持 `Ctrl+Z` / `Ctrl+Y`）：
@@ -42,7 +44,7 @@
 
 | 锁文件 / 构建配置 | 包含内容 |
 | --- | --- |
-| `requirements-core.lock` | FastAPI、Uvicorn、PyAV、FFmpeg、NumPy、SoundFile、二维码与假名基础库（不含 AI 推理框架） |
+| `requirements-core.lock` | FastAPI、Uvicorn、PyAV、FFmpeg、yt-dlp、yt-dlp-ejs、Deno、NumPy、SoundFile、二维码与假名基础库（不含 AI 推理框架） |
 | `requirements-win.lock` | Windows x64 完整核心 + CUDA PyTorch / ONNX Runtime / Whisper / audio-separator |
 | `requirements-macos.lock` | macOS 14+ ARM64 完整核心 + CPU AI 推理依赖 |
 | `requirements-linux.lock` | Linux x64 完整核心 + CUDA AI 推理依赖 |

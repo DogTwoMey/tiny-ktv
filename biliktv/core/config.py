@@ -2,14 +2,20 @@
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
 
 # region Paths & environment
 _WINDOWS = os.name == "nt"
 PACKAGED = bool(os.environ.get("BILIKTV_BUNDLE_ROOT"))
 ROOT = Path(os.environ["BILIKTV_BUNDLE_ROOT"]).resolve() if PACKAGED else Path(__file__).resolve().parents[2]
+if not PACKAGED and ROOT.name == "site-packages":
+    _venv = Path(sys.prefix)
+    if _venv.name == ".venv" and (_venv.parent / "biliktv/server.py").is_file():
+        ROOT = _venv.parent
 
 
 def _default_user_data() -> Path:
@@ -32,7 +38,7 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # Resolve the bundled or imageio-provided FFmpeg binary.
 def ffmpeg_path() -> str:
     bundled = ROOT / "runtime" / "ffmpeg" / ("ffmpeg.exe" if _WINDOWS else "ffmpeg")
-    if PACKAGED or bundled.is_file():
+    if bundled.is_file():
         return str(bundled)
     import imageio_ffmpeg
 
@@ -94,8 +100,9 @@ class Runner:
         if self.cancelled.is_set():
             raise Cancelled("任务已取消")
 
-    def run(self, args, env=None, cwd=None) -> None:
+    def run(self, args, env=None, cwd=None, *, timeout_sec: float | None = None) -> bytes:
         self.check()
+        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
         process = subprocess.Popen(
             [str(a) for a in args],
             stdout=subprocess.PIPE,
@@ -103,17 +110,21 @@ class Runner:
             creationflags=CREATE_NO_WINDOW,
             env=env,
             cwd=cwd,
+            start_new_session=not _WINDOWS,
         )
         try:
             while True:
                 try:
-                    process.communicate(timeout=0.25)
+                    stdout, _ = process.communicate(timeout=0.25)
                     break
                 except subprocess.TimeoutExpired:
                     self.check()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("媒体处理超时") from None
             self.check()
             if process.returncode:
                 raise RuntimeError("媒体处理失败。请检查模型文件、可用内存及音视频格式。")
+            return stdout
         finally:
             if process.poll() is None:
                 if _WINDOWS:
@@ -125,7 +136,10 @@ class Runner:
                         creationflags=CREATE_NO_WINDOW,
                     )
                 else:
-                    process.kill()
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 process.communicate()
 
     def ffmpeg(self, *args) -> None:

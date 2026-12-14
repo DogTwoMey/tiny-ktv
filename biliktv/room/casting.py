@@ -256,7 +256,7 @@ class CastController:
                 self._action(auth, 'SetAuthorization', {'Token': target['token'], 'Enable': '1'}, instance_id=False)
                 self._action(device, 'GetTransportInfo', {})
             except CastError as exc:
-                raise CastError('包厢连接失败，请确认运行 BiliKTV 的主机已接入包厢 Wi-Fi，并使用当前二维码重试') from exc
+                raise CastError('包厢连接失败，请确认运行 tiny-ktv 的主机已接入包厢 Wi-Fi，并使用当前二维码重试') from exc
             device['expires'] = time.monotonic() + _CACHE_SECONDS
             self._devices[device['id']] = device
             return self._public(device)

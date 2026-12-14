@@ -126,7 +126,7 @@ def test_bundle_builds_cleanly_without_downkyi(tmp_path):
 def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypatch):
     source = tmp_path / "source"
     write(source, "pyproject.toml", '[project]\nversion = "0.9.1"\n')
-    archive = write(tmp_path, "BiliKTV-Studio-0.9.1-win-x64-source-worker.zip", "existing")
+    archive = write(tmp_path, "tiny-ktv-Studio-0.9.1-win-x64-source-worker.zip", "existing")
     monkeypatch.setattr(
         "scripts.build_studio.subprocess.run",
         lambda *_a, **_k: pytest.fail("Must refuse existing outputs before building"),
@@ -150,7 +150,7 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid, full_runti
     source, bridge, bundle = (tmp_path / name for name in ("source", "bridge", "bundle"))
     source_tree(source)
     write(bridge, "BiliKtv.Bridge.exe" if rid == "win-x64" else "BiliKtv.Bridge")
-    assemble(source, bridge, bundle, rid)
+    assemble(source, bridge if full_runtime else None, bundle, rid)
     python, site = tmp_path / "python", tmp_path / "site"
     if rid == "win-x64":
         write(python, "python.exe", "WINDOWS_RUNTIME")
@@ -173,6 +173,11 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid, full_runti
         for name in ("torch", "torchaudio", "audio_separator", "whisper", "stable_whisper", "transformers"):
             write(site, name + "/__init__.py")
 
+    for name in ("yt_dlp", "yt_dlp_ejs", "deno"):
+        write(site, f"{name}/__init__.py")
+    with pytest.raises(ValueError, match="YouTube runtime"):
+        add_core_runtime(bundle, python, site, rid, full_runtime=full_runtime)
+    write(site, "bin/deno.exe" if rid == "win-x64" else "bin/deno", "DENO")
     add_core_runtime(bundle, python, site, rid, full_runtime=full_runtime)
 
     manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
@@ -181,20 +186,29 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid, full_runti
     assert manifest["dependency_lock"] == (LOCKS[rid] if full_runtime else "requirements-core.lock")
     assert manifest["core_dependencies_included"] is True
     assert manifest["models_included"] is False
-    assert (bundle / site_path / "fastapi/__init__.py").is_file()
+    for name in ("fastapi", "yt_dlp", "yt_dlp_ejs", "deno"):
+        assert (bundle / site_path / name / "__init__.py").is_file()
+    guide = (bundle / "BUNDLE.md").read_text(encoding="utf-8")
+    assert "Deno" in guide
+    assert ("Bilibili bridge" in guide) is manifest["downkyi_included"]
     assert not (bundle / site_path / "bin").exists()
     extension = "cmd" if rid == "win-x64" else "sh"
     assert not (bundle / f"install-core.{extension}").exists()
     if rid == "win-x64":
         assert (bundle / "runtime/python/python.exe").read_text(encoding="utf-8") == "WINDOWS_RUNTIME"
-        assert not (bundle / "runtime/python/Scripts").exists()
+        scripts = bundle / "runtime/python/Scripts"
+        assert [path.name for path in scripts.iterdir()] == ["deno.exe"]
+        assert (scripts / "deno.exe").read_text(encoding="utf-8") == "DENO"
         start_text = (bundle / "start.cmd").read_text(encoding="utf-8")
         assert "runtime\\python\\pythonw.exe" in start_text
         assert "PYTHONNOUSERSITE=1" in start_text
         assert ".venv" not in start_text
     else:
         assert (bundle / "runtime/python/bin/python3.12").read_text(encoding="utf-8") == "ARM64_RUNTIME"
-        assert "runtime/python/bin/python3.12 -s -B -X utf8 -m biliktv.server" in (bundle / "start.sh").read_text(encoding="utf-8")
+        assert (bundle / "runtime/python/bin/deno").read_text(encoding="utf-8") == "DENO"
+        start_text = (bundle / "start.sh").read_text(encoding="utf-8")
+        assert "runtime/python/bin/deno" in start_text
+        assert "runtime/python/bin/python3.12 -s -B -X utf8 -m biliktv.server" in start_text
 
 
 def test_unknown_host_needs_explicit_target(monkeypatch):
@@ -245,6 +259,7 @@ def test_worker_and_core_locks_are_clean_and_consistent(rid, system, platform_na
     core = pins("requirements-core.lock")
     shared = core.keys() & worker.keys()
     assert {"fastapi", "uvicorn", "pydantic", "av", "numpy", "soundfile"} <= shared
+    assert {"yt-dlp", "yt-dlp-ejs", "deno"} <= shared
     assert {name: core[name] for name in shared} == {name: worker[name] for name in shared}
     assert not {"pytest", "httpx", "pefile"} & worker.keys()
     assert not {"pytest", "httpx", "pefile", "torch", "onnxruntime", "onnxruntime-gpu", "openai-whisper"} & core.keys()

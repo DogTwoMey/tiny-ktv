@@ -159,7 +159,7 @@ async def cast_qr(request: Request):
 @router.post("/api/cast/connect")
 def connect_cast(value: TextInput, ctx: AppContext = Depends(get_ctx)):
     if not ctx.cast_url:
-        raise ValueError("请在运行 BiliKTV 的主机上以局域网模式启动服务，再连接包厢")
+        raise ValueError("请在运行 tiny-ktv 的主机上以局域网模式启动服务，再连接包厢")
     return ctx.caster.connect(value.text)
 
 

@@ -3,10 +3,13 @@ import json
 import http.client
 import os
 from pathlib import Path
+import runpy
 import socket
 import subprocess
 import sys
 import time
+import tomllib
+from importlib.metadata import EntryPoint
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +19,31 @@ from biliktv.core.studio import Studio, StudioBusy
 
 
 def arguments(monkeypatch, directory, *extra):
-    monkeypatch.setattr(sys, 'argv', ['bili-ktv', '--data-dir', str(directory), *extra])
+    monkeypatch.setattr(sys, 'argv', ['tiny-ktv', '--data-dir', str(directory), *extra])
+
+
+def test_project_cli_loads_server_entrypoint():
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["name"] == "tiny-ktv"
+    entry = EntryPoint("tiny-ktv", project["scripts"]["tiny-ktv"], "console_scripts")
+    assert entry.load() is server.main
+
+
+def test_installed_cli_uses_project_assets_and_data(tmp_path, monkeypatch):
+    prefix = tmp_path / ".venv"
+    config = prefix / "Lib/site-packages/biliktv/core/config.py"
+    config.parent.mkdir(parents=True)
+    config.write_bytes((Path(__file__).resolve().parents[1] / "biliktv/core/config.py").read_bytes())
+    (tmp_path / "biliktv").mkdir()
+    (tmp_path / "biliktv/server.py").touch()
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.delenv("BILIKTV_DATA_DIR", raising=False)
+    monkeypatch.delenv("BILIKTV_BUNDLE_ROOT", raising=False)
+    paths = runpy.run_path(str(config))
+    assert paths["ROOT"] == paths["DATA_ROOT"] == tmp_path
+    monkeypatch.setenv("BILIKTV_BUNDLE_ROOT", str(tmp_path / "portable"))
+    assert runpy.run_path(str(config))["ROOT"] == tmp_path / "portable"
 
 
 @pytest.mark.parametrize('missing', [('stdout',), ('stderr',), ('stdout', 'stderr')])

@@ -71,7 +71,7 @@ def load_chordformer(root):
 
 
 def chordformer():
-    """Load the user's ChordFormer checkout without copying its source into BiliKTV."""
+    """Load the user's ChordFormer checkout without copying its source into tiny-ktv."""
     root, audio, target = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
     load_chordformer(root)
     sys.argv = [str(root / "chord_recognition.py"), audio, target]

@@ -102,14 +102,23 @@ def test_upcoming_line_ass_and_burn_in_keep_ruby(tmp_path, monkeypatch):
     assert any(text.endswith("あした") for text in upcoming)
     assert not any("\\t(" in text for text in upcoming)
     monkeypatch.chdir(tmp_path)
-    output = tmp_path / "ruby.mp4"
-    Runner().ffmpeg(
-        "-f", "lavfi", "-i", "color=c=black:size=640x360:rate=2:duration=6", "-vf", "subtitles=ruby.ass", "-c:v", "libx264", output
-    )
-    with av.open(str(output)) as video:
-        frames = [frame.to_ndarray(format="rgb24") for frame in video.decode(video=0)]
-    assert np.count_nonzero(frames[9][291:303].max(axis=2) > 100) > 20
-    assert np.count_nonzero(frames[10][291:303].max(axis=2) > 100) == 0
+
+    def burn(ass):
+        output = ass.with_suffix(".mp4")
+        Runner().ffmpeg(
+            "-f", "lavfi", "-i", "color=c=black:size=640x360:rate=2:duration=6",
+            "-vf", f"subtitles={ass.name}", "-c:v", "libx264", "-crf", "0", output,
+        )
+        with av.open(str(output)) as video:
+            return [frame.to_ndarray(format="rgb24").max(axis=2) > 100 for frame in video.decode(video=0)]
+
+    reference = tmp_path / "reference.ass"
+    ruby = next(text for text in upcoming if text.endswith("あした"))
+    lines = path.read_text(encoding="utf-8-sig").splitlines(keepends=True)
+    reference.write_text("".join(line for line in lines if not line.rstrip().endswith(ruby)), encoding="utf-8-sig")
+    frames, baseline = burn(path), burn(reference)
+    assert np.count_nonzero(frames[9] & ~baseline[9]) > 20
+    assert np.array_equal(frames[10], baseline[10])
 
 
 def test_ass_sweep_really_changes_exported_pixels(tmp_path, monkeypatch):

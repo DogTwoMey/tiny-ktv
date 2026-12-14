@@ -76,10 +76,10 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
       if (!response.ok) throw new Error("字体不可读取");
       return response.arrayBuffer();
     }).then(async data => {
-      face = await new FontFace(`BiliKTV ${family}`, data).load();
+      face = await new FontFace(`tiny-ktv ${family}`, data).load();
       if (!cancelled) {
         document.fonts.add(face);
-        setLoadedFamily(`BiliKTV ${family}`);
+        setLoadedFamily(`tiny-ktv ${family}`);
       }
     }).catch(() => { /* Installed families remain available as a local fallback. */ });
     return () => {

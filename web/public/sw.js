@@ -1,4 +1,4 @@
-const CACHE = 'biliktv-shell-v4';
+const CACHE = 'tiny-ktv-shell-v5';
 const SHELL = ['/', '/icon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 self.addEventListener('install', event => {
   self.skipWaiting();
@@ -9,7 +9,9 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(key => key.startsWith('biliktv-shell-') && key !== CACHE).map(key => caches.delete(key))))
+      .then(keys => Promise.all(keys
+        .filter(key => key !== CACHE && (key.startsWith('tiny-ktv-shell-') || key.startsWith('biliktv-shell-')))
+        .map(key => caches.delete(key))))
       .then(() => self.clients.claim()),
   );
 });

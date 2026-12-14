@@ -203,7 +203,7 @@ function DiagnosticsSection() {
         {report && (
           <Button
             size="small"
-            onClick={() => saveBlob(new Blob([report], { type: "application/json" }), "biliktv-diagnostics.json")}
+            onClick={() => saveBlob(new Blob([report], { type: "application/json" }), "tiny-ktv-diagnostics.json")}
           >
             下载诊断
           </Button>
@@ -782,7 +782,7 @@ export default function SettingsView({
           <section className="panel settings-panel">
             <Typography variant="h6">关闭后台服务</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-              安全停止本机正在运行的 BiliKTV 服务进程。下次双击启动脚本即可恢复。
+              安全停止本机正在运行的 tiny-ktv 服务进程。下次双击启动脚本即可恢复。
             </Typography>
             <Button
               variant="outlined"
@@ -791,7 +791,7 @@ export default function SettingsView({
               disabled={Boolean(busy) || stopped}
               onClick={() => setShutdownOpen(true)}
             >
-              {stopped ? "服务已停止" : "停止 BiliKTV 服务"}
+              {stopped ? "服务已停止" : "停止 tiny-ktv 服务"}
             </Button>
           </section>
         </Stack>
@@ -817,7 +817,7 @@ export default function SettingsView({
                 await post("/shutdown");
                 setStopped(true);
                 setShutdownOpen(false);
-                setMessage("BiliKTV 本地服务已停止。");
+                setMessage("tiny-ktv 本地服务已停止。");
               })
             }
           >

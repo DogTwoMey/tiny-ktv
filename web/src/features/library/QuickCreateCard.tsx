@@ -69,8 +69,9 @@ export default function QuickCreateCard({
   const resolveSeq = useRef(0);
 
   const remoteReady = hasAvailableSource(capabilities);
-  const activeProvider = capabilities.sources?.find((item) => item.available);
-  const unavailableProvider = !remoteReady ? capabilities.sources?.[0] : undefined;
+  const providers = capabilities.sources ?? [];
+  const availableProviders = providers.filter((item) => item.available);
+  const sourceNames = availableProviders.map((item) => item.name).join("、");
 
   useEffect(() => {
     setExpanded(defaultExpanded);
@@ -108,11 +109,15 @@ export default function QuickCreateCard({
 
   useEffect(() => {
     if (!isCompleteSource(text) || !remoteReady || resolved) return;
-    const timer = setTimeout(() => void resolveLink(text), 400);
+    const seq = resolveSeq.current;
+    const timer = setTimeout(() => {
+      if (seq === resolveSeq.current) void resolveLink(text);
+    }, 400);
     return () => clearTimeout(timer);
   }, [text, remoteReady, resolved]);
 
   const handleUploadMedia = async (selected: File) => {
+    resolveSeq.current++;
     setBusy("upload");
     setError("");
     try {
@@ -189,15 +194,14 @@ export default function QuickCreateCard({
     (options.lyrics !== "import" || Boolean(lyricsText.trim())) &&
     (options.lyrics !== "video" || capabilities.ai?.vision !== false);
 
+  const providerHint = availableProviders.length === 1 ? availableProviders[0].placeholder : undefined;
   const linkPlaceholder = remoteReady
-    ? activeProvider?.placeholder || "粘贴在线视频链接或分享文案…"
-    : unavailableProvider?.unavailable_reason
-      ? `${unavailableProvider.unavailable_reason}，请点击右侧上传本地音视频…`
-      : "当前未配置在线下载源，请点击右侧上传本地音视频…";
+    ? providerHint || "粘贴在线视频链接或分享文案…"
+    : "在线来源暂不可用，请上传本地音视频";
 
   const resolvedProviderName =
     resolved?.provider_name ||
-    capabilities.sources?.find((item) => item.id === resolved?.provider)?.name ||
+    providers.find((item) => item.id === resolved?.provider)?.name ||
     resolved?.provider ||
     "在线视频";
 
@@ -212,8 +216,9 @@ export default function QuickCreateCard({
             <Typography variant="h6">添加新歌曲</Typography>
             <Typography variant="body2" color="text.secondary">
               {remoteReady
-                ? "粘贴在线视频链接自动识别，或直接选一个本地音频 / 视频文件开始制作。"
+                ? "上传本地音视频，或粘贴视频链接。"
                 : "选择本地音频或视频文件即可一键分离伴奏、自动打轴歌词并生成欢唱工程。"}
+              {sourceNames && <span style={{ display: "inline-block" }}>在线来源：{sourceNames}</span>}
             </Typography>
           </div>
         </div>
@@ -231,7 +236,7 @@ export default function QuickCreateCard({
 
       <Collapse in={expanded || hasSource}>
         <div className="create-source-row">
-          {(remoteReady || Boolean(unavailableProvider)) && (
+          {(remoteReady || providers.length > 0) && (
             <div className="source-input">
               <LinkRounded />
               <TextField
@@ -242,11 +247,13 @@ export default function QuickCreateCard({
                 disabled={!remoteReady || (Boolean(busy) && busy !== "resolve")}
                 onChange={(event) => {
                   resolveSeq.current++;
+                  if (busy === "resolve") setBusy("");
+                  setError("");
                   setText(event.target.value);
                   setResolved(undefined);
                 }}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && text.trim() && remoteReady) {
+                  if (event.key === "Enter" && !busy && !resolved && text.trim() && remoteReady) {
                     void resolveLink(text);
                   }
                 }}
@@ -284,6 +291,12 @@ export default function QuickCreateCard({
             }}
           />
         </div>
+
+        {!remoteReady && !hasSource && providers.map((provider) => (
+          <Typography key={provider.id} variant="caption" color="text.secondary" component="p" sx={{ mt: 1 }}>
+            {provider.unavailable_reason || `${provider.name} 当前不可用`}
+          </Typography>
+        ))}
 
         {!hasSource && (
           <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 1.5, flexWrap: "wrap" }}>
@@ -329,14 +342,14 @@ export default function QuickCreateCard({
                 <TextField
                   select
                   size="small"
-                  label="选择分集 / 分 P"
+                  label="选择分集"
                   value={page}
                   onChange={(event) => setPage(Number(event.target.value))}
                   sx={{ minWidth: 180 }}
                 >
                   {resolved.pages.map((item) => (
                     <MenuItem key={item.page} value={item.page}>
-                      P{item.page} · {item.part}
+                      第 {item.page} 集 · {item.part}
                     </MenuItem>
                   ))}
                 </TextField>

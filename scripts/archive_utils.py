@@ -52,16 +52,16 @@ def write_extractors(output_dir: Path, template_ps1: Path, archive_name: str, ex
         .replace("@CHECKSUM@", expected_sha256)
         .replace("@PARTS@", str(part_count))
     )
-    ps1_path = output_dir / "Extract-BiliKTV.ps1"
+    ps1_path = output_dir / "Extract-tiny-ktv.ps1"
     ps1_path.write_text(ps1_text, encoding="utf-8", newline="\r\n")
 
-    cmd_path = output_dir / "Extract-BiliKTV.cmd"
+    cmd_path = ps1_path.with_suffix(".cmd")
     cmd_path.write_text(
         "@echo off\r\n"
         "setlocal\r\n"
-        'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Extract-BiliKTV.ps1"\r\n'
+        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0{ps1_path.name}"\r\n'
         "if errorlevel 1 pause\r\n",
         encoding="utf-8",
-        newline="\r\n",
+        newline="",
     )
     return [ps1_path, cmd_path]

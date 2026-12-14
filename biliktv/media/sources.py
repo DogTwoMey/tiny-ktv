@@ -100,8 +100,9 @@ class LocalSource:
 # region Provider registry
 def default_providers() -> list[MediaSourceProvider]:
     from .downkyi import DownkyiProvider
+    from .youtube import YouTubeProvider
 
-    return [DownkyiProvider()]
+    return [DownkyiProvider(), YouTubeProvider()]
 
 
 class SourceRegistry:

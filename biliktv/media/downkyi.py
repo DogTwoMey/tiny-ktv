@@ -219,7 +219,7 @@ class DownkyiProvider:
 
     id = "downkyi"
     platform = "bilibili"
-    name = "哔哩哔哩 (Downkyi)"
+    name = "哔哩哔哩"
     supports_auth = True
 
     def __init__(self, bridge_factory=Bridge, available_check=None):
@@ -267,7 +267,7 @@ class DownkyiProvider:
             bridge.close()
         return {
             "provider": self.id,
-            "provider_name": "哔哩哔哩",
+            "provider_name": self.name,
             "link": link.url,
             "title": result["title"],
             "selected_page": link.page,

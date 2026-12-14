@@ -1411,7 +1411,7 @@ export default function HarmonyPanel({
           所选模型需要先准备官方源码、权重和运行依赖。
           {onSettings && <Button onClick={() => onSettings(model)}>准备所选模型</Button>}
           路径与步骤见{" "}
-          <a href="https://github.com/DogTwoMey/bili-ktv/blob/main/docs/SONG_HARMONY.md" target="_blank" rel="noreferrer">
+          <a href="https://github.com/DogTwoMey/tiny-ktv/blob/main/docs/SONG_HARMONY.md" target="_blank" rel="noreferrer">
             歌曲和声文档
           </a>
           。

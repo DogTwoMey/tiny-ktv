@@ -1,6 +1,6 @@
-# BiliKTV 工程架构与发布指南
+# tiny-ktv 工程架构与发布指南
 
-本文档说明重构后的 BiliKTV 领域模块划分、可插拔媒体下载源（Provider）边界契约、前端模块组织以及自动化构建与发布流程。
+本文档说明 tiny-ktv 的领域模块划分、可插拔媒体下载源（Provider）边界契约、前端模块组织以及自动化构建与发布流程。
 
 ## 1. 系统分层概览
 
@@ -25,12 +25,13 @@ flowchart TB
     StudioCore["core/ (Studio 编排、RecordStore、Credentials、EventBus、Models)"]
     Sources["media/sources.py (MediaSourceProvider / SourceRegistry 抽象边界)"]
     Downkyi["media/downkyi.py (DownkyiProvider / .NET Bridge 隔离适配器)"]
+    YouTube["media/youtube.py (YouTubeProvider / yt-dlp)"]
     Media["media/ (音轨分离、混音渲染、角色声纹、成片流水线)"]
     Lyrics["lyrics/ (subtitles / alignment / lyrics_api 三模块内聚)"]
     Harmony["harmony/ (HarmonyService、频谱和弦、节拍结构与外部 venv workers)"]
     Party["room/ (多人点歌队列、第二屏/OBS 输出令牌、DLNA 投屏)"]
     StudioCore --> Sources & Media & Lyrics & Harmony & Party
-    Sources -. "可替换插件边界" .-> Downkyi
+    Sources -. "可替换插件边界" .-> Downkyi & YouTube
   end
 
   Web -- "REST + /api/events SSE" --> API --> Core
@@ -38,17 +39,18 @@ flowchart TB
 
 ## 2. 可插拔媒体下载源契约 (`MediaSourceProvider`)
 
-哔哩哔哩下载能力（`DownkyiCore` / `.NET BiliKtv.Bridge`）完全封装为 `biliktv/media/downkyi.py` 中的 `DownkyiProvider`，与核心业务和前端界面通过 `biliktv/media/sources.py` 的 `MediaSourceProvider` 协议解耦：
+本地音视频由 `LocalSource` 直接读取。在线导入时，`SourceRegistry` 按链接选择 `YouTubeProvider`（YouTube）或 `DownkyiProvider`（哔哩哔哩），两个源共用解析、制作和取消流程。
 
 1. **故障隔离与离线降级**：
    - 当 `.NET Bridge` 缺失、启动失败或上游接口失效时，`DownkyiProvider.is_available()` 返回 `False`（或运行时抛出 `SourceProviderError` / `BridgeError`，由 API 层统一映射为清晰的 `503` 提示，不触发未知 `500` 告警）。
+   - YouTube 源只把校验后的单个视频 ID 拼成标准链接。解析时仅读取元数据；制作时通过独立的 yt-dlp 子进程下载，优先选择 H.264 视频和 M4A 音频，用 FFmpeg 合并为工程用的 MP4。yt-dlp、yt-dlp-ejs 与 Deno 由锁文件统一安装。缺少依赖时仅禁用该源。
    - 本地音视频上传（`/api/uploads`）、16 秒离线示例曲生成（`/api/examples`）、伴奏分离、混音变调、Whisper 转写与强制对齐、和弦分析、KTV 欢唱房及便携打包（支持 `--without-downkyi`）均不依赖 `Downkyi`，可独立完整运行。
 2. **标准 Provider 接口 (`biliktv/media/sources.py`)**：
-   - `id` / `name` / `platform` / `supports_auth` / `input_placeholder`：供 `/api/capabilities` 与 `/api/providers` 动态下发至前端，自动驱动链接输入框占位符、状态徽章及设置页扫码授权面板。
-   - `is_available() -> tuple[bool, str | None]`：探测运行依赖是否就绪。
+   - `descriptor()` 提供 `id`、`name`、`platform`、`available`、`auth` 和 `placeholder`，通过 `/api/capabilities` 与 `/api/providers` 动态下发至前端，自动驱动链接输入框占位符、状态徽章及设置页扫码授权面板。
+   - `is_available() -> bool`：探测运行依赖是否就绪。
    - `matches(text: str) -> bool`：判断用户输入（URL、短链或平台编号）是否由当前 Provider 处理。
    - `resolve(text: str) -> dict`：解析曲目元数据与分 P 列表。
-   - `open_session() -> SourceSession`：每次生成任务创建独立可取消会话（`prepare(text)`、`acquire_video(page, target_dir, runner)`、`close()`），任务取消时由 `Studio` 自动终止底层子进程或网络连接。
+   - `open_session(link) -> SourceSession`：每次生成任务创建独立可取消会话（`acquire(directory, page)`、`close()`），任务取消时由 `Studio` 自动终止底层子进程或网络连接。
    - `account_status()` / `start_login()` / `poll_login(qrcode_key)` / `logout()`：可选的平台账号扫码鉴权接口，通过 `/api/providers/{provider_id}/account*` 暴露（`/api/account*` 保留为首个支持鉴权 Provider 的向后兼容别名），轮询状态统一归一化为 `authenticated | expired | scanned | pending`。
 3. **替换或新增下载源**：
    - 只需新增一个实现 `MediaSourceProvider` 的模块并在 `default_providers()`（或 `Studio(sources=SourceRegistry([...]))`）中注册，无需修改 `Studio`、`pipeline.py`、API 路由或前端组件。
@@ -61,7 +63,7 @@ flowchart TB
 | --- | --- | --- |
 | `biliktv/core` | `config.py`, `credentials.py`, `store.py`, `studio.py`, `models.py`, `events.py`, `preferences.py`, `system.py` | 统一路径与子进程隔离（`PYTHONNOUSERSITE=1`、`-s -B -X utf8`）、跨平台系统凭据加密存储（Windows DPAPI / macOS Keychain / Linux SecretService）、SQLite `RecordStore`、`Studio` 任务编排与离线示例生成、内存 `EventBus`（驱动 SSE）、AI 模型校验下载与存储清理。 |
 | `biliktv/api` | `app.py`, `context.py`, `schemas.py`, `routes_*.py` | FastAPI 应用工厂、`SourceProviderError` 故障隔离异常映射、Bearer Token / 同源安全中间件、Pydantic 请求模型与按领域拆分的路由。 |
-| `biliktv/media` | `sources.py`, `downkyi.py`, `separate.py`, `pipeline.py`, `production.py`, `recordings.py`, `singers.py`, `singer_identity.py`, `timbre.py` | `MediaSourceProvider` 抽象注册表、`DownkyiProvider` 隔离实现、UVR / BS-Roformer 人声分离、Rubber Band / FFmpeg 升降调混音与字幕压制导出、角色声纹聚类与练习录音音高分析。 |
+| `biliktv/media` | `sources.py`, `downkyi.py`, `youtube.py`, `separate.py`, `pipeline.py`, `production.py`, `recordings.py`, `singers.py`, `singer_identity.py`, `timbre.py` | `MediaSourceProvider` 抽象注册表、哔哩哔哩与 YouTube 独立适配器、UVR / BS-Roformer 人声分离、Rubber Band / FFmpeg 升降调混音与字幕压制导出、角色声纹聚类与练习录音音高分析。 |
 | `biliktv/lyrics` | `subtitles.py`, `alignment.py`, `lyrics_api.py` | 收敛为三大深模块：歌词工程 schema 校验与 ASS/SRT/LRC 排版渲染（`subtitles.py`）、Whisper 转写与 `stable-ts` 逐字强制对齐（`alignment.py`）、加密配置与多源在线歌词检索（`lyrics_api.py`）。 |
 | `biliktv/harmony` | `service.py`, `analyzer.py`, `harmony_structure.py`, `external.py`, `*_worker.py` | `HarmonyService` 统一封装和弦分析任务、结构预览与分析包导出（`service.py`）、内置十二音级频谱和弦估计（`analyzer.py`）、节拍小节结构与人工校对合并（`harmony_structure.py`，保持零相对导入以兼容外部独立模型虚拟环境 worker）。 |
 | `biliktv/room` | `party.py`, `output.py`, `casting.py` | 多人共享点歌队列与手机来宾会话、第二屏与 OBS 透明字幕只读会话、UPnP / DLNA 与包厢扫码投屏。 |
@@ -82,7 +84,7 @@ flowchart TB
 ## 5. 依赖管理与自动化发布流水线
 
 ### 5.1 单一事实源与平台锁文件
-- `pyproject.toml` 为唯一版本与直接依赖声明源（同步校验 `biliktv/_version.py` 与 `web/package.json`）。
+- `pyproject.toml` 为唯一版本与直接依赖声明源（同步校验 `biliktv/_version.py` 与 `web/package.json`）。安装项目后，命令行入口 `tiny-ktv` 与 `python -m biliktv.server` 调用同一个 `main()`。
 - 仓库维护 4 份纯净生产锁文件：`requirements-core.lock`、`requirements-win.lock`、`requirements-linux.lock`、`requirements-macos.lock`。
 
 ### 5.2 统一打包入口 (`scripts/build_studio.py`)
@@ -90,7 +92,7 @@ flowchart TB
 # 轻量源码工作包（含已构建前端与自包含 .NET Bridge，Python 环境由目标机 uv 安装）
 python scripts/build_studio.py --rid win-x64 --profile source --output-dir dist/source
 
-# 不包含 Downkyi 桥接组件的纯净离线/自定义源包（bundle.json 标记 downkyi_included: false）
+# 保留 YouTube 和本地导入的无 Downkyi 桥接组件包（bundle.json 标记 downkyi_included: false）
 python scripts/build_studio.py --rid win-x64 --profile source --without-downkyi --output-dir dist/no-downkyi
 
 # 核心免安装便携包（内置独立 Python 3.12 + FFmpeg + 核心依赖）

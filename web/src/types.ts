@@ -312,10 +312,7 @@ export interface StudioCapabilities {
 
 // Check whether any remote media source provider is currently available.
 export function hasAvailableSource(capabilities?: StudioCapabilities): boolean {
-  if (capabilities?.sources?.length) {
-    return capabilities.sources.some((provider) => provider.available);
-  }
-  return Boolean(capabilities?.bilibili);
+  return capabilities?.sources?.some((provider) => provider.available) ?? Boolean(capabilities?.bilibili);
 }
 
 export interface StudioState {

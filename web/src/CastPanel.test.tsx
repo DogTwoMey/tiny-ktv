@@ -33,5 +33,5 @@ it("offers a keyboard accessible image picker and a wrapping link field for room
   expect(html).toContain('aria-label="选择包厢二维码图片"');
   expect(html).toContain("<textarea");
   expect(html).toContain("连接包厢");
-  expect(html).toContain("认证和视频发送由 BiliKTV 主机完成");
+  expect(html).toContain("认证和视频发送由 tiny-ktv 主机完成");
 });

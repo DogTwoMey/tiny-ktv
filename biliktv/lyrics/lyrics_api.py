@@ -11,6 +11,7 @@ import uuid
 
 import requests
 
+from .. import USER_AGENT
 from ..core.config import DATA_ROOT, PACKAGED
 from ..core.credentials import protect, secret
 
@@ -217,7 +218,7 @@ def lrclib_reference(song: str, artist: str = "", version: str = "", check=lambd
     song, artist, version = song.strip(), artist.strip(), version.strip()
     if not song:
         return None
-    headers = {"User-Agent": "BiliKTV/0.9.1 (https://github.com/bili-ktv)"}
+    headers = {"User-Agent": USER_AGENT}
     queries = [{"track_name": song}]
     if artist:
         queries.append({"q": f"{song} {artist}"})

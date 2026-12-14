@@ -72,6 +72,7 @@ WINDOWS_SYSTEM_DLLS = {
     "psapi.dll",
     "rasadhlp.dll",
     "rpcrt4.dll",
+    "rstrtmgr.dll",
     "rtworkq.dll",
     "schannel.dll",
     "secur32.dll",

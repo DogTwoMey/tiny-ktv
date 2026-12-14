@@ -1,12 +1,12 @@
-# BiliKTV Studio
+# tiny-ktv Studio
 
-本地优先的卡拉 OK 制作工作室与家庭/聚会欢唱系统：粘贴 B 站视频链接或上传本地音视频，一键分离伴奏、AI 自动听写打轴、校对假名/拼音注音与和弦级数，并在浏览器或大屏随时开唱。
+tiny-ktv 是一款本地优先的卡拉 OK 制作与欢唱工具。上传本地音视频，或粘贴 YouTube、哔哩哔哩的视频链接，即可分离伴奏、用 AI 听写打轴、校对假名或拼音注音与和弦级数，在浏览器或大屏上开唱。
 
 架构设计与发布流水线详见 [工程架构指南](docs/ARCHITECTURE.md)，详细功能说明见 [工作室手册](STUDIO.md)。
 
 ## 核心特性
 
-- **曲库与一键导入**：粘贴 B 站链接或 BV 号自动识别分 P，或上传 MP4 / MKV / WAV / FLAC / MP3；支持本地 Whisper 自动听写逐字打轴、LRC/TXT 导入与可选联网搜词。
+- **曲库与一键导入**：支持本地上传 MP4 / MKV / WAV / FLAC / MP3，也可导入 YouTube 单视频链接（含短链、Shorts、YouTube Music）和哔哩哔哩链接或 BV 号（自动识别分 P）；可用本地 Whisper 自动听写逐字打轴、LRC/TXT 导入与可选联网搜词。
 - **四步歌曲工作台（自动保存）**：
   1. **音轨与混音**：UVR MDX 伴奏分离、BS-Roformer 男女声拆分、实时静音/独奏/增益、±12 半音升降调、0.5–1.5× 变速与 20 秒变调试听。
   2. **歌词与时间轴**：可视化点击词块标注假名/拼音、空格键「听歌按键打轴」、AI 逐字强制对齐、色块逐字微调与多角色时间轴鸟瞰图。
@@ -18,7 +18,7 @@
 
 ### 方式一：免安装完整运行包（Windows 10/11 x64 · macOS 14+ Apple Silicon）
 
-从 GitHub Releases 下载对应平台的 `runtime-worker` 压缩包（Windows 若为 `.zip.001` 分卷，将所有分卷与 `Extract-BiliKTV.cmd` 放入同一空文件夹，双击 `Extract-BiliKTV.cmd` 自动校验解压）：
+从 GitHub Releases 下载对应平台的 `tiny-ktv-Studio-<版本>-<平台>-runtime-worker.zip`。Windows 若为 `.zip.001` 分卷，将所有分卷、`Extract-tiny-ktv.cmd` 和 `Extract-tiny-ktv.ps1` 放入同一空文件夹，双击 `Extract-tiny-ktv.cmd` 自动校验解压。
 
 - **本机单人使用**：双击 `start.cmd`（macOS 运行 `sh start.sh`），默认仅监听 `127.0.0.1:8930`，离线可用。
 - **开启手机扫码点歌 / 局域网多设备**：运行 `start.cmd --lan`（macOS 运行 `sh start.sh --lan`），服务会自动探测本机局域网 IP 并生成点歌二维码。

@@ -72,19 +72,19 @@ export default function CastPanel({ asset, assets = [] }: { asset?: Asset; asset
         <Chip size="small" variant="outlined" label="DLNA" />
       </div>
       <Typography variant="body2" color="text.secondary">
-        将运行 BiliKTV 的笔记本接入包厢 Wi-Fi，通过包厢二维码连接，播放已导出的 MP4。
+        将运行 tiny-ktv 的笔记本接入包厢 Wi-Fi，通过包厢二维码连接，播放已导出的 MP4。
       </Typography>
       <Stack spacing={1.5} sx={{ mt: 2 }}>
         <details>
           <summary>包厢二维码连接指引</summary>
           <Typography component="div" variant="body2" color="text.secondary" sx={{ mt: 1 }}>
             <ol style={{ paddingLeft: 20, margin: 0 }}>
-              <li>将运行 BiliKTV 的主机接入包厢 Wi-Fi，并以局域网模式启动。</li>
+              <li>将运行 tiny-ktv 的主机接入包厢 Wi-Fi，并以局域网模式启动。</li>
               <li>在包厢屏幕选择“大屏投屏”，上传当前二维码的截图或照片，也可粘贴扫码链接。</li>
               <li>核对包厢信息，点击“连接包厢”，再投屏已导出的成片。</li>
             </ol>
             <p style={{ marginBottom: 0 }}>
-              支持纯 K / 海豚星空二维码认证。手机浏览器可从相册选择图片，认证和视频发送由 BiliKTV 主机完成。
+              支持纯 K / 海豚星空二维码认证。手机浏览器可从相册选择图片，认证和视频发送由 tiny-ktv 主机完成。
               断开连接后，请使用包厢新显示的二维码重新连接。普通 DLNA 大屏可直接搜索设备。
             </p>
           </Typography>

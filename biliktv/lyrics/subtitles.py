@@ -42,12 +42,14 @@ def save_project(path, project, *, validated=False):
 def load_project(path):
     """Load and validate the versioned subtitle project."""
     path = Path(path)
-    if path.stat().st_size > MAX_PROJECT_BYTES:
-        raise ValueError("字幕工程过大")
     try:
+        if path.stat().st_size > MAX_PROJECT_BYTES:
+            raise ValueError("字幕工程过大")
         project = json.loads(path.read_text(encoding="utf-8"))
         validate(project)
         return project
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError("找不到工程文件，请检查曲库目录或从备份恢复工程") from None
     except (KeyError, TypeError, json.JSONDecodeError) as error:
         raise ValueError("字幕工程格式无效") from error
 

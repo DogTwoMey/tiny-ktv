@@ -249,7 +249,7 @@ export default function Guest({ android = false }: { android?: boolean }) {
     <main className="guest-page">
       <header className="guest-header">
         <div>
-          <span className="guest-brand">BiliKTV · 来宾</span>
+          <span className="guest-brand">tiny-ktv · 来宾</span>
           <h1>一起唱，下一首你的</h1>
         </div>
         {android && (

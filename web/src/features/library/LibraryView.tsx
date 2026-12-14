@@ -673,7 +673,7 @@ export default function LibraryView({
         <DialogTitle>导入已有工程或成片</DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            选择由其他设备导出的 BiliKTV 工程 ZIP 包即可继续编辑歌词与混音。若文件已在本机磁盘上，也可直接填写本机路径。
+            选择由其他设备导出的 tiny-ktv 工程 ZIP 包即可继续编辑歌词与混音。若文件已在本机磁盘上，也可直接填写本机路径。
           </Typography>
           <Button variant="contained" startIcon={<FileUploadOutlined />} disabled={busy} onClick={() => zipInput.current?.click()}>
             选择工程 ZIP 包上传

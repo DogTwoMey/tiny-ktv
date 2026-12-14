@@ -25,7 +25,7 @@ Path("launch.json").write_text(
 
 
 def test_start_cmd_runs_offline_forwards_args_and_isolates_usersite(tmp_path):
-    work = tmp_path / "BiliKTV 工作室"
+    work = tmp_path / "tiny-ktv 工作室"
     venv.EnvBuilder(with_pip=False).create(work / ".venv")
     (work / "start.cmd").write_text((ROOT / "start.cmd").read_text(encoding="utf-8"), encoding="utf-8", newline="\r\n")
     pkg = work / "biliktv"

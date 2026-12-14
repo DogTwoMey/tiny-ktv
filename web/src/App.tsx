@@ -62,7 +62,7 @@ const EMPTY_STATE: StudioState = {
   jobs: [],
   library: [],
   settings: defaults,
-  capabilities: { sources: [], bilibili: false, dlna: false },
+  capabilities: { sources: [], dlna: false },
 };
 
 export default function App() {
@@ -542,7 +542,7 @@ export default function App() {
               <GraphicEqRounded />
             </span>
             <span>
-              Bili<span className="brand-accent">KTV</span>
+              tiny<span className="brand-accent">-ktv</span>
               <small>本地卡拉OK工作室</small>
             </span>
           </a>
@@ -582,7 +582,7 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  <span>BiliKTV</span>
+                  <span>tiny-ktv</span>
                   <span>/</span>
                   <strong>{navItems.find((n) => n.id === currentRoute.page)?.label}</strong>
                 </>
@@ -703,7 +703,7 @@ export default function App() {
               {!ready ? (
                 <div className="loading">
                   <CircularProgress />
-                  <Typography color="text.secondary">正在连接本地 BiliKTV 服务…</Typography>
+                  <Typography color="text.secondary">正在连接本地 tiny-ktv 服务…</Typography>
                 </div>
               ) : (
                 <>
@@ -783,7 +783,7 @@ export default function App() {
             </Suspense>
 
             <footer className="page-footer">
-              <span>BiliKTV STUDIO</span>
+              <span>tiny-ktv Studio</span>
               <span>本地制作 · 自由欢唱</span>
             </footer>
           </main>

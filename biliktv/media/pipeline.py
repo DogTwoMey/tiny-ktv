@@ -30,7 +30,7 @@ def safe_name(name: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")[:100]
     reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))}
     if not cleaned or cleaned.split(".")[0].upper() in reserved:
-        cleaned = "BiliKTV_" + cleaned
+        cleaned = "tiny-ktv_" + cleaned
     return cleaned
 
 

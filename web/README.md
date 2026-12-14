@@ -1,4 +1,4 @@
-# BiliKTV Studio client
+# tiny-ktv Studio client
 
 Responsive React + TypeScript client built with the MIT-licensed Material UI library. The same interface covers creation, the local resource library, lyric review, playback queues, DLNA control and shared host preferences.
 

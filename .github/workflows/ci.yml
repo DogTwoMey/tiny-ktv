@@ -58,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-14]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -90,7 +90,7 @@ jobs:
             rid: win-x64
           - os: ubuntu-latest
             rid: linux-x64
-          - os: macos-14
+          - os: macos-15
             rid: osx-arm64
     runs-on: ${{ matrix.os }}
     steps:
@@ -111,7 +111,7 @@ jobs:
       - run: python scripts/build_studio.py --rid ${{ matrix.rid }} --profile source --output-dir dist/smoke
       - uses: actions/upload-artifact@v4
         with:
-          name: biliktv-source-${{ matrix.rid }}
+          name: tiny-ktv-source-${{ matrix.rid }}
           retention-days: 3
           path: |
             dist/smoke/*.zip

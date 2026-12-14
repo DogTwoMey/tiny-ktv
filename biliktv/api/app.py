@@ -118,7 +118,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
         ctx.sources.close()
         ctx.studio.close()
 
-    app = FastAPI(title="BiliKTV Studio", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="tiny-ktv Studio", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.ctx = ctx
     app.state.studio = ctx.studio
     app.state.sources = ctx.sources
@@ -273,7 +273,7 @@ def _running_worker(port: int, token: str) -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="BiliKTV Studio")
+    parser = argparse.ArgumentParser(description="tiny-ktv Studio")
     parser.add_argument("--port", type=int, default=8930)
     parser.add_argument("--lan", action="store_true")
     parser.add_argument("--public-url", help="LAN IPv4 or HTTPS origin reachable by phones and renderers")

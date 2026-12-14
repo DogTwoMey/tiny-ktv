@@ -27,7 +27,7 @@
 
 ## 声线研究模型
 
-以下配置可在设置页查看来源、许可、资产大小与缓存状态，并按功能选择模型。它们的 Web 角色提取推理入口均待接入；“已做实验验证”表示完成过本地实验，七角色完整分离质量仍待验收。QuarkAudio-UniSE 已于 2026-09-29 完成真实 CUDA 推理，其七／六角色短片段波形保真验证未通过。详见[提瓦特分离实验](TEYVAT_SEPARATION_EXPERIMENT.md)、[布虎记分离实验](BUHU_SEPARATION_EXPERIMENT.md)与[Quark 实测](D:/bili-ktv/.work/multisong-voices/quark-inference/README.md)。
+以下配置可在设置页查看来源、许可、资产大小与缓存状态，并按功能选择模型。它们的 Web 角色提取推理入口均待接入；“已做实验验证”表示完成过本地实验，七角色完整分离质量仍待验收。QuarkAudio-UniSE 已于 2026-09-29 完成真实 CUDA 推理，其七／六角色短片段波形保真验证未通过。详见[提瓦特分离实验](TEYVAT_SEPARATION_EXPERIMENT.md)与[布虎记分离实验](BUHU_SEPARATION_EXPERIMENT.md)。
 
 | 功能组 | 工程模型 ID |
 | --- | --- |
@@ -41,15 +41,15 @@
 
 API `/api/capabilities` 的 `status`、`installed`、`verified` 只描述文件；`runtime_status` 描述 Web 推理是否接入，`validation_status` 描述实验阶段，`download_available` 控制下载可用性。模型 ID 是固定允许列表，客户端不能指定任意下载地址或缓存路径。研究资产在源码模式使用 `.models`，便携模式优先复用完整随包资产，否则写入用户数据目录的 `.models`。工程配置随源码包一起发布，运行时无需实验目录。
 
-许可信息分别记录代码、权重及依赖模型的限制，不能从 BiliKTV 的许可推导第三方权重许可。USEF 为 CC-BY-NC-4.0；Quark 的组件包含非商业和相同方式共享条款，且 UniSE 权重许可尚待明确。准备模型文件不会改变这些使用条件。
+许可信息分别记录代码、权重及依赖模型的限制，不能从 tiny-ktv 的许可推导第三方权重许可。USEF 为 CC-BY-NC-4.0；Quark 的组件包含非商业和相同方式共享条款，且 UniSE 权重许可尚待明确。准备模型文件不会改变这些使用条件。
 
 ## 独立模型包
 
 联网主机先在设置页下载所需模型，或从程序根目录执行以下命令。Windows 使用包内 `.venv\Scripts\python.exe`；macOS / Linux 将其替换成 `.venv/bin/python`。
 
 ```powershell
-.\.venv\Scripts\python.exe -m biliktv.model_downloads download vocal
-.\.venv\Scripts\python.exe -m biliktv.model_downloads pack vocal BiliKTV-model-vocal.zip
+.\.venv\Scripts\python.exe -m biliktv.core.models download vocal
+.\.venv\Scripts\python.exe -m biliktv.core.models pack vocal tiny-ktv-model-vocal.zip
 ```
 
 第二条命令从已校验缓存生成独立 ZIP 和同名 `.sha256`，不会联网补齐文件，不会覆盖已有 ZIP。替换 `vocal` 可以生成其他功能模型包。男女声包已经包含人声分离模型，不必再传一份人声包。
@@ -57,7 +57,7 @@ API `/api/capabilities` 的 `status`、`installed`、`verified` 只描述文件�
 将 ZIP 与校验文件复制到离线主机。可以先使用 `Get-FileHash`（Windows）、`shasum -a 256`（macOS）或 `sha256sum`（Linux）核对整个 ZIP，再在目标程序根目录导入：
 
 ```powershell
-.\.venv\Scripts\python.exe -m biliktv.model_downloads unpack BiliKTV-model-vocal.zip
+.\.venv\Scripts\python.exe -m biliktv.core.models unpack tiny-ktv-model-vocal.zip
 ```
 
 导入完全离线，先核对包内所有文件的大小与内置 SHA-256，再安装。清单内的 URL 不会被执行；未知文件、重复文件、符号链接、超额文件和不匹配的权重会被拒绝。导入时会使用临时磁盘空间，大致为模型文件总量加当前正在安装的一个文件。

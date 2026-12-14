@@ -16,13 +16,20 @@ def main():
     import onnxruntime as ort
     import onnx
     import soundfile as sf
+    from deno import find_deno_bin
+    from yt_dlp_ejs.yt import solver
     from biliktv.core.config import ffmpeg_path
     from biliktv.media.downkyi import Bridge, bridge_available
 
     for name in ("fastapi", "uvicorn", "av", "librosa", "diffq", "audio_separator.separator",
-                 "whisper", "stable_whisper", "transformers", "pykakasi", "keyring"):
+                 "whisper", "stable_whisper", "transformers", "pykakasi", "keyring", "yt_dlp", "yt_dlp_ejs", "deno"):
         module = importlib.import_module(name)
         assert Path(module.__file__).resolve().is_relative_to(ROOT), (name, module.__file__)
+    deno = Path(find_deno_bin()).resolve()
+    assert deno.is_relative_to(ROOT / "runtime/python"), deno
+    deno_version = subprocess.check_output([deno, "--version"], text=True, timeout=15).splitlines()[0]
+    assert deno_version.startswith("deno "), deno_version
+    assert solver.core() and solver.lib()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     tensor = torch.arange(8, dtype=torch.float32, device=device).reshape(1, -1)
     assert torch.equal(tensor * 2, tensor + tensor)
@@ -51,7 +58,7 @@ def main():
             bridge.close()
     assert not (ROOT / ".models").exists()
     result = {"ok": True, "device": device, "torch": torch.__version__, "torchaudio": torchaudio.__version__,
-              "onnxruntime": ort.__version__, "models_included": False}
+              "onnxruntime": ort.__version__, "deno": deno_version, "models_included": False}
     (ROOT / "runtime-verification.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result))
 

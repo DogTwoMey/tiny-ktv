@@ -101,6 +101,7 @@ class Studio:
             self.output.mkdir(exist_ok=True)
             self.uploads.mkdir(exist_ok=True)
             self.store = RecordStore(self.root / "studio.sqlite3", self.lock)
+            self.store.relocate_media(self.root)
             # NOTE: Model jobs share one GPU lane; media-only jobs run in a bounded parallel lane.
             self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ktv-model")
             self.media_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ktv-media")

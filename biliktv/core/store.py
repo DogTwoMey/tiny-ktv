@@ -130,6 +130,37 @@ class ProjectSummaryCache:
         self._entries.pop(str(path), None)
 
 
+_MEDIA_DIRECTORIES = {
+    "asset": ("library", "recordings"),
+    "upload": ("uploads",),
+    "practice_recording": ("recordings",),
+    "recipe": ("library", "uploads"),
+}
+
+
+def _relocated_path(kind: str, record: dict, previous: Path | None, root: Path) -> Path | None:
+    if kind == "recipe" and record.get("operation") != "import":
+        return None
+    if not isinstance(record.get("path"), str):
+        return None
+    path = Path(record["path"])
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    origin = previous or next((p for p in path.parents if p.parts[-2:] == (".local", "studio")), None)
+    if origin is None or origin == root or not path.is_relative_to(origin):
+        return None
+    relative = path.relative_to(origin)
+    if len(relative.parts) < 2 or relative.parts[0] not in _MEDIA_DIRECTORIES[kind]:
+        return None
+    target = root / relative
+    try:
+        if previous is None and (path.exists() or not target.is_file()):
+            return None
+        return target if target.resolve() == target else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 class RecordStore:
     """Thread-safe JSON document store backed by a local SQLite database."""
 
@@ -138,13 +169,31 @@ class RecordStore:
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, data TEXT, PRIMARY KEY(kind,id))")
 
+    def _write(self, kind: str, record: dict) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO records VALUES (?, ?, ?)",
+            (kind, record["id"], json.dumps(record, ensure_ascii=False)),
+        )
+
     def put(self, kind: str, record: dict) -> dict:
         with self.lock, self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO records VALUES (?, ?, ?)",
-                (kind, record["id"], json.dumps(record, ensure_ascii=False)),
-            )
+            self._write(kind, record)
         return record
+
+    def relocate_media(self, root: Path) -> None:
+        with self.lock, self.db:
+            try:
+                previous = Path(self.get("storage", "root")["path"])
+            except KeyError:
+                previous = None
+            if previous == root:
+                return
+            for kind in _MEDIA_DIRECTORIES:
+                for record in self.records(kind):
+                    target = _relocated_path(kind, record, previous, root)
+                    if target is not None:
+                        self._write(kind, {**record, "path": str(target)})
+            self._write("storage", {"id": "root", "path": str(root)})
 
     def get(self, kind: str, identifier: str) -> dict:
         with self.lock:
