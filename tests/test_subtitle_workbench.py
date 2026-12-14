@@ -106,7 +106,7 @@ def test_upcoming_line_ass_and_burn_in_keep_ruby(tmp_path, monkeypatch):
     def burn(ass):
         output = ass.with_suffix(".mp4")
         Runner().ffmpeg(
-            "-f", "lavfi", "-i", "color=c=black:size=640x360:rate=2:duration=6",
+            "-f", "lavfi", "-i", "color=c=black:size=1280x720:rate=2:duration=6",
             "-vf", f"subtitles={ass.name}", "-c:v", "libx264", "-crf", "0", output,
         )
         with av.open(str(output)) as video:

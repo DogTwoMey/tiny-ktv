@@ -47,7 +47,9 @@ class MixSettings(BaseModel):
     singer_gains: dict[str, float] = Field(default_factory=dict, max_length=40)
     singer_solo: list[str] = Field(default_factory=list, max_length=40)
     sample_rate: Literal[44100, 48000] = 48000
-    quality: Literal["standard", "rubberband"] = "rubberband"
+    quality: Literal["standard", "rubberband"] = Field(
+        default_factory=lambda: "rubberband" if rubberband_available() else "standard"
+    )
     bpm: float | None = Field(default=None, ge=40, le=240, allow_inf_nan=False)
     beats_per_bar: int = Field(default=4, ge=2, le=12)
     beat_offset: float = Field(default=0, ge=0, allow_inf_nan=False)

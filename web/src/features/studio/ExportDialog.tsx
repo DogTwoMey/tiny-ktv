@@ -127,7 +127,11 @@ export default function ExportDialog({
     };
   }, [open, asset.id]);
 
-  const mix: MixSettings = project.mix_settings || { ...DEFAULT_MIX_SETTINGS, key: project.key };
+  const mix: MixSettings = project.mix_settings || {
+    ...DEFAULT_MIX_SETTINGS,
+    key: project.key,
+    quality: rubberbandReady ? DEFAULT_MIX_SETTINGS.quality : "standard",
+  };
   const hasGains = !project.mix_settings || Object.keys(project.mix_settings.gains).length > 0;
   const activeExportJob = jobs.find(
     (job) =>

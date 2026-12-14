@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from biliktv.media.production import MixSettings, describe, export_daw_bundle, render_mix, stem_paths
+from biliktv.media.production import MixSettings, describe, export_daw_bundle, render_mix, rubberband_available, stem_paths
 from biliktv.core.config import Cancelled, Runner
 from biliktv.lyrics.subtitles import save_project
 
@@ -25,6 +25,11 @@ def fixture_project(folder, duration=2):
 def test_real_pitch_tempo_mix_and_exact_frame_count(tmp_path, quality, key, tempo):
     project = fixture_project(tmp_path)
     settings = MixSettings(key=key, tempo=tempo, quality=quality, gains={"instrumental": -6})
+    if quality == "rubberband" and not rubberband_available():
+        with pytest.raises(ValueError, match="Rubber Band"):
+            render_mix(project, tmp_path, tmp_path / "mix.wav", settings)
+        assert not (tmp_path / "mix.wav").exists()
+        return
     result = render_mix(project, tmp_path, tmp_path / "mix.wav", settings)
     samples, rate = sf.read(result)
     assert sf.info(result).subtype == "PCM_24"
@@ -87,8 +92,11 @@ def test_cancellation_and_missing_rubberband_publish_nothing(tmp_path, monkeypat
     with pytest.raises(Cancelled):
         render_mix(project, tmp_path, tmp_path / "cancelled.wav", MixSettings(), runner)
     monkeypatch.setattr("biliktv.media.production.rubberband_available", lambda: False)
+    assert MixSettings().quality == "standard"
+    save_project(tmp_path / "project.json", project)
+    assert describe(tmp_path / "project.json")["mix_defaults"]["quality"] == "standard"
     with pytest.raises(ValueError, match="Rubber Band"):
-        render_mix(project, tmp_path, tmp_path / "unavailable.wav", MixSettings())
+        render_mix(project, tmp_path, tmp_path / "unavailable.wav", MixSettings(quality="rubberband"))
     assert not list(tmp_path.glob(".*.part.wav"))
 
 
