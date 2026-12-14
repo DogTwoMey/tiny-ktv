@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_native_audit_allowlist_blocks_vc_and_cuda_redistributables():
-    assert is_allowed_external_dll("kernel32.dll") is True
+    for name in ("kernel32.dll", "avicap32.dll", "cabinet.dll", "imagehlp.dll", "msi.dll", "msvcrt.dll"):
+        assert is_allowed_external_dll(name) is True
     assert is_allowed_external_dll("api-ms-win-crt-runtime-l1-1-0.dll") is True
     assert is_allowed_external_dll("nvcuda.dll") is True
     assert is_allowed_external_dll("vcruntime140.dll") is False
