@@ -1,7 +1,10 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +60,66 @@ def catalog(tmp_path, monkeypatch, model_host):
     monkeypatch.setattr(models, "MODEL_ROOT", tmp_path / "models")
     monkeypatch.setattr(models, "PACKAGED", False)
     return specs, models.model_path(files[0][0]), data
+
+
+@pytest.mark.parametrize("bundled", [False, True], ids=["user-cache", "legacy-manifest"])
+def test_packaged_separation_validates_models(tmp_path, bundled):
+    bundle = tmp_path / "工作室 runtime"
+    data = tmp_path / "用户 data"
+    cache = data / ".models"
+    cache.mkdir(parents=True)
+    weights = bundle / "models"
+    weights.mkdir(parents=True)
+    payload = b"valid"
+    manifest = {}
+    for identifier in ("vocal", "karaoke", "gender"):
+        for name, *_ in CATALOG[identifier]["files"]:
+            (cache / name).write_bytes(payload)
+            if bundled:
+                (weights / name).write_bytes(payload)
+                manifest[name] = {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    if bundled:
+        (weights / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    program = """
+import hashlib
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+import pytest
+from biliktv.core import models
+from biliktv.media.separate import prepare_models
+
+expected = Path(sys.argv[1]).resolve()
+for key in ("vocal", "karaoke", "gender"):
+    spec = models.CATALOG[key]
+    spec["files"] = tuple((name, url, 5, hashlib.sha256(b"valid").hexdigest()) for name, url, *_ in spec["files"])
+with patch("requests.get", side_effect=AssertionError("Unexpected network access")):
+    assert prepare_models() == expected
+    assert prepare_models("roles", split_harmony=True) == expected
+    if (expected / "manifest.json").exists():
+        vocal = expected / models.VOCAL_MODEL
+        vocal.write_bytes(b"wrong")
+        with pytest.raises(RuntimeError, match="内置模型"):
+            prepare_models()
+        vocal.write_bytes(b"valid")
+        (expected / "manifest.json").write_text("{}", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="内置模型"):
+            prepare_models()
+    else:
+        files = [expected / name for name in (models.VOCAL_MODEL, models.GENDER_MODEL, models.KARAOKE_MODEL)]
+        for path in files:
+            path.write_bytes(b"wrong")
+            path.with_suffix(path.suffix + ".part").write_bytes(b"valid")
+        assert prepare_models("roles", split_harmony=True) == expected
+        assert all(path.read_bytes() == b"valid" for path in files)
+"""
+    env = {**os.environ, "BILIKTV_BUNDLE_ROOT": str(bundle), "BILIKTV_DATA_DIR": str(data), "LOCALAPPDATA": str(data)}
+    subprocess.run(
+        [sys.executable, "-s", "-B", "-X", "utf8", "-c", program, str(weights if bundled else cache)],
+        env=env, cwd=Path(__file__).resolve().parents[1], check=True, timeout=30,
+    )
 
 
 def test_cancel_resume_and_hash_repair(catalog, model_host):

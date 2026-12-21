@@ -8,8 +8,48 @@ import sys
 import time
 from pathlib import Path
 
-from ..core.config import MODEL_ROOT, PACKAGED
-from ..core.models import GENDER_MODEL, KARAOKE_FILES, KARAOKE_MODEL, VOCAL_FILES, VOCAL_MODEL, model_lock, prepare, sha256
+from ..core.config import DATA_ROOT, MODEL_ROOT, PACKAGED
+from ..core.models import (
+    CATALOG, GENDER_MODEL, KARAOKE_FILES, KARAOKE_MODEL, VOCAL_FILES, VOCAL_MODEL,
+    ensure_file, model_lock, prepare, sha256,
+)
+
+
+def _packaged_models(need_gender, need_karaoke):
+    groups = ["vocal"]
+    if need_gender:
+        groups.append("gender")
+    if need_karaoke:
+        groups.append("karaoke")
+    files = {name: (url, size, digest) for group in groups for name, url, size, digest in CATALOG[group]["files"]}
+    manifest_path = MODEL_ROOT / "manifest.json"
+    if not manifest_path.exists() and not manifest_path.is_symlink():
+        cache = DATA_ROOT / ".models"
+        for name, (url, size, digest) in files.items():
+            ensure_file(cache / name, url, size, digest, name=name)
+        return cache
+
+    invalid = "内置模型缺失或损坏，请重新解压完整发布包"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RuntimeError(invalid) from error
+    if not isinstance(manifest, dict) or not files.keys() <= manifest.keys():
+        raise RuntimeError(invalid)
+    for name, info in manifest.items():
+        if name == GENDER_MODEL and not need_gender:
+            continue
+        if name == KARAOKE_MODEL and not need_karaoke:
+            continue
+        if not isinstance(info, dict) or Path(name).name != name:
+            raise RuntimeError(invalid)
+        size, digest = info.get("size"), info.get("sha256")
+        if name in files and (size, digest) != files[name][1:]:
+            raise RuntimeError(invalid)
+        path = MODEL_ROOT / name
+        if not path.is_file() or path.stat().st_size != size or sha256(path) != digest:
+            raise RuntimeError(invalid)
+    return MODEL_ROOT
 
 
 def prepare_models(mode="all", *, split_harmony=False):
@@ -17,16 +57,7 @@ def prepare_models(mode="all", *, split_harmony=False):
     need_gender = mode in ("male", "female", "roles")
     need_karaoke = split_harmony or mode == "harmony"
     if PACKAGED:
-        manifest = json.loads((models / "manifest.json").read_text(encoding="utf-8"))
-        for name, info in manifest.items():
-            if name == GENDER_MODEL and not need_gender:
-                continue
-            if name == KARAOKE_MODEL and not need_karaoke:
-                continue
-            path = models / name
-            if not path.is_file() or path.stat().st_size != info["size"] or sha256(path) != info["sha256"]:
-                raise RuntimeError("内置模型缺失或损坏，请重新解压完整发布包")
-        return models
+        return _packaged_models(need_gender, need_karaoke)
     for filename, spec in ((VOCAL_MODEL, VOCAL_FILES[0]), (KARAOKE_MODEL, KARAOKE_FILES[-1])):
         installed = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Ultimate Vocal Remover/models/MDX_Net_Models" / filename
         target = models / filename

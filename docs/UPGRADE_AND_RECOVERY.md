@@ -8,10 +8,10 @@ Windows x64 和 macOS 14+ Apple Silicon 用户选择对应的 `runtime-worker` �
 
 下载前核对版本、目标架构、稳定 / 预览标识和对应验证记录。建议从可信渠道下载，运行前对照同版本 `SHA256SUMS.txt` 中对应文件名的 SHA-256 校验完整性。若不一致，请重新下载。
 
-Windows 10/11 x64 从 1.1 起使用单文件自解压包。在下载目录打开 PowerShell，以下列命令查看摘要（以 1.1.0 为例）：
+Windows 10/11 x64 从 1.1 起使用单文件自解压包。在下载目录打开 PowerShell，以下列命令查看摘要（以 1.1.1 为例）：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\tiny-ktv-Studio-1.1.0-win-x64-runtime-worker.exe | Select-Object -ExpandProperty Hash
+Get-FileHash -Algorithm SHA256 -LiteralPath .\tiny-ktv-Studio-1.1.1-win-x64-runtime-worker.exe | Select-Object -ExpandProperty Hash
 ```
 
 使用 1.0 等旧版 Windows 分卷包时，将同一次发布的全部分卷（`.zip.001`、`.zip.002` 等）及 `Extract-tiny-ktv.cmd`、`Extract-tiny-ktv.ps1` 放入同一空目录，双击 `Extract-tiny-ktv.cmd` 校验并解压。
