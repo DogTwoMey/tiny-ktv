@@ -579,7 +579,7 @@ def _has_severe_word_gap(acoustic):
     return max(lengths) > gap_limit or any(b["start"] - a["end"] > gap_limit for a, b in zip(acoustic, acoustic[1:]))
 
 
-def apply_alignment(project, segments):
+def apply_alignment(project, segments, *, audio=None, active_thr=None):
     """Keep every reference line, marking missing timings as provisional."""
     result = copy.deepcopy(project)
     trusted = (project.get("reference") or {}).get("reviewed") is True
@@ -610,8 +610,14 @@ def apply_alignment(project, segments):
             timed_characters = sum(sum(char.isalnum() for char in word["word"]) for word in acoustic
                                    if word["end"] > word["start"])
             credible = credible and timed_characters >= characters / 2
-            if cue["alignment"]["probability"] < .35 and _has_severe_word_gap(acoustic):
+        if cue["alignment"]["probability"] < .35:
+            if trusted and acoustic and _has_severe_word_gap(acoustic):
                 credible = False
+            # NOTE: Reject low-confidence tokens hallucinated inside silent intros or interludes.
+            if credible and audio is not None and active_thr is not None and end > start:
+                seg_rms = _window_rms(audio, start, end)
+                if len(seg_rms) and float(np.max(seg_rms, initial=0.0)) < active_thr * 0.5:
+                    credible = False
         credible = credible and _credible_duration(project["language"], text, length)
         # NOTE: Reserve space for unlocated lines between acoustic anchors.
         if (credible and length >= .02 - 1e-6 and start >= boundary + .02 * (index - previous - 1)
@@ -647,22 +653,52 @@ def apply_alignment(project, segments):
     return result
 
 
+def _shift_segments(segments, offset):
+    """Offset aligned segment and word timestamps back to full-track time."""
+    if not offset:
+        return segments
+    shifted = copy.deepcopy(segments)
+    for segment in shifted:
+        for item in [segment, *segment.get("words", [])]:
+            item.update(
+                start=round(float(item["start"]) + offset, 3),
+                end=round(float(item["end"]) + offset, 3),
+            )
+    return shifted
+
+
 def align_with_retry(model, source, project):
     """Retry collapsed timings with a shorter context and keep the better pass."""
     best, best_score, error = None, None, None
     text = "\n".join(cue_text(c) for c in project["cues"])
     can_repair = hasattr(model, "align") and Path(str(source)).is_file()
+    audio, active_thr, lead_offset = None, None, 0.0
+    if can_repair:
+        import whisper
+        audio = whisper.load_audio(str(source))
+        active_thr = _audio_activity_threshold(audio)
+        lead_offset = _detect_leading_vocal_offset(audio, active_thr)
     for step in (ALIGN_OPTIONS["token_step"], 100):
-        aligned = model.align(str(source), text, language=project["language"],
-                              **{**ALIGN_OPTIONS, "token_step": step})
-        if aligned is None:
+        # NOTE: Trim multi-second silent intros so Whisper's initial 30s window lands on actual singing.
+        if lead_offset > 0:
+            aligned = model.align(audio[round(lead_offset * 16000):], text, language=project["language"],
+                                  **{**ALIGN_OPTIONS, "token_step": step})
+            segments = _shift_segments(aligned.to_dict()["segments"], lead_offset) if aligned is not None else None
+            if segments is None:
+                aligned = model.align(str(source), text, language=project["language"],
+                                      **{**ALIGN_OPTIONS, "token_step": step})
+                segments = aligned.to_dict()["segments"] if aligned is not None else None
+        else:
+            aligned = model.align(str(source), text, language=project["language"],
+                                  **{**ALIGN_OPTIONS, "token_step": step})
+            segments = aligned.to_dict()["segments"] if aligned is not None else None
+        if segments is None:
             continue
-        segments = aligned.to_dict()["segments"]
         if can_repair:
             segments, _ = repair_leading_outliers(model, source, segments, project["language"])
             segments, _ = repair_trailing_outliers(model, source, segments, project["language"])
         try:
-            draft = apply_alignment(project, segments)
+            draft = apply_alignment(project, segments, audio=audio, active_thr=active_thr)
         except ValueError as caught:
             error = caught
             continue
@@ -684,8 +720,14 @@ def repair_missing_segments(model, source, project, segments):
     result = copy.deepcopy(segments)
     draft = apply_alignment(project, result)
     trusted = (project.get("reference") or {}).get("reviewed") is True
+    audio, active_thr = None, None
+    if any(cue["alignment"]["uncertain"] for cue in draft["cues"]):
+        audio = whisper.load_audio(str(source))
+        active_thr = _audio_activity_threshold(audio)
+        if active_thr is not None:
+            draft = apply_alignment(project, result, audio=audio, active_thr=active_thr)
     missing = [bool(cue["alignment"].get("estimated")) for cue in draft["cues"]]
-    audio, index, attempted, seconds = None, 0, 0, 0
+    index, attempted, seconds = 0, 0, 0
     while index < len(result):
         if not missing[index]:
             index += 1
@@ -702,18 +744,22 @@ def repair_missing_segments(model, source, project, segments):
             context_left, context_right = max(0, left - 1), min(len(result), right + 2)
             context_start = draft["cues"][context_left - 1]["end"] if context_left else 0
             context_end = draft["cues"][context_right]["start"] if context_right < len(result) else project["duration"]
-            if context_end - start > 15:
-                windows.append((left, context_right, max(start, context_end - 15), context_end))
+            tail_span = min(45.0, max(15.0, 4.0 * (context_right - left)))
+            if context_end - start > tail_span:
+                windows.append((left, context_right, max(start, context_end - tail_span), context_end))
             windows.append((context_left, context_right, context_start, context_end))
         for first, last, start, end in windows:
-            if all(not cue["alignment"].get("estimated") for cue in apply_alignment(project, result)["cues"][left:right]):
+            if all(not cue["alignment"].get("estimated")
+                   for cue in apply_alignment(project, result, audio=audio, active_thr=active_thr)["cues"][left:right]):
                 break
             texts = [cue_text(cue) for cue in project["cues"][first:last]]
             units = [[char for char in text if not char.isspace()] for text in texts]
+            if audio is None and end > start:
+                audio = whisper.load_audio(str(source))
+                active_thr = _audio_activity_threshold(audio)
+            start, end = _trim_silent_edges(audio, start, end, active_thr)
             if not .02 <= end - start <= (45 if trusted else 30) or sum(map(len, units)) > 160:
                 continue
-            if audio is None:
-                audio = whisper.load_audio(str(source))
             clip = audio[max(0, round(start * 16000)):round(end * 16000)]
             for characters in ((False, True) if project["language"] == "zh" else (False,)):
                 if attempted >= CHARACTER_REFINE_LIMIT or seconds + end - start > CHARACTER_REFINE_SECONDS:
@@ -745,10 +791,10 @@ def repair_missing_segments(model, source, project, segments):
                                     end=round(float(item["end"]) + start, 3))
                     candidate[offset] = segment
                 try:
-                    checked = apply_alignment(project, candidate)
+                    checked = apply_alignment(project, candidate, audio=audio, active_thr=active_thr)
                 except ValueError:
                     continue
-                current = apply_alignment(project, result)
+                current = apply_alignment(project, result, audio=audio, active_thr=active_thr)
                 before = [bool(cue["alignment"].get("estimated")) for cue in current["cues"][first:last]]
                 after = [bool(cue["alignment"].get("estimated")) for cue in checked["cues"][first:last]]
                 if trusted and (sum(after) >= sum(before) or any(b and not a for a, b in zip(before, after))):
@@ -757,10 +803,11 @@ def repair_missing_segments(model, source, project, segments):
                     if trusted or (current["cues"][offset]["alignment"].get("estimated")
                                    and not checked["cues"][offset]["alignment"].get("estimated")):
                         result[offset] = candidate[offset]
-                if all(not cue["alignment"].get("estimated") for cue in apply_alignment(project, result)["cues"][left:right]):
+                if all(not cue["alignment"].get("estimated")
+                       for cue in apply_alignment(project, result, audio=audio, active_thr=active_thr)["cues"][left:right]):
                     break
     recovered = sum(missing) - sum(bool(cue["alignment"].get("estimated"))
-                                   for cue in apply_alignment(project, result)["cues"])
+                                   for cue in apply_alignment(project, result, audio=audio, active_thr=active_thr)["cues"])
     return result, recovered
 
 
@@ -1039,6 +1086,50 @@ def _audio_activity_threshold(audio):
     return max(0.015, min(0.038, float(np.percentile(nonzero, 75)) * 0.33))
 
 
+def _detect_leading_vocal_offset(audio, active_thr, min_silence=2.0, preroll=0.35, hop=0.04):
+    """Find pre-rolled first vocal onset offset when an intro has multi-second silence."""
+    if audio is None or active_thr is None:
+        return 0.0
+    duration = len(audio) / 16000.0
+    rms = _window_rms(audio, 0.0, duration, hop=hop)
+    if len(rms) < 5:
+        return 0.0
+    onset_idx = next(
+        (i for i in range(len(rms) - 4) if int(np.sum(rms[i:i + 5] >= active_thr)) >= 3),
+        None,
+    )
+    if onset_idx is None:
+        active = np.flatnonzero(rms >= active_thr)
+        onset_idx = int(active[0]) if len(active) else None
+    if onset_idx is None:
+        return 0.0
+    onset = onset_idx * hop
+    if onset < min_silence:
+        return 0.0
+    offset = round(max(0.0, onset - preroll), 3)
+    return offset if duration - offset >= 1.0 else 0.0
+
+
+def _trim_silent_edges(audio, start, end, active_thr, min_trim=1.5, preroll=0.35, postroll=0.25, hop=0.04):
+    """Shrink a retry window across long leading or trailing silence while preserving active vocals."""
+    if audio is None or active_thr is None or end - start <= min_trim:
+        return start, end
+    rms = _window_rms(audio, start, end, hop=hop)
+    active = np.flatnonzero(rms >= active_thr)
+    if not len(active):
+        return start, end
+    min_hits = min(3, len(active))
+    onset_idx = next(
+        (int(i) for i in active if int(np.sum(rms[int(i):min(len(rms), int(i) + 5)] >= active_thr)) >= min_hits),
+        int(active[0]),
+    )
+    cand_start = round(max(start, start + onset_idx * hop - preroll), 3)
+    cand_end = round(min(end, start + (int(active[-1]) + 1) * hop + postroll), 3)
+    new_start = cand_start if cand_start - start >= min_trim else start
+    new_end = cand_end if end - cand_end >= min_trim else end
+    return (new_start, new_end) if new_end - new_start >= 0.2 else (start, end)
+
+
 def _trim_vocal_tail(audio, start, end, active_thr, min_len=0.32, hop=0.04):
     """Trim trailing silent frames so a harmony cue disappears right when singing stops."""
     if active_thr is None or end - start <= min_len:
@@ -1123,6 +1214,11 @@ def align_project_cues(model, source, project):
     trusted = (project.get("reference") or {}).get("reviewed") is True
     minimum_probability = TRUSTED_LYRIC_PROBABILITY if trusted else .35
     harmony_flags = [is_harmony_cue(cue) for cue in project["cues"]]
+    audio, active_thr = None, None
+    if hasattr(model, "align") and Path(str(source)).is_file():
+        import whisper
+        audio = whisper.load_audio(str(source))
+        active_thr = _audio_activity_threshold(audio)
 
     if any(harmony_flags) and not all(harmony_flags):
         primary_project = copy.deepcopy(project)
@@ -1133,7 +1229,7 @@ def align_project_cues(model, source, project):
         segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
         segments, _ = repair_instant_words(segments, primary_project["duration"], minimum_probability=minimum_probability)
         segments, refined = refine_character_segments(model, source, segments, project["language"], minimum_probability)
-        aligned_primary = apply_alignment(primary_project, segments)
+        aligned_primary = apply_alignment(primary_project, segments, audio=audio, active_thr=active_thr)
         overrides = _align_harmony_runs(model, source, project, aligned_primary["cues"], harmony_flags)
         result = copy.deepcopy(project)
         result["cues"] = place_harmony_cues_in_gaps(
@@ -1161,7 +1257,7 @@ def align_project_cues(model, source, project):
     segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
     segments, _ = repair_instant_words(segments, project["duration"], minimum_probability=minimum_probability)
     segments, refined = refine_character_segments(model, source, segments, project["language"], minimum_probability)
-    result = apply_alignment(project, segments)
+    result = apply_alignment(project, segments, audio=audio, active_thr=active_thr)
     if all(harmony_flags):
         for cue in result["cues"]:
             if (cue.get("alignment") or {}).get("estimated"):

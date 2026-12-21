@@ -5,6 +5,7 @@ import {
   Chip,
   CircularProgress,
   IconButton,
+  Menu,
   MenuItem,
   Popover,
   Stack,
@@ -19,6 +20,7 @@ import {
   DeleteOutlineRounded,
   FileUploadOutlined,
   KeyboardRounded,
+  MoreHorizRounded,
   MyLocationRounded,
   PaletteOutlined,
   PeopleOutlineRounded,
@@ -28,14 +30,11 @@ import {
   TranslateRounded,
   TuneRounded,
   UndoRounded,
-  ZoomInRounded,
-  ZoomOutRounded,
 } from "@mui/icons-material";
 import { api, put } from "../../api";
 import type { Preflight } from "../../capabilities";
 import { activeEditorJob, describeCompletedEditorJob } from "../../jobs";
 import {
-  HARMONY_TIMELINE_COLOR,
   activeCues,
   alignmentHighlight,
   confirmCue,
@@ -49,11 +48,11 @@ import {
   notation,
   replaceCue,
   retuneCue,
-  roleColors,
   roleLabels,
   rolesConflict,
   shiftCues,
   singerLabel,
+  singerName,
   singerTimelineColor,
   timingWarning,
 } from "../../lyrics";
@@ -80,8 +79,9 @@ import {
   songView,
   type EditActions,
 } from "../../workspace";
-import LyricsDialogs from "./LyricsDialogs";
-import { lyricTimelineRows, timelineFollowScrollLeft, timelineScrollLeft, timelineTickStep } from "./timelineView";
+import LyricsDialogs, { needsTimingReview } from "./LyricsDialogs";
+import LyricOverview from "./LyricOverview";
+import { assignCueRole, nextSinger } from "./timelineView";
 import WordTimingEditor from "./WordTimingEditor";
 
 // #region Types
@@ -93,6 +93,7 @@ interface Props {
   jobs: Job[];
   initialTask?: WorkspaceTask;
   onProjectChange: (project: Project) => void;
+  pauseAutoSave?: boolean;
   onSaveStatus: (status: "saved" | "saving" | "dirty" | "error") => void;
   onDirty: (dirty: boolean) => void;
   onActions?: (actions: EditActions) => void;
@@ -112,6 +113,7 @@ export default function LyricsWorkbench({
   initialTask,
   onProjectChange,
   onSaveStatus,
+  pauseAutoSave,
   onDirty,
   onActions,
   onJob,
@@ -125,7 +127,7 @@ export default function LyricsWorkbench({
       if (idx >= 0) return idx;
     }
     if (initialTask === "align") {
-      const idx = project.cues.findIndex((c) => ["时间待打点", "对齐待试听", "逐字待校"].includes(timingWarning(c)));
+      const idx = project.cues.findIndex(needsTimingReview);
       if (idx >= 0) return idx;
     }
     const targetTime = initialContext.current.selectedTime ?? initialContext.current.time;
@@ -153,7 +155,6 @@ export default function LyricsWorkbench({
   const [shiftScope, setShiftScope] = useState<"selected" | "after" | "all">("after");
   const [offset, setOffset] = useState(0.2);
   const [timelineZoom, setTimelineZoom] = useState(initialContext.current.zoom || 1);
-  const [expandedTimelineRoles, setExpandedTimelineRoles] = useState<string[]>([]);
 
   // Interactive Tap-Timing Mode
   const [tapMode, setTapMode] = useState(false);
@@ -167,6 +168,7 @@ export default function LyricsWorkbench({
   // Dialog open triggers
   const [importOpen, setImportOpen] = useState(initialTask === "import" || Boolean(project.lyrics_search));
   const [alignDialogOpen, setAlignDialogOpen] = useState(false);
+  const [toolsAnchor, setToolsAnchor] = useState<HTMLElement | null>(null);
   const [singerDialogOpen, setSingerDialogOpen] = useState(false);
   const [styleDialogOpen, setStyleDialogOpen] = useState(false);
   const [reflowText, setReflowText] = useState<string | null>(null);
@@ -174,20 +176,21 @@ export default function LyricsWorkbench({
   const editorGridRef = useRef<HTMLDivElement>(null);
   const cueListRef = useRef<HTMLDivElement>(null);
   const cueListFollowPausedUntil = useRef(0);
-  const timelineScroll = useRef<HTMLDivElement>(null);
-  const timelineFollowPausedUntil = useRef(0);
   const [startDraft, setStartDraft] = useState("");
   const [endDraft, setEndDraft] = useState("");
   const undoStack = useRef<Project[]>([]);
   const redoStack = useRef<Project[]>([]);
   const dirtyRef = useRef(false);
-  const savingRef = useRef(false);
+  const savingRef = useRef<Promise<Project> | null>(null);
+  const jobRef = useRef<Job | undefined>(undefined);
   const latestProjectRef = useRef(project);
+  const savedProjectRef = useRef(project);
   const latestAssetIdRef = useRef(asset.id);
   const mountedRef = useRef(true);
   const timeRef = useRef(time);
 
   latestProjectRef.current = project;
+  if (!dirtyRef.current) savedProjectRef.current = project;
   latestAssetIdRef.current = asset.id;
   timeRef.current = time;
 
@@ -198,11 +201,15 @@ export default function LyricsWorkbench({
     };
   }, []);
 
-  const activeJob = activeEditorJob(jobs, asset.id);
+  const [refreshingJob, setRefreshingJob] = useState<Job>();
+  const runningJob = activeEditorJob(jobs, asset.id);
+  const activeJob = runningJob || refreshingJob;
   const trackedJob = trackedJobId ? jobs.find((j) => j.id === trackedJobId) : undefined;
   const pendingJob =
     activeJob || (trackedJob && (trackedJob.status === "queued" || trackedJob.status === "running") ? trackedJob : undefined);
+  jobRef.current = pendingJob;
   const cue = project.cues[selected];
+  const newSinger = useMemo(() => nextSinger(project, cue?.role), [project, cue?.role]);
 
   useEffect(() => {
     setTrackedJobId("");
@@ -211,10 +218,10 @@ export default function LyricsWorkbench({
   }, [asset.id]);
 
   useEffect(() => {
-    if (activeJob && !trackedJobId) {
-      setTrackedJobId(activeJob.id);
+    if (runningJob && !trackedJobId) {
+      setTrackedJobId(runningJob.id);
     }
-  }, [activeJob?.id, trackedJobId]);
+  }, [runningJob?.id, trackedJobId]);
 
   // Transition live background job state into concrete completion or failure feedback.
   useEffect(() => {
@@ -222,11 +229,13 @@ export default function LyricsWorkbench({
     setTrackedJobId("");
     const targetAssetId = asset.id;
     if (trackedJob.status === "completed" || trackedJob.status === "review") {
+      const previous = latestProjectRef.current;
+      setRefreshingJob(trackedJob);
       void (async () => {
         try {
           const fresh = await api<Project>(`/assets/${targetAssetId}/project`);
           if (!mountedRef.current || latestAssetIdRef.current !== targetAssetId) return;
-          if (!dirtyRef.current && !savingRef.current) {
+          if (!dirtyRef.current && !savingRef.current && latestProjectRef.current === previous) {
             latestProjectRef.current = fresh;
             onProjectChange(fresh);
           }
@@ -236,12 +245,15 @@ export default function LyricsWorkbench({
           if (mountedRef.current && latestAssetIdRef.current === targetAssetId) {
             setError((cause as Error).message);
           }
+        } finally {
+          if (mountedRef.current) setRefreshingJob((job) => job?.id === trackedJob.id ? undefined : job);
         }
       })();
     } else if (trackedJob.status === "cancelled") {
       setMessage("后台处理已取消。", "info");
     } else {
-      setError(trackedJob.error || "后台处理失败，请重试。");
+      const reason = trackedJob.error || "后台处理失败，请重试。";
+      setError(trackedJob.operation === "align" ? `自动打轴未完成，可在「AI 自动打轴」重试。${reason}` : reason);
     }
   }, [trackedJob?.id, trackedJob?.status, asset.id]);
 
@@ -337,31 +349,6 @@ export default function LyricsWorkbench({
 
   useEffect(() => () => rememberSong(asset.id, { time: timeRef.current }, true), [asset.id]);
 
-  // Timeline auto-scroll follow
-  const focusTimelineAt = (pos: number) => {
-    const view = timelineScroll.current;
-    if (!view) return;
-    timelineFollowPausedUntil.current = 0;
-    view.scrollLeft = timelineScrollLeft(Math.max(1, project.duration), pos, view.clientWidth, view.scrollWidth);
-  };
-
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => focusTimelineAt(timeRef.current));
-    return () => cancelAnimationFrame(frame);
-  }, [timelineZoom, project.duration, asset.id]);
-
-  useEffect(() => {
-    const view = timelineScroll.current;
-    if (!view || Date.now() < timelineFollowPausedUntil.current) return;
-    view.scrollLeft = timelineFollowScrollLeft(
-      Math.max(1, project.duration),
-      time,
-      view.clientWidth,
-      view.scrollWidth,
-      view.scrollLeft,
-    );
-  }, [time, timelineZoom, project.duration]);
-
   // #region Mutation & Auto-save
   const markDirty = (value: boolean) => {
     dirtyRef.current = value;
@@ -369,13 +356,19 @@ export default function LyricsWorkbench({
     onSaveStatus(value ? "dirty" : "saved");
   };
 
+  const rememberUndo = () => {
+    undoStack.current = [...undoStack.current.slice(-49), latestProjectRef.current];
+    redoStack.current = [];
+  };
+
   const commitProject = (next: Project, nextSelected?: number, recordUndo = true) => {
-    if (recordUndo) {
-      undoStack.current = [...undoStack.current.slice(-49), latestProjectRef.current];
-      redoStack.current = [];
-    }
+    if (jobRef.current) return;
+    if (recordUndo) rememberUndo();
     latestProjectRef.current = next;
     onProjectChange(next);
+    if (next.singer_mode === "off" && ["male", "female", "duet"].includes(filter) && !next.cues.some(c => c.role === filter)) {
+      setFilter("all");
+    }
     if (nextSelected !== undefined) {
       const clamped = Math.max(0, Math.min(nextSelected, Math.max(0, next.cues.length - 1)));
       setSelected(clamped);
@@ -387,49 +380,51 @@ export default function LyricsWorkbench({
   };
 
   const persistEdits = async (): Promise<Project> => {
+    while (savingRef.current) await savingRef.current;
+    if (!mountedRef.current) throw new Error("已离开歌词工作台。");
+    if (jobRef.current) throw new Error("请等待后台任务完成后再保存。");
     const snapshot = latestProjectRef.current;
     if (!dirtyRef.current) return snapshot;
-    if (activeJob) throw new Error("请等待后台任务完成后再保存");
-    if (savingRef.current) return snapshot;
-    savingRef.current = true;
     onSaveStatus("saving");
     try {
-      const saved = await put<Project>(`/assets/${asset.id}/edits`, projectEdits(snapshot));
+      savingRef.current = put<Project>(`/assets/${asset.id}/edits`, projectEdits(snapshot));
+      const saved = await savingRef.current;
+      if (!mountedRef.current) return saved;
+      savedProjectRef.current = saved;
       if (latestProjectRef.current === snapshot) {
         latestProjectRef.current = saved;
         onProjectChange(saved);
-        dirtyRef.current = false;
-        onDirty(false);
-        onSaveStatus("saved");
-      } else {
-        latestProjectRef.current = { ...latestProjectRef.current, revision: saved.revision };
-        onSaveStatus("dirty");
+        markDirty(false);
+        setError("");
+        return saved;
       }
-      return saved;
+      latestProjectRef.current = { ...latestProjectRef.current, revision: saved.revision };
+      onProjectChange(latestProjectRef.current);
     } catch (cause) {
-      onSaveStatus("error");
+      if (mountedRef.current) onSaveStatus("error");
       throw cause;
     } finally {
-      savingRef.current = false;
-      if (dirtyRef.current && !activeJob && !tapMode) {
-        setTimeout(() => void persistEdits().catch((c) => setError((c as Error).message)), 400);
-      }
+      savingRef.current = null;
     }
+    return persistEdits();
   };
 
   // Debounced auto-save (pauses during interactive tap-timing so spacebar taps stay lag-free).
   useEffect(() => {
-    if (!dirtyRef.current || activeJob || tapMode) return;
+    if (pauseAutoSave || !dirtyRef.current || activeJob || tapMode) return;
     const timer = setTimeout(() => {
       void persistEdits().catch((cause) => setError((cause as Error).message));
     }, 900);
     return () => clearTimeout(timer);
-  }, [project, activeJob, tapMode]);
+  }, [project, activeJob, tapMode, pauseAutoSave]);
 
   useEffect(() => {
     onActions?.({
+      isSaving: () => Boolean(savingRef.current),
       save: persistEdits,
       discard: () => {
+        latestProjectRef.current = savedProjectRef.current;
+        onProjectChange(savedProjectRef.current);
         undoStack.current = [];
         redoStack.current = [];
         markDirty(false);
@@ -438,17 +433,29 @@ export default function LyricsWorkbench({
   });
 
   const handleUndoRedo = (isRedo: boolean) => {
+    if (jobRef.current || busy || tapMode) return;
     const source = isRedo ? redoStack : undoStack;
     const target = isRedo ? undoStack : redoStack;
     const snapshot = source.current.pop();
     if (!snapshot) return;
     target.current.push(latestProjectRef.current);
-    const restored: Project = { ...snapshot, revision: latestProjectRef.current.revision };
+    const restored: Project = {
+      ...snapshot, reference: snapshot.reference ?? null, singers: snapshot.singers ?? {}, revision: latestProjectRef.current.revision,
+    };
     commitProject(restored, Math.min(selected, Math.max(0, restored.cues.length - 1)), false);
   };
   // #endregion
 
   // #region Inline Cue Editing
+  const setCueRole = (role: LyricRole, singerId?: string) => {
+    if (!cue || activeJob) return;
+    try {
+      commitProject(assignCueRole(project, new Set([selected]), role, singerId));
+    } catch (cause) {
+      setError((cause as Error).message);
+    }
+  };
+
   const updateSelectedCue = (updater: (current: Cue) => Cue) => {
     if (!cue || activeJob) return;
     try {
@@ -500,7 +507,6 @@ export default function LyricsWorkbench({
       setTextError("");
       if (shouldSeek) {
         setSeek({ time: target.start, key: Date.now() });
-        requestAnimationFrame(() => focusTimelineAt(target.start));
       }
     }
   };
@@ -577,7 +583,7 @@ export default function LyricsWorkbench({
       setSelected(tapIndex + 1);
     } else {
       setTapMode(false);
-      setMessage("全曲按键打轴已完成，已自动保存！");
+      setMessage("按键打轴已完成，可播放试听并校对。");
     }
   };
 
@@ -627,7 +633,7 @@ export default function LyricsWorkbench({
     const harmony = isHarmonyCue(item);
     if (currentFilter === "all") return true;
     if (currentFilter === "review") return cueNeedsReview(item);
-    if (currentFilter === "uncertain") return ["时间待打点", "对齐待试听", "逐字待校"].includes(timingWarning(item));
+    if (currentFilter === "uncertain") return needsTimingReview(item);
     if (currentFilter === "harmony") return harmony;
     return !(harmony && item.role_source !== "manual") && (item.role || "lead") === currentFilter;
   };
@@ -636,6 +642,18 @@ export default function LyricsWorkbench({
     () => project.cues.flatMap((item, index) => (matchesFilter(item, filter) ? [index] : [])),
     [project.cues, filter],
   );
+
+  const reviewCount = useMemo(() => project.cues.filter(cueNeedsReview).length, [project.cues]);
+  const timingCount = useMemo(() => project.cues.filter(needsTimingReview).length, [project.cues]);
+  const estimatedCount = useMemo(() => project.cues.filter((c) => alignmentHighlight(c) === "unmatched").length, [project.cues]);
+  const canAlign = capabilities.ai?.alignment !== false;
+
+  const startReview = () => {
+    const index = project.cues.findIndex(timingCount ? needsTimingReview : cueNeedsReview);
+    if (index < 0) return;
+    setFilter(timingCount ? "uncertain" : "review");
+    selectCue(index);
+  };
 
   const handleConfirmCue = (index: number, shouldSeek = false) => {
     const target = project.cues[index];
@@ -651,6 +669,7 @@ export default function LyricsWorkbench({
     );
     const nextAny = nextInFilter >= 0 ? nextInFilter : nextReviewIndex(nextCues, index, cueNeedsReview);
     const nextIdx = nextAny >= 0 ? nextAny : index;
+    if (nextInFilter < 0 && nextAny >= 0) setFilter("review");
 
     if (!needsConfirm) {
       selectCue(nextIdx, shouldSeek);
@@ -659,6 +678,10 @@ export default function LyricsWorkbench({
 
     const hadUnsavedEdits = dirtyRef.current;
     commitProject({ ...project, cues: nextCues }, nextIdx);
+    if (nextAny < 0) {
+      setFilter("all");
+      setMessage("全曲歌词已校对。");
+    }
     if (shouldSeek && nextIdx !== index) {
       setSeek({ time: nextCues[nextIdx].start, key: Date.now() });
     }
@@ -666,7 +689,7 @@ export default function LyricsWorkbench({
       void (async () => {
         try {
           const saved = await persistEdits();
-          if (saved.cues[index] && cueNeedsReview(saved.cues[index])) {
+          if (saved === latestProjectRef.current && saved.cues[index] && cueNeedsReview(saved.cues[index])) {
             const patched = {
               ...saved,
               cues: saved.cues.map((c, i) => (i === index ? confirmCue(c) : c)),
@@ -723,11 +746,6 @@ export default function LyricsWorkbench({
     return () => window.removeEventListener("keydown", onKey);
   }, [tapMode, visibleCueIndices, selected, activeJob, project, time]);
 
-  const timelineRows = useMemo(
-    () => lyricTimelineRows(project, expandedTimelineRoles),
-    [project, expandedTimelineRoles],
-  );
-
   const lyricTime = time - settings.lyric_offset;
   const currentPlayingCues = activeCues(project.cues, lyricTime);
   const followCueIndex = useMemo(() => {
@@ -760,8 +778,6 @@ export default function LyricsWorkbench({
     if (activeEl && container.contains(activeEl) && activeEl.matches("input, textarea, select")) return;
     scrollCueIntoView(followCueIndex, "follow");
   }, [followCueIndex, filter, tapMode]);
-  const timelineDuration = Math.max(1, project.duration);
-  const tickStep = timelineTickStep(timelineDuration, timelineZoom);
   const style = project.subtitle_style || {
     mode: "karaoke" as const,
     layout: "ktv" as const,
@@ -777,6 +793,7 @@ export default function LyricsWorkbench({
     <section
       className="editor"
       onKeyDown={(event) => {
+        if ((event.target as Element).closest('[role="dialog"]')) return;
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
           const target = event.target as Element | null;
           if (target?.closest?.("input, textarea")) return;
@@ -805,29 +822,17 @@ export default function LyricsWorkbench({
       )}
       {pendingJob && (
         <Alert severity="info" icon={<CircularProgress size={18} />} sx={{ mb: 2 }}>
-          正在后台处理：{pendingJob.stage || pendingJob.title}（可正常播放试听，完成后自动刷新歌词轴）
+          {refreshingJob ? "正在更新工程…" : pendingJob.operation === "align"
+            ? `正在自动打轴：${pendingJob.stage || pendingJob.title}。完成后将刷新时间轴，期间可播放试听。`
+            : `正在后台处理：${pendingJob.stage || pendingJob.title}。完成后将刷新工程。`}
         </Alert>
       )}
-      {(() => {
-        const estimatedCount = project.cues.filter((c) => c.alignment?.estimated).length;
-        const mismatch = project.cues.length >= 4 && estimatedCount / project.cues.length >= 0.35;
-        if (!mismatch || tapMode) return null;
-        return (
-          <Alert
-            severity="warning"
-            sx={{ mb: 2 }}
-            action={
-              <Button color="inherit" size="small" sx={{ whiteSpace: "nowrap" }} onClick={() => setImportOpen(true)}>
-                重新导入 / 搜索歌词
-              </Button>
-            }
-          >
-            当前有 {estimatedCount} / {project.cues.length} 句歌词未能与音频对齐（约{" "}
-            {Math.round((estimatedCount / project.cues.length) * 100)}
-            %）。通常是因为导入的参考歌词缺段、顺序不一致或与当前音频版本不匹配，建议更换完整歌词后重新对齐。
-          </Alert>
-        );
-      })()}
+      {!pendingJob && !tapMode && estimatedCount > 0 && (
+        <Alert severity="info" sx={{ mb: 2 }}>
+          {estimatedCount} 句歌词使用预估时间。
+          {canAlign ? "可用「AI 自动打轴」按演唱音频对齐，或按键手动打轴。" : "主机缺少自动打轴组件，可按键手动打轴。"}
+        </Alert>
+      )}
 
       {tapMode && (
         <Alert
@@ -861,22 +866,29 @@ export default function LyricsWorkbench({
       {/* Action Toolbar */}
       <div className="panel lyrics-action-bar">
         <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", alignItems: "center" }}>
-          <Button data-playback-passthrough="" variant="outlined" size="small" startIcon={<FileUploadOutlined />} onClick={() => setImportOpen(true)}>
+          <Button
+            data-playback-passthrough=""
+            variant={project.cues.length ? "outlined" : "contained"}
+            size="small"
+            startIcon={<FileUploadOutlined />}
+            disabled={Boolean(pendingJob) || tapMode}
+            onClick={() => setImportOpen(true)}
+          >
             导入 / 搜索歌词
           </Button>
           <Button
             data-playback-passthrough=""
-            variant="outlined"
+            variant={estimatedCount && canAlign ? "contained" : "outlined"}
             size="small"
             startIcon={<AutoFixHighRounded />}
-            disabled={!project.cues.length || Boolean(activeJob)}
+            disabled={!project.cues.length || Boolean(pendingJob) || tapMode}
             onClick={() => setAlignDialogOpen(true)}
           >
             AI 自动打轴
           </Button>
           <Button
             data-playback-passthrough=""
-            variant={tapMode ? "contained" : "outlined"}
+            variant={tapMode || (estimatedCount && !canAlign) ? "contained" : "outlined"}
             size="small"
             startIcon={<KeyboardRounded />}
             disabled={!project.cues.length || Boolean(activeJob)}
@@ -884,42 +896,59 @@ export default function LyricsWorkbench({
           >
             {tapMode ? "退出按键打轴" : "按键打轴"}
           </Button>
+          {reviewCount > 0 && (
+            <Button
+              data-playback-passthrough=""
+              variant={estimatedCount ? "outlined" : "contained"}
+              size="small"
+              startIcon={<CheckRounded />}
+              disabled={Boolean(pendingJob) || tapMode}
+              onClick={startReview}
+            >
+              {timingCount ? `核对时间轴（${timingCount}）` : `校对歌词（${reviewCount}）`}
+            </Button>
+          )}
           <Button
             data-playback-passthrough=""
-            variant="outlined"
             size="small"
-            startIcon={<PeopleOutlineRounded />}
-            disabled={!project.cues.length || Boolean(activeJob)}
-            onClick={() => setSingerDialogOpen(true)}
+            startIcon={<MoreHorizRounded />}
+            aria-haspopup="menu"
+            aria-expanded={Boolean(toolsAnchor)}
+            disabled={Boolean(pendingJob) || tapMode}
+            onClick={(event) => setToolsAnchor(event.currentTarget)}
           >
-            角色与合唱
+            更多工具
           </Button>
-          <Button
-            data-playback-passthrough=""
-            variant="outlined"
-            size="small"
-            startIcon={<TuneRounded />}
-            disabled={!project.cues.length || Boolean(activeJob)}
-            onClick={() => setReflowText(project.cues.map(notation).join("\n"))}
-          >
-            重新分句
-          </Button>
-          <Button data-playback-passthrough="" variant="outlined" size="small" startIcon={<PaletteOutlined />} onClick={() => setStyleDialogOpen(true)}>
-            字幕样式
-          </Button>
+          <Menu anchorEl={toolsAnchor} open={Boolean(toolsAnchor)} onClose={() => setToolsAnchor(null)}>
+            <MenuItem
+              disabled={!project.cues.length || Boolean(activeJob)}
+              onClick={() => { setToolsAnchor(null); setSingerDialogOpen(true); }}
+            >
+              <PeopleOutlineRounded fontSize="small" sx={{ mr: 1 }} />角色与合唱
+            </MenuItem>
+            <MenuItem
+              disabled={!project.cues.length || Boolean(activeJob)}
+              onClick={() => { setToolsAnchor(null); setReflowText(project.cues.map(notation).join("\n")); }}
+            >
+              <TuneRounded fontSize="small" sx={{ mr: 1 }} />重新分句
+            </MenuItem>
+            <MenuItem onClick={() => { setToolsAnchor(null); setStyleDialogOpen(true); }}>
+              <PaletteOutlined fontSize="small" sx={{ mr: 1 }} />字幕样式
+            </MenuItem>
+          </Menu>
         </Stack>
 
         <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
           <Tooltip title="撤销 (Ctrl+Z)">
             <span>
-              <IconButton data-playback-passthrough="" size="small" disabled={!undoStack.current.length || Boolean(activeJob)} onClick={() => handleUndoRedo(false)}>
+              <IconButton data-playback-passthrough="" size="small" disabled={!undoStack.current.length || Boolean(activeJob) || tapMode} aria-label="撤销" onClick={() => handleUndoRedo(false)}>
                 <UndoRounded fontSize="small" />
               </IconButton>
             </span>
           </Tooltip>
           <Tooltip title="重做 (Ctrl+Y)">
             <span>
-              <IconButton data-playback-passthrough="" size="small" disabled={!redoStack.current.length || Boolean(activeJob)} onClick={() => handleUndoRedo(true)}>
+              <IconButton data-playback-passthrough="" size="small" disabled={!redoStack.current.length || Boolean(activeJob) || tapMode} aria-label="重做" onClick={() => handleUndoRedo(true)}>
                 <RedoRounded fontSize="small" />
               </IconButton>
             </span>
@@ -985,11 +1014,11 @@ export default function LyricsWorkbench({
                   size="small"
                   startIcon={<CheckRounded />}
                   variant={!cueNeedsReview(cue) ? "text" : "outlined"}
-                  disabled={Boolean(activeJob)}
+                  disabled={Boolean(activeJob) || !reviewCount}
                   onClick={() => handleConfirmCue(selected, true)}
                 >
                   {!cueNeedsReview(cue)
-                    ? "已校对（跳下一待校）"
+                    ? reviewCount ? "下一待校句" : "已校对"
                     : alignmentHighlight(cue)
                       ? "确认对齐并下一句"
                       : "标记已校对并下一句"}
@@ -1003,7 +1032,7 @@ export default function LyricsWorkbench({
                 value={textInput}
                 disabled={Boolean(activeJob)}
                 error={Boolean(textError)}
-                helperText={textError || "直接修改文字即自动保存；需要标假日语假名或拼音请点击下方词块"}
+                helperText={textError || "修改后自动保存。点击下方词块可标注假名或拼音。"}
                 onChange={(event) => handleTextChange(event.target.value)}
               />
 
@@ -1051,14 +1080,7 @@ export default function LyricsWorkbench({
                   label="演唱角色"
                   value={cue.role || "lead"}
                   disabled={Boolean(activeJob)}
-                  onChange={(event) =>
-                    updateSelectedCue((curr) => ({
-                      ...curr,
-                      role: event.target.value as LyricRole,
-                      role_source: "manual",
-                      singer_id: undefined,
-                    }))
-                  }
+                  onChange={(event) => setCueRole(event.target.value as LyricRole)}
                 >
                   {Object.entries(roleLabels).map(([role, label]) => (
                     <MenuItem key={role} value={role}>
@@ -1074,38 +1096,17 @@ export default function LyricsWorkbench({
                     label="细分歌手"
                     value={cue.singer_id || ""}
                     disabled={Boolean(activeJob)}
-                    onChange={(event) => {
-                      const singerId = event.target.value || undefined;
-                      const role = cue.role || "male";
-                      let nextSingers = project.singers;
-                      if (singerId && !project.singers?.[singerId]) {
-                        const num = singerId.split("-")[1] || "1";
-                        nextSingers = {
-                          ...project.singers,
-                          [singerId]: { display_name: `${role === "male" ? "男声" : "女声"} ${num}` },
-                        };
-                      }
-                      const updatedCue: Cue = { ...cue, singer_id: singerId, role_source: "manual" };
-                      const { value, index } = replaceCue({ ...project, singers: nextSingers }, selected, updatedCue);
-                      commitProject(value, index);
-                    }}
+                    onChange={(event) => setCueRole(cue.role!, event.target.value || undefined)}
                   >
                     <MenuItem value="">默认{roleLabels[cue.role]}</MenuItem>
-                    {Object.entries(project.singers || {})
-                      .filter(([id]) => id.startsWith(`${cue.role}-`))
-                      .map(([id, singer]) => (
+                    {Object.keys(project.singers || {})
+                      .filter(id => id.startsWith(`${cue.role}-`))
+                      .map(id => (
                         <MenuItem key={id} value={id}>
-                          {singer.display_name}
+                          {singerName(id, project.singers)}
                         </MenuItem>
                       ))}
-                    {Array.from({ length: 6 }, (_, i) => `${cue.role}-${i + 1}`)
-                      .filter((id) => !project.singers?.[id])
-                      .slice(0, 1)
-                      .map((id) => (
-                        <MenuItem key={id} value={id}>
-                          + 新增{roleLabels[cue.role!]} {id.split("-")[1]}
-                        </MenuItem>
-                      ))}
+                    {newSinger && <MenuItem value={newSinger.id}>+ 新增{newSinger.name}</MenuItem>}
                   </TextField>
                 )}
 
@@ -1197,8 +1198,8 @@ export default function LyricsWorkbench({
                 fullWidth
               >
                 <MenuItem value="all">全部歌词（{project.cues.length} 句）</MenuItem>
-                <MenuItem value="uncertain">时间轴待核对</MenuItem>
-                <MenuItem value="review">尚未确认校对</MenuItem>
+                <MenuItem value="uncertain">时间轴待核对（{timingCount}）</MenuItem>
+                <MenuItem value="review">待校对（{reviewCount}）</MenuItem>
                 {Object.entries(roleLabels).map(([role, label]) => (
                   <MenuItem key={role} value={role}>
                     仅看：{label}
@@ -1326,11 +1327,18 @@ export default function LyricsWorkbench({
               <SubtitlesOutlined sx={{ fontSize: 36, color: "text.secondary" }} />
               <Typography variant="h6">这首歌还没有歌词</Typography>
               <Typography variant="body2" color="text.secondary">
-                点击粘贴 LRC / TXT 歌词，或在线检索原版歌词。
+                粘贴歌词、在线搜词或识别视频字幕。纯文本可在导入时自动打轴。
               </Typography>
-              <Button variant="contained" onClick={() => setImportOpen(true)}>
+              <Button variant="contained" disabled={Boolean(pendingJob)} onClick={() => setImportOpen(true)}>
                 导入或搜索歌词
               </Button>
+            </div>
+          ) : !visibleCueIndices.length ? (
+            <div className="empty-state small">
+              <Typography variant="body2" color="text.secondary">
+                {filter === "review" ? "全曲歌词已校对。" : "当前筛选下没有歌词。"}
+              </Typography>
+              <Button size="small" onClick={() => setFilter("all")}>查看全部歌词</Button>
             </div>
           ) : (
             <>
@@ -1356,7 +1364,7 @@ export default function LyricsWorkbench({
                   const isSelected = index === selected;
                   const warn = timingWarning(item);
                   const needsConfirm = cueNeedsReview(item);
-                  const hasAlignmentWarn = Boolean(alignmentHighlight(item)) || ["时间待打点", "对齐待试听", "逐字待校"].includes(warn);
+                  const hasAlignmentWarn = needsTimingReview(item);
                   return (
                     <div
                       key={index}
@@ -1539,11 +1547,11 @@ export default function LyricsWorkbench({
                               type="button"
                               data-playback-passthrough=""
                               className={`cue-tool-btn review-btn${hasAlignmentWarn ? " accent" : ""}`}
-                              disabled={Boolean(activeJob)}
+                              disabled={Boolean(activeJob) || !reviewCount}
                               title={needsConfirm ? "确认本句时间轴已对齐，并跳到下一待校句" : "跳到下一句待校对歌词"}
                               onClick={() => handleConfirmCue(index, false)}
                             >
-                              ✓ {!needsConfirm ? "下一待校" : hasAlignmentWarn ? "确认对齐" : "确认校对"}
+                              ✓ {!needsConfirm ? reviewCount ? "下一待校" : "已校对" : hasAlignmentWarn ? "确认对齐" : "确认校对"}
                             </button>
                           </div>
                         </div>
@@ -1560,152 +1568,19 @@ export default function LyricsWorkbench({
           )}
         </div>
 
-        {/* Full-Width Multi-lane Lyric Overview */}
-        <div className="lyric-overview panel">
-          <div className="lyric-timeline-heading">
-            <div>
-              <Typography variant="subtitle2">全曲时间轴鸟瞰图</Typography>
-              <Typography variant="caption" color="text.secondary">
-                点击任意色块跳到对应乐句 · 不同颜色代表不同演唱角色
-              </Typography>
-            </div>
-            <div className="lyric-timeline-toolbar">
-              <IconButton
-                size="small"
-                aria-label="缩小时间轴"
-                disabled={timelineZoom <= 1}
-                onClick={() => setTimelineZoom((z) => Math.max(1, z / 2))}
-              >
-                <ZoomOutRounded fontSize="small" />
-              </IconButton>
-              <input
-                aria-label="歌词时间轴横向缩放"
-                type="range"
-                min="0"
-                max="4"
-                step="1"
-                value={Math.log2(timelineZoom)}
-                onChange={(e) => setTimelineZoom(2 ** Number(e.target.value))}
-              />
-              <IconButton
-                size="small"
-                aria-label="放大时间轴"
-                disabled={timelineZoom >= 16}
-                onClick={() => setTimelineZoom((z) => Math.min(16, z * 2))}
-              >
-                <ZoomInRounded fontSize="small" />
-              </IconButton>
-              <Typography variant="caption" sx={{ minWidth: 28 }}>
-                {timelineZoom}×
-              </Typography>
-              <Tooltip title="定位当前播放位置">
-                <IconButton size="small" onClick={() => focusTimelineAt(time)}>
-                  <MyLocationRounded fontSize="small" />
-                </IconButton>
-              </Tooltip>
-            </div>
-          </div>
-
-          <div className={`lyric-timeline-layout${timelineRows.some((r) => r.childCount) ? " has-singers" : ""}`}>
-            <div className="lyric-timeline-labels">
-              <span className="lyric-timeline-label-heading">声部</span>
-              {timelineRows.map((row) => {
-                const sample = project.cues[row.cueIndices[0]];
-                const swatch = row.id === "harmony"
-                  ? HARMONY_TIMELINE_COLOR
-                  : row.child
-                    ? singerTimelineColor(sample, project)
-                    : project.role_colors?.[row.role] || roleColors[row.role] || "#B8CCD4";
-                const labelNode = (
-                  <>
-                    <i style={{ background: swatch }} />
-                    <span className="lyric-timeline-label-name">{row.label}</span>
-                  </>
-                );
-                return row.childCount ? (
-                  <button
-                    key={row.id}
-                    type="button"
-                    className="lyric-timeline-label lyric-timeline-label-toggle"
-                    onClick={() =>
-                      setExpandedTimelineRoles((prev) =>
-                        prev.includes(row.role) ? prev.filter((r) => r !== row.role) : [...prev, row.role],
-                      )
-                    }
-                  >
-                    {labelNode}
-                    <span className="lyric-timeline-label-count">{row.childCount}</span>
-                    <span className="lyric-timeline-chevron">{expandedTimelineRoles.includes(row.role) ? "▾" : "▸"}</span>
-                  </button>
-                ) : (
-                  <div key={row.id} className={`lyric-timeline-label${row.child ? " child" : ""}`}>
-                    {labelNode}
-                  </div>
-                );
-              })}
-            </div>
-
-            <div
-              className="lyric-timeline-scroll"
-              ref={timelineScroll}
-              onWheel={() => {
-                timelineFollowPausedUntil.current = Date.now() + 3000;
-              }}
-              onPointerDown={() => {
-                timelineFollowPausedUntil.current = Date.now() + 3000;
-              }}
-            >
-              <div
-                className="lyric-timeline"
-                style={{ width: `${timelineZoom * 100}%`, height: 34 + Math.max(1, timelineRows.length) * 42 }}
-              >
-                {timelineRows.map((row, idx) => (
-                  <div key={row.id} className="lyric-timeline-lane" style={{ top: 34 + idx * 42 }} />
-                ))}
-                {Array.from({ length: Math.floor(timelineDuration / tickStep) + 1 }, (_, i) => i * tickStep).map(
-                  (tick) => (
-                    <div key={tick} className="lyric-timeline-tick" style={{ left: `${(tick / timelineDuration) * 100}%` }}>
-                      <span>{formatTime(tick)}</span>
-                    </div>
-                  ),
-                )}
-                {timelineRows.flatMap((row, lane) =>
-                  row.cueIndices.map((idx) => {
-                    const item = project.cues[idx];
-                    return (
-                      <Tooltip
-                        key={`${row.id}-${idx}`}
-                        arrow
-                        title={`${singerLabel(item, project)} · ${formatTime(item.start)}–${formatTime(item.end)} · ${cueText(item)}`}
-                      >
-                        <button
-                          type="button"
-                          data-playback-passthrough=""
-                          className={`lyric-timeline-segment${currentPlayingCues.includes(item) ? " playing" : ""}${
-                            alignmentHighlight(item) ? ` alignment-${alignmentHighlight(item)}` : ""
-                          }`}
-                          aria-pressed={idx === selected}
-                          onClick={() => selectCue(idx)}
-                          style={
-                            {
-                              left: `${(item.start / timelineDuration) * 100}%`,
-                              width: `${((item.end - item.start) / timelineDuration) * 100}%`,
-                              top: 40 + lane * 42,
-                              "--cue-color": singerTimelineColor(item, project),
-                            } as CSSProperties
-                          }
-                        >
-                          <span className="lyric-timeline-segment-text">{cueText(item)}</span>
-                        </button>
-                      </Tooltip>
-                    );
-                  }),
-                )}
-                <div className="lyric-timeline-cursor" style={{ left: `${(time / timelineDuration) * 100}%` }} />
-              </div>
-            </div>
-          </div>
-        </div>
+        <LyricOverview
+          key={asset.id}
+          project={project}
+          time={time}
+          seek={seek}
+          selected={selected}
+          currentPlayingCues={currentPlayingCues}
+          timelineZoom={timelineZoom}
+          setTimelineZoom={setTimelineZoom}
+          disabled={Boolean(pendingJob) || tapMode}
+          onSelect={selectCue}
+          onCommit={commitProject}
+        />
       </div>
 
       {/* Popover: Visual Ruby Reading Editor */}
@@ -1786,7 +1661,6 @@ export default function LyricsWorkbench({
         singerDialogOpen={singerDialogOpen}
         styleDialogOpen={styleDialogOpen}
         reflowText={reflowText}
-        isDirty={() => dirtyRef.current}
         setBusy={setBusy}
         setError={setError}
         setMessage={(text) => setMessage(text)}
@@ -1798,10 +1672,16 @@ export default function LyricsWorkbench({
         persistEdits={persistEdits}
         commitProject={commitProject}
         onReplaceServerProject={(saved) => {
+          if (!mountedRef.current || dirtyRef.current || savingRef.current || jobRef.current) {
+            throw new Error("工程状态已改变，请先核对当前歌词。");
+          }
+          rememberUndo();
           latestProjectRef.current = saved;
           onProjectChange(saved);
           markDirty(false);
           setSelected(0);
+          setFilter("all");
+          setTextInput(saved.cues.length ? notation(saved.cues[0]) : "");
         }}
         onJob={handleJob}
         onOpenSettings={onOpenSettings}

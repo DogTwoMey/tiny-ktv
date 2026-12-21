@@ -26,6 +26,8 @@ class AppContext:
     public_url: str | None = None
     cast_url: str | None = None
     tickets: dict[str, dict] = field(default_factory=dict)
+    trusted_cast: dict[str, str] | None = None
+    cast_lock: threading.Lock = field(default_factory=threading.Lock)
     ticket_lock: threading.Lock = field(default_factory=threading.Lock)
 
 

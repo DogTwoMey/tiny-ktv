@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -11,42 +11,49 @@ import {
   LinearProgress,
   Menu,
   MenuItem,
-  Stack,
+  Select,
   TextField,
   Tooltip,
   Typography,
 } from "@mui/material";
 import {
+  AddRounded,
   CheckCircleOutlineRounded,
   CloseRounded,
   DeleteOutlineRounded,
   DownloadRounded,
+  DriveFileRenameOutlineRounded,
   EqualizerRounded,
   FileUploadOutlined,
   GraphicEqRounded,
   LibraryMusicRounded,
+  LyricsOutlined,
   MicRounded,
   MoreVertRounded,
   PlaylistAddRounded,
   SearchRounded,
+  SortRounded,
   TuneRounded,
 } from "@mui/icons-material";
-import { del, downloadUrl, post, uploadBinary } from "../../api";
+import { api, del, downloadUrl, post, put, uploadBinary } from "../../api";
 import type { Preflight } from "../../capabilities";
-import { jobDestination, jobTitle, libraryProjects, processingJobs, projectExports, visibleJobs } from "../../jobs";
+import { jobDestination, jobTitle, libraryProjects, processingJobs, projectAsset, projectExports, visibleJobs } from "../../jobs";
 import { formatTime } from "../../lyrics";
+import { singingStatus, type SingingQueue } from "../../party";
 import {
   LANGUAGE_OPTIONS,
-  hasAvailableSource,
   type Asset,
   type Job,
+  type Project,
   type Settings,
   type StudioCapabilities,
   type StudioTab,
   type WorkspaceTask,
 } from "../../types";
-import { songContext, type LibraryFilterState } from "../../workspace";
+import { LIBRARY_SORTS, sortLibrary, unfinishedCount, type LibraryFilterState } from "../../workspace";
 import QuickCreateCard from "./QuickCreateCard";
+import { isPlayable, matchesSong } from "./songSearch";
+import "./library.css";
 
 const JOB_STATUS_LABELS: Record<Job["status"], string> = {
   queued: "排队中",
@@ -95,7 +102,7 @@ export function describeAssetCard(asset: Asset, exportCount = 0): {
   }
 
   const badges: CardBadge[] = [];
-  if (asset.kind === "project") {
+  if (asset.kind === "project" && !asset.readiness?.includes("工程不可用")) {
     const stems = new Set(asset.stem_kinds || (asset.has_stems ? ["instrumental"] : []));
     const hasGender = stems.has("male") || stems.has("female");
     const hasHarmonyStem = stems.has("harmony");
@@ -170,6 +177,7 @@ export function JobListPanel({
 }) {
   const [error, setError] = useState("");
   const [dismissedIds, setDismissedIds] = useState<string[]>([]);
+  const [pendingId, setPendingId] = useState("");
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
   const active = processingJobs(jobs);
 
@@ -178,6 +186,19 @@ export function JobListPanel({
     const timer = window.setInterval(() => setNowSec(Date.now() / 1000), 1000);
     return () => window.clearInterval(timer);
   }, [active.length]);
+
+  const updateJob = async (job: Job, action: "retry" | "cancel") => {
+    setPendingId(job.id);
+    setError("");
+    try {
+      await post(`/jobs/${job.id}/${action}`);
+      await onRefresh();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setPendingId("");
+    }
+  };
 
   const recentFailed = jobs.filter(
     (j) =>
@@ -194,12 +215,12 @@ export function JobListPanel({
     <section className="panel jobs-panel">
       <div className="section-heading">
         <div>
-          <Typography variant="h6">{history ? "任务记录" : "正在处理"}</Typography>
+          <Typography variant="h6">{history ? "任务记录" : active.length ? "正在处理" : "近期失败"}</Typography>
           <Typography variant="body2" color="text.secondary">
-            {history ? "查看最近制作、对齐与导出任务的进度。" : "后台自动处理中，完成后可直接开唱或进入工作台细调。"}
+            {history ? "查看制作、对齐与导出进度。" : "可在任务记录中查看详情。"}
           </Typography>
         </div>
-        <Chip size="small" label={`${processingJobs(jobs).length} 个进行中`} variant="outlined" />
+        <Chip size="small" label={`${active.length} 个进行中`} variant="outlined" />
       </div>
       {error && (
         <Alert severity="error" sx={{ mb: 1.5 }} onClose={() => setError("")}>
@@ -214,6 +235,7 @@ export function JobListPanel({
         <div className="job-list">
           {displayed.map((job) => {
             const dest = jobDestination(job, assets);
+            const result = job.status === "completed" && job.asset_id && assets.find(item => item.id === job.asset_id);
             return (
               <div className="job-row" key={job.id}>
                 <div className={`job-icon ${job.status}`}>
@@ -241,10 +263,9 @@ export function JobListPanel({
                   color={job.status === "completed" ? "success" : job.status === "failed" ? "error" : "default"}
                   variant="outlined"
                 />
-                {job.status === "completed" &&
-                  job.asset_id &&
+                {result && !result.readiness?.some(status => status.endsWith("不可用")) &&
                   ["produce", "preview_mix", "export", "import"].includes(job.operation || "") && (
-                    <Button size="small" component="a" href={downloadUrl(job.asset_id)} download>
+                    <Button size="small" component="a" href={downloadUrl(result.id)} download>
                       下载文件
                     </Button>
                   )}
@@ -256,16 +277,10 @@ export function JobListPanel({
                 {job.retryable && ["failed", "cancelled"].includes(job.status) && (
                   <Button
                     size="small"
-                    onClick={async () => {
-                      try {
-                        await post(`/jobs/${job.id}/retry`);
-                        await onRefresh();
-                      } catch (cause) {
-                        setError((cause as Error).message);
-                      }
-                    }}
+                    disabled={Boolean(pendingId)}
+                    onClick={() => void updateJob(job, "retry")}
                   >
-                    重试
+                    {pendingId === job.id ? "提交中…" : "重试"}
                   </Button>
                 )}
                 {!history && job.status === "failed" && (
@@ -278,22 +293,15 @@ export function JobListPanel({
                   </Button>
                 )}
                 {["queued", "running"].includes(job.status) && (
-                  <Tooltip title="取消任务">
-                    <IconButton
-                      size="small"
-                      aria-label="取消任务"
-                      onClick={async () => {
-                        try {
-                          await post(`/jobs/${job.id}/cancel`);
-                          await onRefresh();
-                        } catch (cause) {
-                          setError((cause as Error).message);
-                        }
-                      }}
-                    >
-                      <CloseRounded fontSize="small" />
-                    </IconButton>
-                  </Tooltip>
+                  <Button
+                    size="small"
+                    color="inherit"
+                    aria-label={`取消任务：${jobTitle(job, assets)}`}
+                    disabled={Boolean(pendingId)}
+                    onClick={() => void updateJob(job, "cancel")}
+                  >
+                    {pendingId === job.id ? "取消中…" : "取消任务"}
+                  </Button>
                 )}
               </div>
             );
@@ -304,12 +312,35 @@ export function JobListPanel({
   );
 }
 
+const SORT_TITLES: Record<LibraryFilterState["sort"], string> = {
+  opened: "最近访问",
+  edited: "最近编辑",
+  addedAsc: "最早添加",
+  addedDesc: "最新添加",
+  todoAsc: "待办最少",
+  todoDesc: "待办最多",
+};
+
+export async function renameSong(asset: Asset, value: string) {
+  const title = value.trim();
+  if (!title) throw new Error("请输入歌名");
+  const current = await api<Project>(`/assets/${asset.id}/project`);
+  if (current.title !== asset.title) {
+    throw new Error(`歌名已改为「${current.title}」，请关闭后重新打开重命名。`);
+  }
+  if (!current.revision) throw new Error("无法确认工程版本，请刷新曲库后重试。");
+  return put<Project>(`/assets/${asset.id}/edits`, { revision: current.revision, title });
+}
+
 export default function LibraryView({
   assets,
   jobs,
   settings,
   capabilities,
   view,
+  queue,
+  onOpenRoom,
+  onNotice,
   onView,
   onSing,
   onOpenStudio,
@@ -325,6 +356,9 @@ export default function LibraryView({
   settings: Settings;
   capabilities: StudioCapabilities;
   view: LibraryFilterState;
+  queue?: SingingQueue;
+  onOpenRoom: () => void;
+  onNotice: (message: string) => void;
   onView: (view: LibraryFilterState) => void;
   onSing: (asset: Asset) => void;
   onOpenStudio: (asset: Asset, tab?: StudioTab, task?: WorkspaceTask) => void;
@@ -335,15 +369,28 @@ export default function LibraryView({
   preflight: Preflight;
   refresh: () => Promise<void>;
 }) {
-  const projects = libraryProjects(assets);
+  const projects = useMemo(() => libraryProjects(assets), [assets]);
+  const exportCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const asset of assets) {
+      if (asset.kind === "project") continue;
+      const owner = projectAsset(asset, assets).id;
+      if (owner !== asset.id) counts.set(owner, (counts.get(owner) ?? 0) + 1);
+    }
+    return counts;
+  }, [assets]);
+  const [adding, setAdding] = useState(false);
+  const createOpen = !projects.length || adding;
   const [importOpen, setImportOpen] = useState(false);
   const [hostPath, setHostPath] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
   const [menuAnchor, setMenuAnchor] = useState<{ el: HTMLElement; asset: Asset } | null>(null);
+  const [rename, setRename] = useState<{ asset: Asset; title: string }>();
   const [confirmDelete, setConfirmDelete] = useState<Asset | null>(null);
   const zipInput = useRef<HTMLInputElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const isLocal = typeof window !== "undefined" && ["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname);
 
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
@@ -359,143 +406,226 @@ export default function LibraryView({
     action();
   };
 
+  const changeView = (change: Partial<LibraryFilterState>) =>
+    onView({ ...view, ...change, anchor: undefined, scroll: 0 });
+
+  const clearQuery = () => {
+    changeView({ query: "" });
+    searchInput.current?.focus();
+  };
+
   const matchesFilter = (asset: Asset) => {
-    if (view.filter === "all") return true;
     if (view.filter === "stems") return Boolean(asset.has_stems);
     if (view.filter === "todo") {
-      return Boolean(asset.readiness?.some((r) => ["待添加歌词", "待对齐", "待复核"].includes(r)));
+      return asset.todo
+        ? Boolean(asset.todo.import || asset.todo.align || asset.todo["lyrics-review"])
+        : asset.readiness?.some(status => ["待添加歌词", "待对齐", "待复核"].includes(status));
     }
-    if (view.filter === "exports") return projectExports(asset.id, assets).length > 0;
+    if (view.filter === "exports") return exportCounts.has(asset.id);
     return true;
   };
 
-  const filtered = [...projects]
-    .sort((a, b) => (songContext(b.id).openedAt || b.created_at) - (songContext(a.id).openedAt || a.created_at))
-    .filter(
-      (asset) =>
-        asset.title.toLocaleLowerCase().includes(view.query.toLocaleLowerCase()) && matchesFilter(asset),
-    );
+  const filtered = sortLibrary(projects.filter(asset => matchesFilter(asset) && matchesSong(asset, view.query)), view.sort);
+  const active = processingJobs(jobs);
+  const entries = queue?.entries.filter(e => ["current", "preparing", "queued", "pending"].includes(e.status)) ?? [];
+  const playing = entries.find(e => e.status === "current" || e.status === "preparing");
+  const affected = confirmDelete ? [confirmDelete, ...projectExports(confirmDelete.id, assets)] : [];
+  const inUse = affected.some(item => entries.some(e => e.asset_id === item.id || e.prepared_asset_id === item.id));
+
+  const selected = menuAnchor?.asset;
+  const selectedProject = selected?.kind === "project" && !selected.readiness?.includes("工程不可用") ? selected : undefined;
+
+  const canRename = rename?.title.trim() && rename.title.trim() !== rename.asset.title;
+  const closeDialog = () => {
+    if (busy) return;
+    setImportOpen(false);
+    setRename(undefined);
+    setConfirmDelete(null);
+    setError("");
+  };
+
+  const submitRename = async () => {
+    if (!rename || !canRename || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const saved = await renameSong(rename.asset, rename.title);
+      setRename(undefined);
+      onNotice(`已重命名为「${saved.title}」`);
+      await refresh();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitImport = async (file?: File) => {
+    setBusy(true);
+    setError("");
+    try {
+      const job = file
+        ? await post<Job>("/assets/import-upload", { upload_id: (await uploadBinary(file, file.name, "project")).id })
+        : await post<Job>("/assets/import", { path: hostPath.trim() });
+      onJob(job);
+      setHostPath("");
+      setImportOpen(false);
+      onNotice("已提交导入任务，完成后可在曲库查看。");
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <div className="library-page page-enter">
-      {message && (
-        <Alert severity="success" sx={{ mb: 2 }} onClose={() => setMessage("")}>
-          {message}
-        </Alert>
-      )}
-      {error && (
-        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>
-          {error}
-        </Alert>
-      )}
-
-      <QuickCreateCard
-        settings={settings}
-        capabilities={capabilities}
-        onJob={onJob}
-        preflight={preflight}
-        onOpenSettings={onOpenSettings}
-        defaultExpanded={projects.length === 0}
-      />
-
-      <JobListPanel jobs={jobs} assets={assets} onOpenJob={onOpenJob} onRefresh={refresh} />
-
-      <div className="section-heading" style={{ marginTop: 28 }}>
-        <div>
-          <Typography variant="h5">我的曲库</Typography>
-          <Typography variant="body2" color="text.secondary">
-            {projects.length ? `共 ${projects.length} 首歌曲 · 点击「去欢唱」立即开唱，「点歌」加入队列，或点「编辑」调整伴奏与歌词` : "制作完成的歌曲会自动收纳在这里"}
-          </Typography>
+      <header className="library-heading">
+        <Typography variant="h5" component="h1">
+          我的曲库
+          {projects.length > 0 && (
+            <span role="status">
+              {view.query.trim() || view.filter !== "all" ? `${filtered.length} / ` : ""}{projects.length} 首
+            </span>
+          )}
+        </Typography>
+        <div className="library-tools">
+          <Button size="small" startIcon={<FileUploadOutlined />} onClick={() => setImportOpen(true)}>
+            导入工程
+          </Button>
+          {projects.length > 0 && (
+            <Button
+              size="small"
+              variant={adding ? "outlined" : "contained"}
+              startIcon={adding ? <CloseRounded /> : <AddRounded />}
+              data-guide={adding ? undefined : "add"}
+              aria-controls="library-create"
+              aria-expanded={adding}
+              onClick={() => setAdding(!adding)}
+            >
+              {adding ? "收起添加" : "添加歌曲"}
+            </Button>
+          )}
         </div>
-        <Button startIcon={<FileUploadOutlined />} variant="outlined" size="small" onClick={() => setImportOpen(true)}>
-          导入已有工程包
-        </Button>
+      </header>
+
+      <div id="library-create" hidden={!createOpen}>
+        <QuickCreateCard
+          settings={settings}
+          capabilities={capabilities}
+          onJob={job => {
+            onJob(job);
+            setAdding(false);
+            onNotice("已提交制作任务，完成后可在曲库查看。");
+          }}
+          preflight={preflight}
+          onOpenSettings={onOpenSettings}
+        />
       </div>
 
-      {projects.length > 0 && (
-        <Stack
-          direction={{ xs: "column", sm: "row" }}
-          spacing={1.5}
-          sx={{ alignItems: { sm: "center" }, justifyContent: "space-between", mb: 2.5 }}
-        >
+      {projects.length === 0 ? (
+        <JobListPanel jobs={jobs} assets={assets} onOpenJob={onOpenJob} onRefresh={refresh} />
+      ) : (
+        <div className="library-filters">
           <TextField
             size="small"
-            placeholder="按歌名筛选曲库…"
+            placeholder="搜索歌名或歌手"
             value={view.query}
-            onChange={(event) => onView({ ...view, query: event.target.value, anchor: undefined, scroll: 0 })}
-            sx={{ minWidth: { sm: 280 } }}
+            inputRef={searchInput}
+            onChange={event => changeView({ query: event.target.value })}
+            onKeyDown={event => {
+              if (event.key === "Escape" && !event.nativeEvent.isComposing) clearQuery();
+            }}
             slotProps={{
+              htmlInput: { "aria-label": "搜索歌名或歌手" },
               input: {
                 startAdornment: <SearchRounded sx={{ mr: 1, color: "text.secondary" }} />,
+                endAdornment: view.query && (
+                  <IconButton size="small" edge="end" aria-label="清除搜索" onClick={clearQuery}>
+                    <CloseRounded fontSize="small" />
+                  </IconButton>
+                ),
               },
             }}
           />
-          <Stack direction="row" sx={{ gap: 0.75, flexWrap: "wrap" }}>
+          <Select
+            size="small"
+            inputProps={{ "aria-label": "曲库排序" }}
+            startAdornment={<SortRounded fontSize="small" sx={{ mr: 1 }} />}
+            value={view.sort}
+            renderValue={sort => SORT_TITLES[sort]}
+            onChange={event => changeView({ sort: event.target.value })}
+          >
+            {Object.entries(LIBRARY_SORTS).map(([id, { label }]) => (
+              <MenuItem key={id} value={id}>{label}</MenuItem>
+            ))}
+          </Select>
+          <div className="library-categories" role="group" aria-label="曲库筛选">
             {[
-              ["all", "全部歌曲"],
-              ["stems", "已分离伴奏"],
+              ["all", "全部"],
+              ["stems", "有伴奏"],
               ["todo", "歌词待完善"],
-              ["exports", "已导出成片"],
+              ["exports", "已导出"],
             ].map(([id, label]) => (
               <Button
                 key={id}
                 size="small"
-                variant={view.filter === id ? "contained" : "outlined"}
-                onClick={() => onView({ ...view, filter: id, anchor: undefined, scroll: 0 })}
+                aria-pressed={view.filter === id}
+                color={view.filter === id ? "primary" : "inherit"}
+                onClick={() => changeView({ filter: id })}
               >
                 {label}
               </Button>
             ))}
-          </Stack>
-        </Stack>
+          </div>
+        </div>
       )}
 
-      {!filtered.length ? (
-        projects.length > 0 ? (
-          <div className="panel empty-state">
-            <LibraryMusicRounded sx={{ fontSize: 40, color: "text.secondary" }} />
-            <Typography variant="h6">没有找到匹配的歌曲</Typography>
-            <Button onClick={() => onView({ ...view, query: "", filter: "all" })}>清除筛选条件</Button>
-          </div>
-        ) : (
-          <div className="panel empty-state small">
-            <LibraryMusicRounded sx={{ fontSize: 38, color: "text.secondary" }} />
-            <Typography variant="subtitle1">你的私人曲库还是空的</Typography>
-            <Typography variant="body2" color="text.secondary">
-              {hasAvailableSource(capabilities)
-                ? "在上方粘贴在线视频链接、上传本地音视频，或点击「一键生成 16 秒离线示例曲」即可立即体验。"
-                : "在上方上传本地音视频，或点击「一键生成 16 秒离线示例曲」即可立即体验。"}
-            </Typography>
-          </div>
-        )
-      ) : (
+      {projects.length > 0 && !filtered.length && (
+        <div className="panel empty-state">
+          <LibraryMusicRounded sx={{ fontSize: 40, color: "text.secondary" }} />
+          <Typography variant="h6">没有找到匹配的歌曲</Typography>
+          <Button onClick={() => changeView({ query: "", filter: "all" })}>清除筛选条件</Button>
+        </div>
+      )}
+      {filtered.length > 0 && (
         <div className="asset-grid">
           {filtered.map((asset) => {
-            const exports = projectExports(asset.id, assets);
-            const activeJobs = processingJobs(jobs).filter(
+            const activeJobs = active.filter(
               (job) => (job.project_id || job.source_asset_id || job.asset_id) === asset.id,
             );
-            const playable = asset.kind !== "bundle";
-            const summary = describeAssetCard(asset, exports.length);
+            const playable = isPlayable(asset);
+            const editable = asset.kind === "project" ? !asset.readiness?.includes("工程不可用") : asset.kind === "video" && playable;
+            const downloadable = ["bundle", "audio"].includes(asset.kind) && !asset.readiness?.includes("媒体不可用");
+            const entry = playing?.asset_id === asset.id ? playing : entries.find(e => e.status === "queued" && e.asset_id === asset.id);
+            const summary = describeAssetCard(asset, exportCounts.get(asset.id));
+            if (entry) summary.badges.unshift({ label: singingStatus[entry.status], tone: "accent" });
+            if (!playable && !downloadable) {
+              summary.badges.unshift({ label: editable || asset.kind !== "project" ? "媒体不可用" : "工程不可用", tone: "warning" });
+            }
+            if ((view.sort === "todoAsc" || view.sort === "todoDesc") && asset.todo) {
+              summary.metaItems.push(`${unfinishedCount(asset)} 项未完成`);
+            }
             return (
-              <article className="asset-card" key={asset.id} id={`asset-${asset.id}`}>
+              <article className="asset-card" key={asset.id} id={`asset-${asset.id}`} aria-label={asset.title}>
                 <div className="asset-content">
                   <div className="asset-header-row">
-                    <button
-                      type="button"
-                      className="asset-title-btn"
-                      title={asset.title}
-                      onClick={() =>
-                        asset.kind === "bundle"
-                          ? (window.location.href = downloadUrl(asset.id))
-                          : leave(asset, () => onOpenStudio(asset))
-                      }
-                    >
-                      {asset.title}
-                    </button>
+                    {editable ? (
+                      <button
+                        type="button"
+                        className="asset-title-btn"
+                        title={`编辑：${asset.title}`}
+                        onClick={() => leave(asset, () => onOpenStudio(asset))}
+                      >
+                        {asset.title}
+                      </button>
+                    ) : (
+                      <strong>{asset.title}</strong>
+                    )}
                     <IconButton
                       size="small"
-                      aria-label="更多操作"
+                      aria-label={`更多操作：${asset.title}`}
+                      aria-haspopup="menu"
                       sx={{ mt: -0.5, mr: -0.75, flexShrink: 0 }}
                       onClick={(event) => setMenuAnchor({ el: event.currentTarget, asset })}
                     >
@@ -535,46 +665,45 @@ export default function LibraryView({
 
                   <div className="asset-primary-actions">
                     {playable && (
-                      <Button
-                        variant="contained"
-                        size="small"
-                        startIcon={<MicRounded />}
-                        onClick={() => leave(asset, () => onSing(asset))}
-                      >
-                        去欢唱
-                      </Button>
-                    )}
-                    {playable && (
-                      <Tooltip title="加入欢唱房队列（不离开曲库）">
+                      <>
                         <Button
-                          variant="outlined"
+                          variant="contained"
                           size="small"
-                          startIcon={<PlaylistAddRounded />}
-                          onClick={() => onQueue(asset)}
+                          startIcon={<MicRounded />}
+                          onClick={() => leave(asset, entry ? onOpenRoom : () => onSing(asset))}
                         >
-                          点歌
+                          {entry ? "进房" : playing ? "点歌进房" : "去欢唱"}
                         </Button>
-                      </Tooltip>
+                        <Tooltip title="加入欢唱队列，留在曲库继续点歌">
+                          <Button
+                            variant="outlined"
+                            size="small"
+                            startIcon={<PlaylistAddRounded />}
+                            onClick={() => onQueue(asset)}
+                          >
+                            {entry ? "再点" : "点歌"}
+                          </Button>
+                        </Tooltip>
+                      </>
                     )}
-                    {asset.kind !== "bundle" ? (
+                    {editable && (
                       <Button
-                        variant="outlined"
                         size="small"
                         startIcon={<TuneRounded />}
                         onClick={() => leave(asset, () => onOpenStudio(asset))}
                       >
                         编辑
                       </Button>
-                    ) : (
+                    )}
+                    {downloadable && (
                       <Button
-                        variant="outlined"
                         size="small"
                         startIcon={<DownloadRounded />}
                         component="a"
                         href={downloadUrl(asset.id)}
                         download
                       >
-                        下载工程包
+                        {asset.kind === "bundle" ? "下载工程包" : "下载"}
                       </Button>
                     )}
                   </div>
@@ -590,32 +719,40 @@ export default function LibraryView({
         open={Boolean(menuAnchor)}
         onClose={() => setMenuAnchor(null)}
       >
-        {menuAnchor?.asset.kind !== "bundle" && (
+        {selectedProject && (
           <MenuItem
             onClick={() => {
-              const target = menuAnchor!.asset;
               setMenuAnchor(null);
-              onQueue(target);
+              leave(selectedProject, () => onOpenStudio(selectedProject, "lyrics"));
             }}
           >
-            <PlaylistAddRounded fontSize="small" sx={{ mr: 1 }} /> 加入欢唱队列（不跳转）
+            <LyricsOutlined fontSize="small" sx={{ mr: 1 }} /> 编辑歌词与时间轴
           </MenuItem>
         )}
-        {menuAnchor?.asset.kind === "project" && (
+        {selectedProject && (
           <MenuItem
             onClick={() => {
-              const target = menuAnchor!.asset;
               setMenuAnchor(null);
-              leave(target, () => onOpenStudio(target, "mix", "output"));
+              leave(selectedProject, () => onOpenStudio(selectedProject, "mix", "output"));
             }}
           >
-            <DownloadRounded fontSize="small" sx={{ mr: 1 }} /> 导出 MP4 / WAV / 分轨包
+            <DownloadRounded fontSize="small" sx={{ mr: 1 }} /> 导出与成品
           </MenuItem>
         )}
-        {menuAnchor?.asset && menuAnchor.asset.kind !== "project" && (
+        {selectedProject && (
+          <MenuItem
+            onClick={() => {
+              setMenuAnchor(null);
+              setRename({ asset: selectedProject, title: selectedProject.title });
+            }}
+          >
+            <DriveFileRenameOutlineRounded fontSize="small" sx={{ mr: 1 }} /> 重命名歌曲
+          </MenuItem>
+        )}
+        {selected?.kind === "video" && isPlayable(selected) && (
           <MenuItem
             component="a"
-            href={downloadUrl(menuAnchor.asset.id)}
+            href={downloadUrl(selected.id)}
             download
             onClick={() => setMenuAnchor(null)}
           >
@@ -625,118 +762,134 @@ export default function LibraryView({
         <MenuItem
           sx={{ color: "error.main" }}
           onClick={() => {
-            const target = menuAnchor!.asset;
             setMenuAnchor(null);
-            setConfirmDelete(target);
+            if (selected) setConfirmDelete(selected);
           }}
         >
-          <DeleteOutlineRounded fontSize="small" sx={{ mr: 1 }} /> 从曲库移除
+          <DeleteOutlineRounded fontSize="small" sx={{ mr: 1 }} /> 删除歌曲
         </MenuItem>
       </Menu>
 
-      <Dialog open={Boolean(confirmDelete)} onClose={() => !busy && setConfirmDelete(null)} maxWidth="xs" fullWidth>
-        <DialogTitle>确认移除歌曲？</DialogTitle>
+      <Dialog open={Boolean(rename)} onClose={closeDialog} maxWidth="xs" fullWidth>
+        <form onSubmit={event => {
+          event.preventDefault();
+          void submitRename();
+        }}>
+          <DialogTitle>重命名歌曲</DialogTitle>
+          <DialogContent>
+            <TextField
+              autoFocus
+              fullWidth
+              required
+              sx={{ mt: 1 }}
+              label="歌名"
+              value={rename?.title ?? ""}
+              disabled={busy}
+              onFocus={event => event.target.select()}
+              onChange={event => {
+                if (rename) setRename({ ...rename, title: event.target.value });
+              }}
+            />
+            {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
+          </DialogContent>
+          <DialogActions>
+            <Button disabled={busy} onClick={closeDialog}>取消</Button>
+            <Button type="submit" variant="contained" disabled={busy || !canRename}>
+              {busy ? "保存中…" : "保存"}
+            </Button>
+          </DialogActions>
+        </form>
+      </Dialog>
+
+      <Dialog open={Boolean(confirmDelete)} onClose={closeDialog} maxWidth="xs" fullWidth>
+        <DialogTitle>删除歌曲？</DialogTitle>
         <DialogContent>
-          <Typography variant="body2" color="text.secondary">
-            将从曲库移除「{confirmDelete?.title}」及其关联的工作台生成文件。此操作不可撤销。
-          </Typography>
+          <Typography variant="subtitle1" sx={{ overflowWrap: "anywhere", mb: 1 }}>{confirmDelete?.title}</Typography>
+          {inUse ? (
+            <Alert severity="warning">歌曲或关联成品在欢唱队列中，请先从队列移除。</Alert>
+          ) : (
+            <Typography variant="body2">
+              将移除曲库记录并永久删除工作室内的相关文件{affected.length > 1 && `（含 ${affected.length - 1} 个关联成品）`}。此操作不可撤销。
+            </Typography>
+          )}
+          {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
         </DialogContent>
         <DialogActions>
-          <Button disabled={busy} onClick={() => setConfirmDelete(null)}>
-            取消
-          </Button>
-          <Button
-            color="error"
-            variant="contained"
-            disabled={busy}
-            onClick={async () => {
-              if (!confirmDelete) return;
-              setBusy(true);
-              try {
-                await del(`/assets/${confirmDelete.id}`);
-                setConfirmDelete(null);
-                await refresh();
-                setMessage("已从曲库移除");
-              } catch (cause) {
-                setError((cause as Error).message);
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            确认删除
-          </Button>
+          <Button autoFocus disabled={busy} onClick={closeDialog}>取消</Button>
+          {inUse ? (
+            <Button disabled={busy} variant="contained" onClick={onOpenRoom}>查看队列</Button>
+          ) : (
+            <Button
+              color="error"
+              variant="contained"
+              disabled={busy}
+              onClick={async () => {
+                if (!confirmDelete) return;
+                setBusy(true);
+                setError("");
+                try {
+                  await del(`/assets/${confirmDelete.id}`);
+                  setConfirmDelete(null);
+                  onNotice(`已删除「${confirmDelete.title}」`);
+                  await refresh();
+                } catch (cause) {
+                  setError((cause as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              {busy ? "删除中…" : "确认删除"}
+            </Button>
+          )}
         </DialogActions>
       </Dialog>
 
-      <Dialog open={importOpen} onClose={() => !busy && setImportOpen(false)} fullWidth maxWidth="sm">
-        <DialogTitle>导入已有工程或成片</DialogTitle>
+      <Dialog open={importOpen} onClose={closeDialog} fullWidth maxWidth="sm">
+        <DialogTitle>{isLocal ? "导入已有工程或成片" : "导入已有工程"}</DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            选择由其他设备导出的 tiny-ktv 工程 ZIP 包即可继续编辑歌词与混音。若文件已在本机磁盘上，也可直接填写本机路径。
+            上传 tiny-ktv 导出的工程 ZIP 包，继续编辑歌词与混音。普通音视频请在曲库中添加为新歌曲。
           </Typography>
           <Button variant="contained" startIcon={<FileUploadOutlined />} disabled={busy} onClick={() => zipInput.current?.click()}>
-            选择工程 ZIP 包上传
+            上传工程 ZIP 包
           </Button>
           <input
             ref={zipInput}
             type="file"
             hidden
             accept=".zip"
-            onChange={(event) => {
+            onChange={event => {
               const selected = event.target.files?.[0];
               event.target.value = "";
-              if (!selected) return;
-              setBusy(true);
-              setError("");
-              void (async () => {
-                try {
-                  const uploaded = await uploadBinary<{ id: string }>(selected, selected.name, "project");
-                  const job = await post<Job>("/assets/import-upload", { upload_id: uploaded.id });
-                  onJob(job);
-                  setImportOpen(false);
-                  setMessage("工程包已上传，正在解包并生成预览。");
-                } catch (cause) {
-                  setError((cause as Error).message);
-                } finally {
-                  setBusy(false);
-                }
-              })();
+              if (selected) void submitImport(selected);
             }}
           />
-          <TextField
-            fullWidth
-            size="small"
-            sx={{ mt: 3 }}
-            label="或输入本机 JSON / MP4 / ZIP 完整路径（仅限本机浏览器）"
-            value={hostPath}
-            onChange={(event) => setHostPath(event.target.value)}
-          />
+          {isLocal && (
+            <TextField
+              fullWidth
+              size="small"
+              sx={{ mt: 3 }}
+              label="或输入本机文件路径"
+              helperText="支持工程 JSON、工程 ZIP 或 MP4 成片的完整路径。"
+              value={hostPath}
+              disabled={busy}
+              onChange={event => setHostPath(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing && hostPath.trim() && !busy) void submitImport();
+              }}
+            />
+          )}
+          {busy && <LinearProgress aria-label="正在提交导入任务" sx={{ mt: 2 }} />}
+          {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
         </DialogContent>
         <DialogActions>
-          <Button disabled={busy} onClick={() => setImportOpen(false)}>
-            取消
-          </Button>
-          <Button
-            variant="outlined"
-            disabled={busy || !hostPath.trim()}
-            onClick={async () => {
-              setBusy(true);
-              setError("");
-              try {
-                onJob(await post<Job>("/assets/import", { path: hostPath.trim() }));
-                setImportOpen(false);
-                setHostPath("");
-                setMessage("已提交本机工程导入任务。");
-              } catch (cause) {
-                setError((cause as Error).message);
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            从路径导入
-          </Button>
+          <Button disabled={busy} onClick={closeDialog}>取消</Button>
+          {isLocal && (
+            <Button variant="outlined" disabled={busy || !hostPath.trim()} onClick={() => void submitImport()}>
+              从路径导入
+            </Button>
+          )}
         </DialogActions>
       </Dialog>
     </div>

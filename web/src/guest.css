@@ -19,7 +19,7 @@
 .guest-connection button { flex-shrink: 0; }
 .guest-nav { position: sticky; top: 0; z-index: 1; display: flex; padding: 16px 0; gap: 6px; background: #f6fafc; }
 .guest-nav button { flex: 1; padding-inline: 4px; border-color: transparent; background: transparent; font-size: 14px; }
-.guest-nav [aria-current=page] { color: #fff; background: #285f79; font-weight: 700; }
+.guest-nav [aria-current=page] { color: #fff; background: var(--accent); font-weight: 700; }
 .guest-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0 16px; }
 .guest-section-heading > span { color: #536b77; font-size: 13px; }
 .guest-search { display: block; font-weight: 600; font-size: 14px; }
@@ -30,11 +30,18 @@
 .guest-song-number { color: #71858e; font-size: 12px; font-variant-numeric: tabular-nums; }
 .guest-song-title { flex: 1; min-width: 0; display: grid; gap: 4px; }
 .guest-song-title + span { font-size: 12px; color: #285f79; flex-shrink: 0; }
-.guest-order { padding: 20px; background: #edf4f7; border-radius: 16px; }
-.guest-order label { display: block; margin: 16px 0; font-size: 14px; }
+.guest-order { position: sticky; bottom: 0; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); background: #edf4f7; border: 1px solid #cddde4; border-radius: 16px 16px 0 0; box-shadow: 0 -6px 22px #20333c12; }
+.guest-order-heading, .guest-order label { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.guest-order-heading h3 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guest-order-heading button { flex-shrink: 0; padding: 0 4px; border: 0; font-size: 14px; background: transparent; }
+.guest-page .guest-order input { flex: 1; margin: 0; }
+.guest-order p { margin: 6px 0 0; }
+.guest-song { scroll-margin-block: 88px 240px; }
+@media (max-height: 510px) { .guest-order { position: static; } }
+.guest-order label { margin: 0 0 10px; font-size: 14px; }
 .guest-actions { display: flex; flex-wrap: wrap; gap: 10px; }
-.guest-actions button { flex: 1; white-space: nowrap; }
-.guest-page .guest-primary { background: #285f79; border-color: #285f79; color: #fff; }
+.guest-actions button { padding-inline: 8px; flex: 1; white-space: nowrap; }
+.guest-page .guest-primary { background: var(--accent); border-color: #285f79; color: #fff; }
 .guest-alert, .guest-notice { padding: 12px 16px; border-radius: 12px; background: #fff0e6; color: #7c3e1b; }
 .guest-notice { background: #e9f3ed; color: #295c42; }
 .guest-empty { padding: 24px 12px; text-align: center; color: #536b77; }
@@ -46,4 +53,4 @@
 .guest-status.completed { color: #295c42; background: #e9f3ed; }
 .guest-footer { text-align: center; margin-top: 32px; }
 .guest-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-@media (max-width: 360px) { .guest-page { padding-inline: 12px; } .guest-song-number { display: none; } .guest-order { padding: 16px; } }
+@media (max-width: 360px) { .guest-page { padding-inline: 12px; } .guest-song-number { display: none; } .guest-order { padding-inline: 12px; } }

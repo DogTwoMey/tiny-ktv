@@ -19,6 +19,17 @@ def client(tmp_path):
         yield client
 
 
+def test_lan_start_is_opt_in_and_local(client):
+    assert client.get("/api/network").json()["lan_on_start"] is False
+    remote = TestClient(client.app, base_url="http://127.0.0.1", client=("192.168.1.12", 50001),
+                        headers={"Authorization": "Bearer " + TOKEN})
+    assert remote.put("/api/network/startup", json=True).status_code == 403
+    remote.close()
+    for enabled in (True, False):
+        assert client.put("/api/network/startup", json=enabled).status_code == 200
+        assert client.get("/api/network").json()["lan_on_start"] is enabled
+
+
 def test_auth_origin_host_and_settings_roundtrip(client):
     assert client.get("/api/health", headers={"Authorization": ""}).json() == {"status": "ok"}
     assert client.get("/api/state", headers={"Authorization": ""}).status_code == 401
@@ -158,6 +169,7 @@ def test_cast_state_requires_a_successful_video_get_even_if_renderer_reports_pla
     asset = client.app.state.studio.register(video)
     client.app.state.tickets["scopedticket"] = {"asset_id": asset["id"], "device_id": "room", "expires": time.time() + 60, "address": "127.0.0.1"}
     monkeypatch.setattr(client.app.state.caster, "control", lambda *args: {"CurrentTransportState": "PLAYING"})
+    client.app.state.ctx.trusted_cast = {"device_id": "room", "address": "127.0.0.1"}
     query = lambda: client.post("/api/cast/control", json={"device_id": "room", "action": "state"}).json()
     assert query()["media_requested"] is False
     assert client.head("/api/cast/media/scopedticket", headers={"Authorization": ""}).status_code == 200

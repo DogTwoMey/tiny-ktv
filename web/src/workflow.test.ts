@@ -6,7 +6,7 @@ import { describeAssetCard } from "./features/library/LibraryView";
 import QuickCreateCard from "./features/library/QuickCreateCard";
 import { jobDestination, jobTitle, visibleJobs } from "./jobs";
 import { defaults, hasAvailableSource, type Asset, type Job, type StudioCapabilities } from "./types";
-import { libraryView, nextReviewIndex, parseRoute, rememberSong, rememberView, songView } from "./workspace";
+import { libraryView, nextReviewIndex, parseRoute, rememberSong, rememberView, songView, sortLibrary } from "./workspace";
 
 it("keeps user choices while adapting creation defaults to capabilities", () => {
   const current = creationDefaults(defaults);
@@ -15,7 +15,7 @@ it("keeps user choices while adapting creation defaults to capabilities", () => 
     ...updated,
     lyrics: current.lyrics,
   });
-  expect(smartLyricsSource("online", { bilibili: true, dlna: false, online_lyrics: false })).toBe("transcribe");
+  expect(smartLyricsSource("online", { bilibili: true, dlna: false, online_lyrics: false })).toBe("online");
   expect(smartLyricsSource("transcribe", { bilibili: true, dlna: false, ai: { transcription: false } })).toBe("import");
   expect(isCompleteSource("BV1Yq4y1h77V")).toBe(true);
   expect(isCompleteSource("https://b23.tv/example")).toBe(true);
@@ -138,6 +138,23 @@ it("separates lyric and harmony views while sharing playback time", () => {
   });
   expect(parseRoute({ page: "studio", assetId: "song", task: "lyrics-review" })?.task).toBe("lyrics-review");
   expect(parseRoute({ page: "library", task: "private" })).toBeUndefined();
+});
+
+it("sorts library songs by visit, edit, addition and total unfinished work", () => {
+  const first: Asset = { id: "sort-a", kind: "project", title: "A", created_at: 1, edited_at: 5, todo: { import: 1 } };
+  const second: Asset = {
+    ...first, id: "sort-b", title: "B", created_at: 2, edited_at: 2, todo: { align: 1, "lyrics-review": 2 },
+  };
+  const third: Asset = { id: "sort-c", kind: "audio", title: "C", created_at: 3 };
+  const songs = [first, second, third];
+  rememberSong(second.id, { openedAt: 6000 });
+  expect(sortLibrary(songs, libraryView(undefined).sort)).toEqual([second, third, first]);
+  expect(sortLibrary(songs, "edited")).toEqual([first, third, second]);
+  expect(sortLibrary(songs, "addedDesc")).toEqual([third, second, first]);
+  expect(sortLibrary(songs, "addedAsc")).toEqual([first, second, third]);
+  expect(sortLibrary(songs, "todoAsc")).toEqual([third, first, second]);
+  expect(sortLibrary(songs, libraryView({ sort: "todoDesc" }).sort)).toEqual([second, first, third]);
+  expect(songs).toEqual([first, second, third]);
 });
 
 it("routes generated outputs to their Song Studio tab and retains every retryable failure", () => {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -16,6 +16,7 @@ import {
 } from "@mui/material";
 import {
   Forward5Rounded,
+  FullscreenExitRounded,
   FullscreenRounded,
   PauseRounded,
   PlayArrowRounded,
@@ -24,7 +25,9 @@ import {
   VolumeUpRounded,
 } from "@mui/icons-material";
 import { api, mediaUrl, trackAudioUrl } from "./api";
-import { HARMONY_TIMELINE_COLOR, cueText, formatTime, isHarmonyCue, singerTimelineColor } from "./lyrics";
+import { HARMONY_TIMELINE_COLOR, cueText, formatTime, isHarmonyCue, singerLabel, singerTimelineColor } from "./lyrics";
+import PracticeBookmarks from "./features/studio/PracticeBookmarks";
+import FullscreenControls from "./FullscreenControls";
 import LyricOverlay from "./LyricOverlay";
 import { createPitchBus, type PitchBus } from "./pitchAudio";
 import TrackMixer, { type TrackRow } from "./TrackMixer";
@@ -59,6 +62,7 @@ interface Props {
   onEnded?: () => void;
   compact?: boolean;
   splitMixer?: boolean;
+  collapseMixer?: boolean;
   autoPlay?: boolean;
   suspended?: boolean;
   keyboardEnabled?: boolean;
@@ -68,8 +72,7 @@ interface Props {
   mixRecipe?: { key?: number; tempo?: number; gains: Record<string, number>; singer_gains?: Record<string, number>; singer_solo?: string[] };
   onTrackMixChange?: (gains: Record<string, number>, singerGains: Record<string, number>, singerSolo: string[]) => void;
   onRateChange?: (rate: number) => void;
-  onSavePractice?: (bookmarks: PracticeBookmark[]) => void;
-  practiceSaving?: boolean;
+  onSavePractice?: (bookmarks: PracticeBookmark[]) => Promise<void>;
   onPreparePreset?: (ids: string[], label: string) => void;
   initialStems?: Stem[];
 }
@@ -96,6 +99,20 @@ export function seekPlayback(media: HTMLVideoElement, audio: HTMLAudioElement | 
   return position;
 }
 
+// Release HTTP/1.1 media stream sockets from paused or detaching media elements.
+export function releaseMediaSockets(
+  elements: Iterable<HTMLMediaElement | null | undefined>,
+  gainNodes?: Map<HTMLMediaElement, unknown>,
+) {
+  for (const media of elements) {
+    if (!media) continue;
+    media.pause();
+    media.removeAttribute("src");
+    media.load();
+  }
+  gainNodes?.clear();
+}
+
 // A single media clock drives video and lyrics; the host muxes the backing track.
 export default function Player({
   asset,
@@ -107,6 +124,7 @@ export default function Player({
   onEnded,
   compact,
   splitMixer = false,
+  collapseMixer = false,
   autoPlay,
   suspended,
   keyboardEnabled = true,
@@ -117,7 +135,6 @@ export default function Player({
   onTrackMixChange,
   onRateChange,
   onSavePractice,
-  practiceSaving,
   onPreparePreset,
   initialStems,
 }: Props) {
@@ -164,6 +181,12 @@ export default function Player({
     else audio.volume = Math.min(1, gain);
   };
   const stage = useRef<HTMLDivElement>(null);
+  const [fullscreen, setFullscreen] = useState(false);
+  useEffect(() => {
+    const update = () => setFullscreen(document.fullscreenElement === stage.current);
+    document.addEventListener("fullscreenchange", update);
+    return () => document.removeEventListener("fullscreenchange", update);
+  }, []);
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(restoreTime.current);
   const [duration, setDuration] = useState(project?.duration || 0);
@@ -177,6 +200,9 @@ export default function Player({
       rememberSong(asset.id, { rate: mixRecipe.tempo }, true);
     }
   }, [mixRecipe?.tempo]);
+  useEffect(() => {
+    if (initialRate !== undefined) setRate(initialRate);
+  }, [initialRate]);
   useEffect(() => { onClock?.({ time, playing, rate }); }, [time, playing, rate]);
   const [error, setError] = useState("");
   const [original, setOriginal] = useState(false);
@@ -188,7 +214,7 @@ export default function Player({
   const [unplayable, setUnplayable] = useState<{ key: string; ids: string[] }>();
   const failedIds = new Set(unplayable?.key === trackKey ? unplayable.ids : []);
   const stems = catalog?.key === trackKey ? catalog.stems.map(stem => ({ ...stem, available: stem.available && !failedIds.has(stem.id) })) : [];
-  const singerTracks = useMemo(() => singerTracksForProject(project), [project?.cues]);
+  const singerTracks = useMemo(() => singerTracksForProject(project), [project?.cues, project?.mix_settings]);
   const recipeKey = mixRecipe ? JSON.stringify({ gains: mixRecipe.gains, singer_gains: mixRecipe.singer_gains || {}, singer_solo: mixRecipe.singer_solo || [] }) : "";
   const tracks = useMemo(() => {
     if (trackSelection?.key !== trackKey) return [];
@@ -207,8 +233,31 @@ export default function Player({
   const mixerReady = !!project && stems.some(stem => stem.available) && tracks.length > 0;
   const trackElements = useRef<Record<string, HTMLAudioElement | null>>({});
   const trackRefs = useRef<Record<string, (node: HTMLAudioElement | null) => void>>({});
-  const trackRef = (id: string) => trackRefs.current[id] ?? (trackRefs.current[id] = node => { trackElements.current[id] = node; });
+  const trackRef = (id: string) =>
+    trackRefs.current[id] ??
+    (trackRefs.current[id] = (node) => {
+      const prev = trackElements.current[id];
+      if (!node && prev) {
+        releaseMediaSockets([prev]);
+        gainNodes.current.delete(prev);
+      }
+      trackElements.current[id] = node;
+    });
   const audition = useRef<HTMLAudioElement>(null);
+  const videoRef = useCallback((node: HTMLVideoElement | null) => {
+    if (!node && video.current) {
+      releaseMediaSockets([video.current]);
+      gainNodes.current.delete(video.current);
+    }
+    video.current = node;
+  }, []);
+  const auditionRef = useCallback((node: HTMLAudioElement | null) => {
+    if (!node && audition.current) {
+      releaseMediaSockets([audition.current]);
+      gainNodes.current.delete(audition.current);
+    }
+    audition.current = node;
+  }, []);
   const initialPractice = useRef(songContext(asset.id).practice);
   const [loopA, setLoopA] = useState<number | null>(initialPractice.current?.a ?? null);
   const [loopB, setLoopB] = useState<number | null>(initialPractice.current?.b ?? null);
@@ -279,24 +328,25 @@ export default function Player({
     if (!suspended) return;
     stopPractice();
     const media = video.current;
-    if (media) {
-      if (Number.isFinite(media.currentTime) && media.currentTime > 0) {
-        restoreTime.current = media.currentTime;
-      }
-      media.pause();
-      // NOTE: Release HTTP/1.1 media sockets while hidden so active players never stall.
-      media.removeAttribute("src");
-      media.load();
+    if (media && Number.isFinite(media.currentTime) && media.currentTime > 0) {
+      restoreTime.current = media.currentTime;
     }
-    for (const audio of Object.values(trackElements.current)) {
-      if (!audio) continue;
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-    }
+    // NOTE: Release HTTP/1.1 media sockets while hidden so active players never stall.
+    releaseMediaSockets([media, audition.current, ...Object.values(trackElements.current)]);
     setPlaying(false);
   }, [suspended, mediaKey]);
-  useEffect(() => () => { practiceToken.current++; clearTimeout(practiceTimer.current); void practiceAudio.current?.close(); void pitchBus.current?.close(); pitchBus.current = null; rememberSong(asset.id, clock.current, true); }, [asset.id]);
+  useEffect(
+    () => () => {
+      practiceToken.current++;
+      clearTimeout(practiceTimer.current);
+      void practiceAudio.current?.close();
+      void pitchBus.current?.close();
+      pitchBus.current = null;
+      gainNodes.current.clear();
+      rememberSong(asset.id, clock.current, true);
+    },
+    [asset.id],
+  );
 
   useEffect(() => {
     pitchBus.current?.setSemitones(effectiveKey);
@@ -370,11 +420,17 @@ export default function Player({
     setError("");
     setOriginal(false);
     const context = songContext(asset.id);
-    restoreTime.current = context.time;
+    restoreTime.current = initialTime ?? context.time;
     setLoopA(context.practice?.a ?? null);
     setLoopB(context.practice?.b ?? null);
     setDuration(project?.duration || 0);
   }, [mediaKey]);
+
+  useEffect(() => {
+    if (project?.duration && !Number.isFinite(video.current?.duration)) {
+      setDuration(project.duration);
+    }
+  }, [project?.duration]);
 
   useEffect(() => {
     if (seek) seekTo(seek.time);
@@ -514,9 +570,10 @@ export default function Player({
   ].filter(Boolean).join(" · ");
   const trackRows: TrackRow[] = stems.filter(stem => stem.available || ["source", "instrumental", "male", "female", "harmony"].includes(stem.id)).map(stem => {
     const state = tracks.find(track => track.id === stem.id);
-    const segments = (stem.id === "male" || stem.id === "female") && project?.singer_mode === "voices"
+    const children = tracks.filter(track => track.parentId === stem.id);
+    const segments = children.length && project
       ? project.cues.filter(cue => !isHarmonyCue(cue) && (cue.role === stem.id && !!cue.singer_id || cue.role === "duet")).map(cue => ({ start: cue.start, end: cue.end,
-          label: cue.singer_id ? project.singers?.[cue.singer_id]?.display_name || cue.singer_id : "合唱", color: singerTimelineColor(cue, project) }))
+          label: singerLabel(cue, project), color: singerTimelineColor(cue, project) }))
       : stem.id === "harmony" && project?.cues.some(isHarmonyCue)
         ? project.cues.filter(isHarmonyCue).map(cue => ({ start: cue.start, end: cue.end, label: `和声 · ${cueText(cue)}`, color: HARMONY_TIMELINE_COLOR }))
         : undefined;
@@ -524,9 +581,9 @@ export default function Player({
       unavailableReason: failedIds.has(stem.id) ? "读取失败" : undefined,
       peaks: catalog?.key === trackKey ? catalog.peaks[stem.id] : undefined, segments,
       muted: state?.muted ?? true, solo: state?.solo ?? false, gain: state?.gain ?? 1,
-      children: tracks.filter(track => track.parentId === stem.id).map(singer => {
-        const label = project?.singers?.[singer.singerId!]?.display_name || singer.singerId!;
+      children: children.map(singer => {
         const cue = project?.cues.find(item => item.singer_id === singer.singerId);
+        const label = cue && project ? singerLabel(cue, project) : singer.singerId!;
         const color = cue && project ? singerTimelineColor(cue, project) : trackColors[stem.id];
         const peaks = catalog?.key === trackKey ? catalog.peaks[stem.id] : undefined;
         return { id: singer.id, label, color, available: stem.available, unavailableReason: failedIds.has(stem.id) ? "读取失败" : undefined,
@@ -563,6 +620,16 @@ export default function Player({
     };
   }, [mediaKey, suspended, keyboardEnabled, onTime, mixerReady, tracks, volume]);
 
+  const mixerControls = mixerReady && <>
+      <TrackMixer key={trackKey} maxGain={mixRecipe ? 10 ** (12 / 20) : 1} tracks={trackRows} time={time} duration={duration} onSeek={seekTo}
+        onToggleMute={id => setTrack(id, track => ({ ...track, muted: !track.muted, solo: track.muted ? track.solo : false }))}
+        onToggleSolo={id => setTrack(id, track => ({ ...track, solo: !track.solo, muted: false }))}
+        onGainChange={(id, gain) => setTrack(id, track => ({ ...track, gain }))} />
+      {audibleIds.length > 1 && audibleIds.some(id => ["source", "processed", "vocals"].includes(id)) &&
+        <Typography variant="caption" color="warning.main">原声、当前混音或完整人声与其他轨道可能重复叠加，请试听检查音量。</Typography>}
+      {singerTracks.length > 0 && <Typography variant="caption" color="text.secondary">展开男声或女声可调整角色片段。控制按歌词时间作用于性别声轨；同时演唱的同声部共享音频，重叠时采用较高音量。</Typography>}
+  </>;
+
   const extraControls = <>
     {mixerReady && <>
       <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", my: 1 }}>
@@ -572,18 +639,17 @@ export default function Player({
           return <Button key={preset.label} size="small" disabled={missing && !canPrepare} onClick={() => missing ? onPreparePreset?.(preset.ids, preset.label) : usePreset(preset.ids)}>{missing && canPrepare ? "准备" : ""}{preset.label}</Button>;
         })}
       </Stack>
-      <TrackMixer key={trackKey} maxGain={mixRecipe ? 10 ** (12 / 20) : 1} tracks={trackRows} time={time} duration={duration} onSeek={seekTo}
-        onToggleMute={id => setTrack(id, track => ({ ...track, muted: !track.muted, solo: track.muted ? track.solo : false }))}
-        onToggleSolo={id => setTrack(id, track => ({ ...track, solo: !track.solo, muted: false }))}
-        onGainChange={(id, gain) => setTrack(id, track => ({ ...track, gain }))} />
-      {audibleIds.length > 1 && audibleIds.some(id => ["source", "processed", "vocals"].includes(id)) &&
-        <Typography variant="caption" color="warning.main">原声、当前混音或完整人声与其他轨道可能重复叠加，请试听检查音量。</Typography>}
-      {singerTracks.length > 0 && <Typography variant="caption" color="text.secondary">展开男声或女声可调整角色片段。控制按歌词时间作用于性别声轨；同时演唱的同声部共享音频，重叠时采用较高音量。</Typography>}
+      {collapseMixer ? (
+        <details className="stage-mixer">
+          <summary>分轨音量与独听</summary>
+          {mixerControls}
+        </details>
+      ) : mixerControls}
     </>}
-    {Boolean(onSavePractice) && (
+    {onSavePractice && project && (
       <Stack spacing={1} sx={{ mt: 1.25 }}>
         <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", alignItems: "center" }}>
-          <Button size="small" variant="outlined" onClick={() => { setLoopA(time); setLoopB(null); }}>
+          <Button size="small" variant="outlined" onClick={() => { stopPractice(); setPracticeName(""); setLoopA(time); setLoopB(null); }}>
             设 A 起点{loopA === null ? "" : ` (${formatTime(loopA)})`}
           </Button>
           <Button size="small" variant="outlined" disabled={loopA === null || time <= loopA + 0.15} onClick={() => setLoopB(time)}>
@@ -598,73 +664,33 @@ export default function Player({
           {practiceStatus && <Chip size="small" variant="outlined" label={practiceStatus} />}
         </Stack>
 
-        {project && (project.practice_bookmarks || []).length > 0 && (
-          <Stack direction="row" sx={{ gap: 0.75, flexWrap: "wrap", alignItems: "center" }}>
-            <Typography variant="caption" color="text.secondary">
-              练习书签：
-            </Typography>
-            {(project.practice_bookmarks || []).map((bookmark) => (
-              <Chip
-                key={bookmark.id}
-                size="small"
-                variant="outlined"
-                label={`${bookmark.name} (${bookmark.rate}×)`}
-                onClick={() => {
-                  setPracticeName(bookmark.name);
-                  setRepeats(bookmark.repeats);
-                  setCountIn(bookmark.count_in);
-                  setBpm(bookmark.bpm);
-                  setRest(bookmark.rest);
-                  startPractice(bookmark);
-                }}
-                onDelete={
-                  practiceSaving
-                    ? undefined
-                    : () => onSavePractice!(project.practice_bookmarks!.filter((item) => item.id !== bookmark.id))
-                }
-              />
-            ))}
-          </Stack>
-        )}
+        <PracticeBookmarks
+          items={project.practice_bookmarks || []}
+          duration={project.duration}
+          loop={loopA !== null && loopB !== null ? {
+            id: "", name: practiceName, start: loopA - settings.lyric_offset, end: loopB - settings.lyric_offset,
+            rate, repeats, count_in: countIn, bpm, rest,
+          } : undefined}
+          onPlay={(bookmark) => {
+            setPracticeName(bookmark.name);
+            setRepeats(bookmark.repeats);
+            setCountIn(bookmark.count_in);
+            setBpm(bookmark.bpm);
+            setRest(bookmark.rest);
+            startPractice(bookmark);
+          }}
+          onSave={onSavePractice}
+        />
 
         {project && (
           <details className="practice-controls">
-            <summary>跟唱预备拍、保存循环书签与按句练唱</summary>
+            <summary>按句练唱与预备拍</summary>
             <Stack spacing={1.5} sx={{ mt: 1.5 }}>
               <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
                 <TextField size="small" type="number" label="重复次数" value={repeats} onChange={(e) => setRepeats(Number(e.target.value))} sx={{ width: 105 }} />
                 <TextField size="small" type="number" label="预备拍数" value={countIn} onChange={(e) => setCountIn(Number(e.target.value))} sx={{ width: 105 }} />
                 <TextField size="small" type="number" label="预备拍 BPM" value={bpm} onChange={(e) => setBpm(Number(e.target.value))} sx={{ width: 120 }} />
                 <TextField size="small" type="number" label="间隔休息(秒)" value={rest} onChange={(e) => setRest(Number(e.target.value))} sx={{ width: 130 }} />
-              </Stack>
-              <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", alignItems: "center" }}>
-                <TextField size="small" label="当前 A–B 书签名" value={practiceName} onChange={(e) => setPracticeName(e.target.value)} />
-                <Button
-                  size="small"
-                  variant="outlined"
-                  disabled={practiceSaving || loopA === null || loopB === null || !practiceName.trim()}
-                  onClick={() => {
-                    const bookmark = {
-                      id: crypto.randomUUID(),
-                      name: practiceName.trim(),
-                      start: loopA! - settings.lyric_offset,
-                      end: loopB! - settings.lyric_offset,
-                      rate,
-                      repeats,
-                      count_in: countIn,
-                      bpm,
-                      rest,
-                    };
-                    try {
-                      practiceDelay(bookmark, true);
-                      onSavePractice!([...(project.practice_bookmarks || []), bookmark]);
-                    } catch (cause) {
-                      setError((cause as Error).message);
-                    }
-                  }}
-                >
-                  保存为练习书签
-                </Button>
               </Stack>
               {project.cues.length > 0 && (
                 <div>
@@ -710,7 +736,7 @@ export default function Player({
       <div className="video-stage" ref={stage}>
         <video
           key={mediaKey}
-          ref={video}
+          ref={videoRef}
           src={suspended ? undefined : mediaUrl(asset.id, false, project?.preview)}
           playsInline
           aria-keyshortcuts="ArrowLeft ArrowRight Space"
@@ -759,8 +785,8 @@ export default function Player({
         />
         {asset.kind === "project" && project && !mixerReady && (
           <audio
-            ref={audition}
-            src={mediaUrl(asset.id, true)}
+            ref={auditionRef}
+            src={suspended ? undefined : mediaUrl(asset.id, true)}
             preload="none"
             onError={() => {
               setOriginal(false);
@@ -786,15 +812,20 @@ export default function Player({
           <span className="stage-title">{asset.title}</span>
         </div>
         {!playing && time === 0 && (
-          <button className="stage-play" onClick={toggle} aria-label="播放歌曲">
+          <button data-playback-passthrough="" className="stage-play" onClick={toggle} aria-label="播放歌曲">
             <PlayArrowRounded sx={{ fontSize: 46 }} />
           </button>
         )}
         {project && <LyricOverlay project={project} settings={settings} time={time} />}
-        <Tooltip title="全屏欢唱">
+        {fullscreen && (
+          <FullscreenControls project={project} offset={settings.lyric_offset} time={time} duration={duration}
+            playing={playing} volume={volume} onToggle={toggle} onSeek={seekTo} onVolume={setVolume} />
+        )}
+        <Tooltip title={fullscreen ? "退出全屏" : "全屏欢唱"}>
           <IconButton
+            data-playback-passthrough=""
             className="fullscreen"
-            aria-label="全屏欢唱"
+            aria-label={fullscreen ? "退出全屏" : "全屏欢唱"}
             onClick={() => {
               if (document.fullscreenElement && document.exitFullscreen)
                 document
@@ -809,7 +840,7 @@ export default function Player({
               else setError("当前浏览器不支持页面全屏，可横屏播放。");
             }}
           >
-            <FullscreenRounded />
+            {fullscreen ? <FullscreenExitRounded /> : <FullscreenRounded />}
           </IconButton>
         </Tooltip>
       </div>
@@ -839,7 +870,7 @@ export default function Player({
             gap: 1,
           }}
         >
-          <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
+          <Stack direction="row" className="playback-buttons" sx={{ alignItems: "center", gap: 0.5, minWidth: 0 }}>
             <Tooltip title="从头重唱">
               <IconButton
                 data-playback-passthrough=""
@@ -892,10 +923,10 @@ export default function Player({
               step={0.01}
               value={volume}
               onChange={(_, value) => setVolume(Number(value))}
-              sx={{ width: 64, mx: 1 }}
+              sx={{ width: 64, minWidth: 36, mr: 1 }}
             />
           </Stack>
-          <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+          <Stack direction="row" sx={{ alignItems: "center", gap: 1, flexWrap: "wrap" }}>
             {canSwitchTrack && !mixerReady && (
               <ToggleButtonGroup size="small" exclusive value={original ? "original" : "instrumental"}
                 aria-label="播放音轨" onChange={(_, value) => { if (value) setOriginal(value === "original"); }}>

@@ -188,8 +188,13 @@ export default function Guest({ android = false }: { android?: boolean }) {
     };
   }, [refresh]);
 
+  const showTab = (next: string) => {
+    setTab(next);
+    window.scrollTo(0, 0);
+  };
+
   const submit = async () => {
-    if (mutating.current || !connected || !song) return;
+    if (mutating.current || !connected || (!selected && !pending.current)) return;
     mutating.current = true;
     setBusy(true);
     setActionError("");
@@ -199,7 +204,8 @@ export default function Guest({ android = false }: { android?: boolean }) {
       await guestRequest(credentials.current!, "requests", pending.current);
       pending.current = null;
       setSong("");
-      setMessage("已提交，等待主持人接收。可在“我的点歌”查看进度。");
+      setMessage(`「${selected?.title || "歌曲"}」已提交，等待主持人接收。`);
+      showTab("mine");
       void refresh();
     } catch (cause) {
       if (!uncertainGuestRequest(cause)) pending.current = null;
@@ -227,7 +233,7 @@ export default function Guest({ android = false }: { android?: boolean }) {
           ? "预渲染已完成，可在主机曲库的工程输出中使用。"
           : "预渲染已交给主机处理，可在主机任务中查看。",
       );
-      setTab("jobs");
+      showTab("jobs");
       void refresh();
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) {
@@ -243,6 +249,7 @@ export default function Guest({ android = false }: { android?: boolean }) {
 
   const selected = songs.find((item) => item.id === song);
   const filtered = songs.filter((item) => item.title.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+  const hasOrder = !!selected || !!pending.current;
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running").length;
 
   return (
@@ -277,26 +284,26 @@ export default function Guest({ android = false }: { android?: boolean }) {
           {message}
         </p>
       )}
-      {actionError && (
+      {actionError && !hasOrder && (
         <p className="guest-alert" role="alert">
           {actionError}
         </p>
       )}
       <nav className="guest-nav" aria-label="来宾功能">
-        <button aria-current={tab === "songs" ? "page" : undefined} onClick={() => setTab("songs")}>
+        <button aria-current={tab === "songs" ? "page" : undefined} onClick={() => showTab("songs")}>
           点歌
         </button>
-        <button aria-current={tab === "jobs" ? "page" : undefined} onClick={() => setTab("jobs")}>
-          主机任务{activeJobs > 0 ? ` · ${activeJobs}` : ""}
-        </button>
-        <button aria-current={tab === "mine" ? "page" : undefined} onClick={() => setTab("mine")}>
+        <button aria-current={tab === "mine" ? "page" : undefined} onClick={() => showTab("mine")}>
           我的点歌{state?.requests.length ? ` · ${state.requests.length}` : ""}
+        </button>
+        <button aria-current={tab === "jobs" ? "page" : undefined} onClick={() => showTab("jobs")}>
+          主机任务{activeJobs > 0 ? ` · ${activeJobs}` : ""}
         </button>
       </nav>
       <section hidden={tab !== "songs"} aria-label="点歌">
         <div className="guest-section-heading">
           <h2>主机曲库</h2>
-          <span>{songs.length} 首</span>
+          <span>{search.trim() ? `${filtered.length} / ` : ""}{songs.length} 首</span>
         </div>
         <label className="guest-search">
           搜索歌曲
@@ -317,7 +324,7 @@ export default function Guest({ android = false }: { android?: boolean }) {
             <legend className="guest-sr-only">选择歌曲</legend>
             {filtered.map((item, index) => (
               <label className={song === item.id ? "guest-song selected" : "guest-song"} key={item.id}>
-                <input type="radio" name="song" value={item.id} checked={song === item.id} onChange={() => setSong(item.id)} />
+                <input type="radio" name="song" value={item.id} checked={song === item.id} onChange={() => { setSong(item.id); setActionError(""); setMessage(""); }} />
                 <span className="guest-song-number" aria-hidden="true">
                   {String(index + 1).padStart(2, "0")}
                 </span>
@@ -338,14 +345,21 @@ export default function Guest({ android = false }: { android?: boolean }) {
               </p>
             )}
           </fieldset>
-          <div className="guest-order">
-            <h3>{selected ? selected.title : "选一首想唱的歌"}</h3>
+          <div className="guest-order" hidden={!hasOrder}>
+            <div className="guest-order-heading">
+              <h3>{selected?.title || "待确认的点歌"}</h3>
+              {!pending.current && (
+                <button type="button" disabled={busy} onClick={() => { setSong(""); setActionError(""); }}>
+                  取消选择
+                </button>
+              )}
+            </div>
             <label>
               演唱者
               <input
                 autoComplete="nickname"
                 maxLength={80}
-                placeholder="填写昵称（可选）"
+                placeholder="昵称（可选）"
                 value={singer}
                 disabled={busy || !!pending.current}
                 onChange={(event) => setSinger(event.target.value)}
@@ -357,15 +371,17 @@ export default function Guest({ android = false }: { android?: boolean }) {
               </button>
               <button
                 type="button"
+                hidden={selected?.kind !== "project"}
                 disabled={busy || !!pending.current || !connected || selected?.kind !== "project" || !!jobsError}
                 onClick={() => void prerender()}
               >
                 预渲染伴奏
               </button>
             </div>
-            <p>点歌由主持人审核；预渲染使用工程当前伴奏在主机生成视频，完成后供主机使用。</p>
+            <p>点歌需主持人接收。{selected?.kind === "project" && "预渲染只生成视频，不会点歌。"}</p>
+            {actionError && <p className="guest-alert" role="alert">{actionError}</p>}
             {pending.current && <p role="status">上次提交结果尚未确认，请重试同一请求，不会重复点歌。</p>}
-            {jobsError && <p className="guest-alert">{jobsError}</p>}
+            {selected?.kind === "project" && jobsError && <p className="guest-alert">{jobsError}</p>}
           </div>
         </form>
       </section>
@@ -400,7 +416,9 @@ export default function Guest({ android = false }: { android?: boolean }) {
           <span>{state?.requests.length || 0} 首</span>
         </div>
         {state?.current && <p className="guest-notice">当前演唱：{state.current.singer || "未填写演唱者"}</p>}
-        {!state?.requests.length && <p className="guest-empty">还没有点歌，去曲库选一首吧。</p>}
+        <button type="button" className="guest-primary" onClick={() => showTab("songs")}>
+          {state?.requests.length ? "再点一首" : "去曲库点歌"}
+        </button>
         {state?.requests.map((item) => (
           <article className="guest-record" key={item.id}>
             <div>

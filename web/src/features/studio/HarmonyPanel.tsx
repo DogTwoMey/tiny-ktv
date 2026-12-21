@@ -1135,6 +1135,7 @@ export default function HarmonyPanel({
 
   useEffect(() => {
     onActions?.({
+      isSaving: () => saving.current,
       save,
       discard: () => {
         undo.current = [];

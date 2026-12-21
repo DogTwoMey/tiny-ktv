@@ -22,7 +22,7 @@ const startTicket = new WeakMap<HTMLAudioElement, object>();
 const rateCorrections = new WeakMap<HTMLAudioElement, number>();
 
 // Group identified singers into controls over their gender stem's lyric intervals.
-export function singerTracksForProject(project?: Pick<Project, "cues" | "singer_mode"> | null): TrackMixState[] {
+export function singerTracksForProject(project?: Pick<Project, "cues" | "singer_mode" | "mix_settings"> | null): TrackMixState[] {
   const singers = new Map<string, TrackMixState>();
   for (const cue of project?.cues || []) {
     if (!cue.singer_id || (cue.role !== "male" && cue.role !== "female") || cue.end <= cue.start) continue;
@@ -34,7 +34,13 @@ export function singerTracksForProject(project?: Pick<Project, "cues" | "singer_
     }
     if (singer.parentId === cue.role) singer.segments!.push({ start: cue.start, end: cue.end });
   }
-  return [...singers.values()];
+  const tracks = [...singers.values()];
+  const mix = project?.mix_settings;
+  // NOTE: A saved time-gated gain or solo cannot be folded into a whole-stem volume without changing playback.
+  return tracks.filter(track =>
+    tracks.some(other => other !== track && other.parentId === track.parentId) ||
+    (mix?.singer_gains?.[track.singerId!] ?? 1) !== 1 || mix?.singer_solo?.includes(track.singerId!),
+  );
 }
 
 // Resolve parent controls and time-gated singer gains without duplicating a shared stem.

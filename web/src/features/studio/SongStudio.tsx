@@ -27,8 +27,10 @@ interface Props {
   jobs: Job[];
   tab: StudioTab;
   initialTask?: WorkspaceTask;
+  pauseAutoSave: boolean;
   onTabChange: (tab: StudioTab) => void;
   onBack: () => void;
+  onRefresh: () => Promise<void>;
   onSing: (asset: Asset) => void;
   onDirty: (dirty: boolean) => void;
   onActions?: (actions: EditActions) => void;
@@ -52,8 +54,10 @@ export default function SongStudio({
   jobs,
   tab,
   initialTask,
+  pauseAutoSave,
   onTabChange,
   onBack,
+  onRefresh,
   onSing,
   onDirty,
   onActions,
@@ -64,7 +68,7 @@ export default function SongStudio({
   const [project, setProject] = useState<Project>();
   const [error, setError] = useState("");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "dirty" | "error">("saved");
-  const [exportOpen, setExportOpen] = useState(initialTask === "output");
+  const [exportOpen, setExportOpen] = useState(false);
   const loadSeq = useRef(0);
   const seenJobStatusesRef = useRef<Map<string, Job["status"]>>(new Map());
   const pendingReloadRef = useRef(false);
@@ -78,9 +82,15 @@ export default function SongStudio({
     [onActions],
   );
 
-  useEffect(() => {
-    if (initialTask === "output") setExportOpen(true);
-  }, [initialTask, asset.id]);
+  const updateProject = useCallback((value: Project) => {
+    loadSeq.current++;
+    setProject(value);
+  }, []);
+
+  const updateSaveStatus = useCallback((status: keyof typeof SAVE_STATUS_LABELS) => {
+    if (status !== "saved") loadSeq.current++;
+    setSaveStatus(status);
+  }, []);
 
   const loadProject = async () => {
     const seq = ++loadSeq.current;
@@ -119,7 +129,7 @@ export default function SongStudio({
       }
     }
     seenJobStatusesRef.current = new Map(jobs.map((j) => [j.id, j.status]));
-    if (!pendingReloadRef.current || saveStatus === "dirty" || saveStatus === "saving") return;
+    if (!pendingReloadRef.current || saveStatus !== "saved") return;
     pendingReloadRef.current = false;
     void loadProject();
   }, [jobs, asset.id, saveStatus]);
@@ -167,7 +177,7 @@ export default function SongStudio({
               <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 0.25, flexWrap: "wrap" }}>
                 <Chip
                   size="small"
-                  icon={<CheckCircleOutlineRounded />}
+                  icon={saveStatus === "saved" ? <CheckCircleOutlineRounded /> : undefined}
                   color={saveStatus === "error" ? "error" : saveStatus === "saved" ? "success" : "default"}
                   variant="outlined"
                   label={SAVE_STATUS_LABELS[saveStatus]}
@@ -209,6 +219,14 @@ export default function SongStudio({
         </Tabs>
       </header>
 
+      {error && (
+        <Alert severity="error" action={
+          <Button disabled={saveStatus !== "saved"} onClick={() => void loadProject()}>重新载入</Button>
+        }>
+          工程刷新失败：{error}
+        </Alert>
+      )}
+
       <div className="studio-body">
         {tab === "mix" && (
           <MixWorkbench
@@ -216,8 +234,9 @@ export default function SongStudio({
             project={project}
             settings={settings}
             jobs={jobs}
-            onProjectChange={setProject}
-            onSaveStatus={setSaveStatus}
+            onProjectChange={updateProject}
+            onSaveStatus={updateSaveStatus}
+            pauseAutoSave={pauseAutoSave}
             onDirty={onDirty}
             onActions={registerActions}
             onJob={onJob}
@@ -232,8 +251,9 @@ export default function SongStudio({
             capabilities={capabilities}
             jobs={jobs}
             initialTask={initialTask}
-            onProjectChange={setProject}
-            onSaveStatus={setSaveStatus}
+            onProjectChange={updateProject}
+            onSaveStatus={updateSaveStatus}
+            pauseAutoSave={pauseAutoSave}
             onDirty={onDirty}
             onActions={registerActions}
             onJob={onJob}
@@ -250,7 +270,7 @@ export default function SongStudio({
             onJob={onJob}
             onDirty={(dirty) => {
               onDirty(dirty);
-              setSaveStatus(dirty ? "dirty" : "saved");
+              updateSaveStatus(dirty ? "dirty" : "saved");
             }}
             onSaved={() => {
               setSaveStatus("saved");
@@ -266,19 +286,30 @@ export default function SongStudio({
       </div>
 
       <ExportDialog
-        open={exportOpen}
-        onClose={() => setExportOpen(false)}
+        open={exportOpen || initialTask === "output"}
+        startOnResults={initialTask === "output" && exportCount > 0}
+        onRefresh={onRefresh}
+        onClose={() => {
+          setExportOpen(false);
+          if (initialTask === "output") onTabChange(tab);
+        }}
         asset={asset}
         project={project}
         assets={assets}
         jobs={jobs}
-        onProjectChange={setProject}
-        onFlushPendingSave={
-          saveStatus === "dirty" && localActionsRef.current ? () => localActionsRef.current!.save() : undefined
-        }
+        onProjectChange={updateProject}
+        onFlushPendingSave={saveStatus === "saved" ? undefined : async () => {
+          if (!localActionsRef.current) throw new Error("编辑器尚未就绪，请稍后重试。");
+          const saved = await localActionsRef.current.save();
+          if (saved && typeof saved === "object" && "cues" in saved) return saved as Project;
+          return api<Project>(`/assets/${asset.id}/project`);
+        }}
         onJob={onJob}
         onSing={onSing}
-        onSwitchTab={onTabChange}
+        onSwitchTab={(next) => {
+          setExportOpen(false);
+          onTabChange(next);
+        }}
         preflight={preflight}
       />
     </div>

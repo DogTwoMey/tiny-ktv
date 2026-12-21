@@ -44,7 +44,7 @@ flowchart TB
 1. **故障隔离与离线降级**：
    - 当 `.NET Bridge` 缺失、启动失败或上游接口失效时，`DownkyiProvider.is_available()` 返回 `False`（或运行时抛出 `SourceProviderError` / `BridgeError`，由 API 层统一映射为清晰的 `503` 提示，不触发未知 `500` 告警）。
    - YouTube 源只把校验后的单个视频 ID 拼成标准链接。解析时仅读取元数据；制作时通过独立的 yt-dlp 子进程下载，优先选择 H.264 视频和 M4A 音频，用 FFmpeg 合并为工程用的 MP4。yt-dlp、yt-dlp-ejs 与 Deno 由锁文件统一安装。缺少依赖时仅禁用该源。
-   - 本地音视频上传（`/api/uploads`）、16 秒离线示例曲生成（`/api/examples`）、伴奏分离、混音变调、Whisper 转写与强制对齐、和弦分析、KTV 欢唱房及便携打包（支持 `--without-downkyi`）均不依赖 `Downkyi`，可独立完整运行。
+   - 本地音视频上传（`/api/uploads`）、16 秒离线示例曲生成（`/api/examples`）、伴奏分离、混音变调、Whisper 转写与强制对齐、和弦分析、欢唱房及便携打包（支持 `--without-downkyi`）均不依赖 `Downkyi`，可独立完整运行。
 2. **标准 Provider 接口 (`biliktv/media/sources.py`)**：
    - `descriptor()` 提供 `id`、`name`、`platform`、`available`、`auth` 和 `placeholder`，通过 `/api/capabilities` 与 `/api/providers` 动态下发至前端，自动驱动链接输入框占位符、状态徽章及设置页扫码授权面板。
    - `is_available() -> bool`：探测运行依赖是否就绪。
@@ -70,16 +70,16 @@ flowchart TB
 
 ## 4. 前端零教程交互架构 (`web/src/`)
 
-前端主导航精简为 **3 个一级入口**（`我的曲库` · `KTV 欢唱房` · `设置与模型`），从曲库点击任意歌曲即进入歌曲编辑工作台，顶部栏提供「继续编辑」一键回跳：
+主导航为 **我的曲库、欢唱房、设置**。从曲库进入歌曲工作台，顶部栏提供「继续编辑」和「任务记录」。
 
 1. **我的曲库 (`features/library/`)**：`LibraryView`、`QuickCreateCard` 与 `creation.ts` 根据 `capabilities.sources` 动态适配在线下载源可用性；所有在线 Provider 均不可用时自动切换为本地音视频导入与离线示例模式。
-2. **歌曲编辑工作台 (`features/studio/`)**：去掉伪步骤序号与跨页重复控件，收敛为 **3 个单职责模块页签 + 右上角全局「导出」弹窗**，统一具备 **900ms 防抖自动保存** 与内存级 `Ctrl+Z` / `Ctrl+Y` 撤销栈：
+2. **歌曲编辑工作台 (`features/studio/`)**：三个页签共享顶部导出入口。混音与歌词编辑采用 900 ms 防抖保存，切页确认时暂停计时，提交导出前等待未完成的保存。
    - **伴奏与混音 (`MixWorkbench` + `RecordingReview`)**：实时多轨静音/独奏/增益、意图勾选式 AI 分轨提取（自动推断 `vocal` / `karaoke` / `gender` 模型组合）、升降调与变速滑块、A-B 慢速循环练习书签、排练段落标记以及可展开的麦克风跟唱音准对比。
    - **歌词与打轴 (`LyricsWorkbench` + `LyricsDialogs` + `WordTimingEditor` + `timelineView`)**：清爽无循环干扰的预览播放器、可视化假名/拼音注音、按键打轴、AI 逐字对齐、角色分配与纯粹的字幕外观样式设置。
    - **和弦谱面 (`HarmonyPanel` + `harmonySheet`)**：直达一级页签（无二级开关嵌套），提供和弦级数解析、节拍小节校准、谱面移调与吉他/钢琴组成音学习。
    - **右上角导出弹窗 (`ExportDialog`)**：与「去欢唱」并列，一站式收拢 MP4（可选烧录字幕）、24-bit WAV、DAW 分轨 ZIP、完整工程备份 ZIP、`.ASS / .LRC / .SRT` 外挂字幕下载，以及采样率、Rubber Band 变调算法与节拍器混音等高级导出参数。
-3. **KTV 欢唱房 (`features/room/`)**：`PartyRoom`、`CastPanel` 与 `OutputControls` 提供沉浸式点歌舞台、独立升降调与伴唱预设、手机扫码点歌台、双屏/OBS 与包厢 DLNA 投屏。
-4. **设置与模型 (`features/settings/`)**：`SettingsView` 与 `RuntimePanel` 按「本地 AI 模型」「账号与在线搜词（按 `capabilities.sources` 动态渲染 Provider 扫码登录）」「默认创作与画面」「存储、网络与诊断」四页签组织。
+3. **欢唱房（PartyRoom）**：舞台和队列常驻。RoomConnections 使用「设备与邀请」弹窗统一承载 CastPanel、OutputControls 与来宾邀请，切换设备页签时保留选中状态。
+4. **设置（SettingsView）**：使用偏好、账号与搜词、本地模型、网络与维护。曲库与歌词工作台复用 LyricsSettingsDialog 配置补充搜词服务。
 
 ## 5. 依赖管理与自动化发布流水线
 

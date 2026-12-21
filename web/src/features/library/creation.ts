@@ -1,3 +1,4 @@
+import { restoreLyricsSource } from "../../preferences";
 import type { Settings, StudioCapabilities } from "../../types";
 
 // Choose a working default lyric source based on actual host readiness.
@@ -5,7 +6,7 @@ export function smartLyricsSource(
   preferred: Settings["lyrics_source"],
   capabilities?: StudioCapabilities,
 ): Settings["lyrics_source"] {
-  if (preferred === "online" && capabilities && !capabilities.online_lyrics) {
+  if (preferred === "video" && capabilities?.ai?.vision === false) {
     return capabilities.ai?.transcription === false ? "import" : "transcribe";
   }
   if (preferred === "transcribe" && capabilities?.ai?.transcription === false) {
@@ -18,7 +19,7 @@ export function creationDefaults(settings: Settings, capabilities?: StudioCapabi
   const aiSep = capabilities?.ai?.separation !== false;
   return {
     mode: settings.default_mode === "none" || !aiSep ? ("none" as const) : ("all" as const),
-    lyrics: smartLyricsSource(settings.lyrics_source, capabilities),
+    lyrics: smartLyricsSource(restoreLyricsSource(settings.lyrics_source), capabilities),
     language: settings.language,
     model: settings.model,
     singerMode: settings.singer_mode,

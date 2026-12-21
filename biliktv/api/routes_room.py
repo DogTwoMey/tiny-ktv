@@ -13,7 +13,7 @@ from ..lyrics.subtitles import font_path
 from ..room.casting import MAX_QR_UPLOAD, read_cast_qr
 from ..room.party import GuestRender, GuestRequest, PartyClock, QueueCommand
 from .context import AppContext, get_ctx
-from .schemas import CastInput, ControlInput, OutputInput, PlaybackInput, TextInput
+from .schemas import CastInput, CastTrust, ControlInput, OutputInput, PlaybackInput, TextInput
 
 router = APIRouter()
 
@@ -170,6 +170,36 @@ def devices(ctx: AppContext = Depends(get_ctx)):
     return {"devices": ctx.caster.discover()}
 
 
+@router.get("/api/cast/trust")
+def cast_trust(ctx: AppContext = Depends(get_ctx)):
+    return ctx.trusted_cast
+
+
+@router.put("/api/cast/trust")
+def trust_screen(value: CastTrust, ctx: AppContext = Depends(get_ctx)):
+    with ctx.cast_lock:
+        if not ctx.cast_url or ctx.caster.device_address(value.device_id) != value.address:
+            raise ValueError("大屏 IP 与已连接的设备不一致，请重新扫码或发现设备")
+        with ctx.ticket_lock:
+            if ctx.trusted_cast != value.model_dump():
+                ctx.tickets.clear()
+                ctx.trusted_cast = value.model_dump()
+        return ctx.trusted_cast
+
+
+@router.delete("/api/cast/trust", status_code=204)
+def forget_screen(ctx: AppContext = Depends(get_ctx)):
+    with ctx.cast_lock, ctx.ticket_lock:
+        ctx.trusted_cast = None
+        ctx.tickets.clear()
+
+
+def _trusted_address(ctx: AppContext, device_id: str) -> str:
+    if not ctx.trusted_cast or ctx.trusted_cast["device_id"] != device_id:
+        raise HTTPException(403, "请先在投屏面板确认并信任当前大屏 IP")
+    return ctx.trusted_cast["address"]
+
+
 @router.post("/api/cast")
 def cast(value: CastInput, ctx: AppContext = Depends(get_ctx)):
     if not ctx.cast_url:
@@ -179,7 +209,12 @@ def cast(value: CastInput, ctx: AppContext = Depends(get_ctx)):
     if asset["kind"] != "video":
         raise ValueError("请先导出 KTV 视频，再进行投屏")
     ctx.studio.media(identifier)
-    address = ctx.caster.device_address(value.device_id)
+    with ctx.cast_lock:
+        address = _trusted_address(ctx, value.device_id)
+        return _send_video(ctx, value, asset["title"], address)
+
+
+def _send_video(ctx: AppContext, value: CastInput, title: str, address: str):
     ticket = secrets.token_urlsafe(32)
     now = time.time()
     with ctx.ticket_lock:
@@ -188,9 +223,9 @@ def cast(value: CastInput, ctx: AppContext = Depends(get_ctx)):
                 ctx.tickets.pop(key)
         if len(ctx.tickets) >= 100:
             raise ValueError("投屏会话数量已达上限，请稍后再试")
-        ctx.tickets[ticket] = {"asset_id": identifier, "device_id": value.device_id, "expires": now + 6 * 3600, "address": address}
+        ctx.tickets[ticket] = {"asset_id": value.asset_id, "device_id": value.device_id, "expires": now + 6 * 3600, "address": address}
     try:
-        return ctx.caster.cast(value.device_id, ctx.cast_url + "/api/cast/media/" + ticket, asset["title"])
+        return ctx.caster.cast(value.device_id, ctx.cast_url + "/api/cast/media/" + ticket, title)
     except Exception:
         with ctx.ticket_lock:
             ctx.tickets.pop(ticket, None)
@@ -199,7 +234,12 @@ def cast(value: CastInput, ctx: AppContext = Depends(get_ctx)):
 
 @router.post("/api/cast/control")
 def control(value: ControlInput, ctx: AppContext = Depends(get_ctx)):
-    result = ctx.caster.control(value.device_id, value.action)
+    with ctx.cast_lock:
+        _trusted_address(ctx, value.device_id)
+        # NOTE: 旧页面切歌前会自动请求 stop，只有手动停止按钮会带上明确标记。
+        if value.action == "stop" and not value.manual_stop:
+            raise HTTPException(409, "请刷新页面后使用大屏遥控区的停止按钮。")
+        result = ctx.caster.control(value.device_id, value.action)
     if value.action == "state":
         with ctx.ticket_lock:
             record = next(

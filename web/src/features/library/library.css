@@ -1,0 +1,190 @@
+.library-page {
+  container-type: inline-size;
+}
+.library-heading,
+.library-tools,
+.library-categories {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.library-heading {
+  justify-content: space-between;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+.library-heading [role="status"] {
+  margin-left: 10px;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.library-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.library-filters .MuiInputBase-root {
+  background: var(--panel);
+}
+.library-categories .MuiButton-root {
+  min-width: 0;
+  padding-inline: 12px;
+}
+.library-categories [aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, var(--line));
+}
+.library-page .asset-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+}
+.library-page .asset-content,
+.library-page .asset-header-row > * {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.library-page .asset-primary-actions .MuiButton-sizeSmall,
+.library-tools .MuiButton-sizeSmall {
+  min-height: 36px;
+  padding-inline: 10px;
+  font-size: 13px;
+}
+.library-page .asset-primary-actions > :last-child:not(:only-child) {
+  margin-left: auto;
+}
+.library-page .asset-primary-actions .MuiButton-startIcon {
+  margin-right: 4px;
+}
+.library-page .quick-create-card {
+  margin-bottom: 18px;
+}
+.quick-create-card .create-source-row[hidden] {
+  display: none;
+}
+.quick-create-card .source-input:focus-within {
+  outline: 2px solid var(--accent);
+}
+.quick-create-card .choice-card:disabled {
+  opacity: 0.65;
+}
+.quick-create-card .resolved-source {
+  flex-wrap: wrap;
+}
+.quick-create-card .resolved-source .MuiFormControl-root {
+  max-width: 100%;
+}
+@container (max-width: 760px) {
+  .library-filters {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+  }
+  .library-categories {
+    grid-column: 1 / -1;
+    gap: 4px;
+  }
+  .library-categories .MuiButton-root {
+    flex: auto;
+    padding-inline: 6px;
+    min-height: 38px;
+  }
+  .library-page .quick-create-card {
+    padding: 16px;
+  }
+  .quick-create-card .choice-cards.five-col {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 510px) {
+  .library-heading {
+    margin-bottom: 12px;
+  }
+  .library-heading h1 {
+    font-size: 17px;
+  }
+  .library-heading [role="status"] {
+    margin-left: 6px;
+    font-size: 12px;
+  }
+  .library-tools .MuiButton-root {
+    padding-inline: 8px;
+  }
+  .library-tools .MuiButton-startIcon {
+    margin-right: 4px;
+  }
+  .library-tools .MuiButton-text .MuiButton-startIcon,
+  .library-filters .MuiInputBase-root > svg:first-child {
+    display: none;
+  }
+  .library-page .asset-primary-actions .MuiButton-root,
+  .library-page .asset-header-row .MuiIconButton-root {
+    min-height: 40px;
+  }
+  .library-page .asset-header-row .MuiIconButton-root {
+    min-width: 40px;
+    margin: -8px -8px -8px 0;
+  }
+  .quick-create-card .option-grid,
+  .quick-create-card .choice-cards.two-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .quick-create-card .composer-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .quick-create-card .composer-footer > .MuiButton-root {
+    font-size: 13px;
+    min-height: 40px;
+  }
+  .quick-create-card .choice-card {
+    padding: 10px;
+  }
+  .quick-create-card .resolved-source .MuiFormControl-root {
+    order: 1;
+    width: 100%;
+  }
+}
+@container (max-width: 350px) {
+  .library-tools .MuiButton-startIcon,
+  .library-page .asset-primary-actions .MuiButton-startIcon {
+    display: none;
+  }
+  .library-filters .MuiInputBase-root {
+    font-size: 13px;
+    padding-left: 10px;
+  }
+}
+.jobs-panel {
+  container-type: inline-size;
+}
+.MuiDialogContent-root .jobs-panel {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+@container (max-width: 600px) {
+  .jobs-panel .section-heading,
+  .jobs-panel .job-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .jobs-panel .job-info {
+    flex-basis: calc(100% - 50px);
+  }
+  .jobs-panel .job-info .MuiTypography-subtitle2 {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .jobs-panel .job-info .MuiTypography-caption,
+  .jobs-panel .section-heading .MuiTypography-body2,
+  .jobs-panel .MuiChip-root {
+    font-size: 12px;
+  }
+  .jobs-panel .job-row .MuiButton-root {
+    min-height: 38px;
+    padding-inline: 8px;
+  }
+}

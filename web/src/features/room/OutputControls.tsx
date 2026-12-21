@@ -34,6 +34,7 @@ export default function OutputControls({ asset, clock }: { asset?: Asset; clock:
   }, []);
 
   useEffect(() => {
+    if (!tickets.length) return;
     let active = true;
     let inFlight = false;
     const send = async () => {
@@ -55,10 +56,8 @@ export default function OutputControls({ asset, clock }: { asset?: Asset; clock:
         inFlight = false;
       }
     };
-    if (tickets.length) void send();
-    const timer = setInterval(() => {
-      if (tickets.length) void send();
-    }, 1000);
+    void send();
+    const timer = setInterval(send, 1000);
     return () => {
       active = false;
       clearInterval(timer);
@@ -84,17 +83,17 @@ export default function OutputControls({ asset, clock }: { asset?: Asset; clock:
   };
 
   return (
-    <details className="output-controls">
-      <summary>投影、第二屏与直播输出</summary>
+    <section>
       <Typography variant="body2" color="text.secondary" sx={{ my: 1 }}>
-        保持本页播放，新窗口跟随歌曲与歌词。OBS 浏览器源建议设置 1920 × 1080。
+        {asset ? "舞台窗口会跟随本机的歌曲、进度和歌词。" : "开始演唱后即可创建输出。"}
+        OBS 透明歌词源建议设置为 1920 × 1080。
       </Typography>
       <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", mb: 1 }}>
         <Button disabled={!asset || busy || tickets.some((item) => !item.overlay)} onClick={() => void create(false)}>
-          创建并打开舞台画面
+          打开第二屏
         </Button>
         <Button disabled={!asset || busy || tickets.some((item) => item.overlay)} onClick={() => void create(true)}>
-          创建透明歌词源
+          创建 OBS 透明歌词源
         </Button>
       </Stack>
       {tickets.map((ticket) => (
@@ -105,7 +104,7 @@ export default function OutputControls({ asset, clock }: { asset?: Asset; clock:
             value={ticket.url}
             slotProps={{ input: { readOnly: true } }}
           />
-          <Stack direction="row" spacing={1}>
+          <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
             <Button component="a" href={ticket.url} target="_blank" rel="noreferrer">
               打开画面
             </Button>
@@ -142,6 +141,6 @@ export default function OutputControls({ asset, clock }: { asset?: Asset; clock:
         </Typography>
       )}
       {error && <Alert severity="warning">{error}</Alert>}
-    </details>
+    </section>
   );
 }

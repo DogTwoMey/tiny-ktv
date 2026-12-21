@@ -1,0 +1,133 @@
+.stage-page > .section-heading {
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 18px;
+}
+
+.room-stage,
+.stage-grid > .queue-panel {
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.room-now {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  align-items: center;
+}
+
+.room-track,
+.room-transport {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.room-track {
+  min-width: 0;
+}
+
+.room-track .MuiChip-root {
+  flex-shrink: 0;
+}
+
+.room-transport {
+  grid-row: 1 / 3;
+  grid-column: 2;
+  flex-wrap: wrap;
+}
+
+.room-idle {
+  overflow-wrap: anywhere;
+  padding: 40px 20px;
+}
+
+.room-idle .MuiButton-root {
+  max-width: 100%;
+}
+
+.stage-page .queue-panel {
+  padding: 12px 14px;
+}
+
+.queue-panel .queue-song {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.queue-panel .queue-row-actions {
+  gap: 2px;
+}
+
+.queue-panel .queue-row-actions .MuiIconButton-root {
+  min-width: 34px;
+  min-height: 34px;
+}
+
+.queue-panel :is(.queue-row-queued, .queue-row-history):last-child {
+  border-bottom: 0;
+}
+
+.room-connections .MuiTab-root {
+  min-width: 0;
+  padding-inline: 4px;
+}
+
+.room-connections .MuiDialogContent-root,
+.cast-pairing {
+  overflow-wrap: anywhere;
+}
+
+.cast-pairing {
+  border-radius: 12px;
+  background: var(--panel-soft);
+  padding: 14px;
+}
+
+.cast-pairing .cast-devices {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+}
+
+@container (max-width: 540px) {
+  .room-now {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .room-transport {
+    grid-area: auto;
+  }
+}
+
+@container (max-width: 300px) {
+  .queue-panel .queue-drag-handle {
+    display: none;
+  }
+
+  .queue-panel .queue-row-pending .queue-song {
+    flex-basis: 100%;
+  }
+}
+
+@media (max-width: 600px) {
+  .room-connections .MuiDialog-paper {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+    border-radius: 0;
+  }
+
+  .room-connections .MuiDialogContent-root {
+    padding: 16px;
+  }
+
+  .stage-page > .section-heading .MuiButton-root {
+    padding-inline: 10px;
+  }
+
+  .room-stage .player-controls > .MuiStack-root:last-child > .MuiStack-root {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+}

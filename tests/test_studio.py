@@ -20,6 +20,68 @@ def sample_project():
                                 {"text": "风", "start": 2.4, "end": 3}]}]}
 
 
+def test_delete_selected_exports_checks_the_whole_selection_and_retains_sources(workspace):
+    client, studio, identifier, path = workspace
+    endpoint = f"/api/assets/{identifier}/exports/delete"
+    files = [studio.output / name for name in ("song.mp4", "song.wav", "backup.zip", "raw.mp4")]
+    for file in files:
+        file.write_bytes(b"media")
+    video, audio, bundle = [studio.register(file, source_asset_id=identifier)["id"] for file in files[:3]]
+    original = studio.register(files[-1], project_id=identifier)
+    external = studio.register(path.parent / "source.mp4", source_asset_id=identifier)
+    for invalid in (identifier, original["id"], external["id"]):
+        assert client.post(endpoint, json=[video, invalid]).status_code == 400
+        assert files[0].is_file()
+    assert client.post(endpoint, json=[video, "missing"]).status_code == 404
+    assert client.post(endpoint, json=[video, audio]).json() == {"failed": []}
+    assert [file.exists() for file in files] == [False, False, True, True]
+    assert {item["id"] for item in studio.state()["library"]} == {identifier, bundle, original["id"], external["id"]}
+    assert client.post(endpoint, json=[bundle]).json() == {"failed": []}
+    assert not files[2].exists() and path.exists() and (path.parent / "source.mp4").exists()
+
+
+def test_delete_exports_skips_locked_files_and_blocks_active_queue(workspace, monkeypatch):
+    client, studio, identifier, _ = workspace
+    endpoint = f"/api/assets/{identifier}/exports/delete"
+    video = studio.output / "playing.mp4"
+    audio = studio.output / "locked.wav"
+    video.write_bytes(b"playing")
+    audio.write_bytes(b"locked")
+    ids = [studio.register(file, source_asset_id=identifier)["id"] for file in (video, audio)]
+    unlink = Path.unlink
+
+    def remove(file, **options):
+        if file == audio:
+            raise PermissionError
+        return unlink(file, **options)
+
+    monkeypatch.setattr(Path, "unlink", remove)
+    assert client.post(endpoint, json=[ids[1]]).json() == {"failed": [ids[1]]}
+    assert studio.get("asset", ids[1])["path"] == str(audio)
+    queue = client.get("/api/party/queue").json()
+    added = client.post("/api/party/queue", json={
+        "revision": queue["revision"], "request_id": "add-video", "operation": "add", "entry": {"asset_id": ids[0]},
+    })
+    assert added.status_code == 200
+    assert client.post(endpoint, json=ids).status_code == 409
+    assert video.is_file() and audio.is_file()
+
+
+def test_cast_production_returns_versioned_tracks_and_rejects_stale_mix(workspace):
+    client, studio, identifier, path = workspace
+    response = client.get(f"/api/assets/{identifier}/production")
+    assert response.status_code == 200
+    info = response.json()
+    assert info["revision"] == studio.project(identifier)["revision"]
+    assert info["cue_count"] == 1
+    assert [s["id"] for s in info["stems"] if s["available"]] == ["processed"]
+    before = path.read_bytes()
+    result = client.post(f"/api/assets/{identifier}/produce", json={
+        "format": "video", "mix": {"key": 1, "tempo": .9, "gains": {"processed": 0}}, "revision": "old",
+    })
+    assert result.status_code == 409 and path.read_bytes() == before
+
+
 def test_output_workspace_and_lease_follow_project_id(workspace):
     client, studio, identifier, path = workspace
     output = path.parent / "output.mp4"
@@ -215,6 +277,8 @@ def test_imported_lyrics_reject_invalid_timing_and_readiness_counts(workspace):
     project["cues"][0].update(reviewed=False, alignment={"estimated": True, "uncertain": True, "probability": 0})
     save_project(path, project)
     asset = next(item for item in client.get("/api/state").json()["library"] if item["id"] == identifier)
+    assert asset["edited_at"] == path.stat().st_mtime
+    assert asset["created_at"] == studio.get("asset", identifier)["created_at"]
     assert asset["todo"] == {"import": 0, "align": 1, "lyrics-review": 1, "harmony-review": 0}
 
 
@@ -623,6 +687,25 @@ def test_editing_word_intervals_requires_review(workspace):
     assert response.status_code == 200
     assert response.json()["cues"][0]["words"][0]["end"] == 1.3
     assert response.json()["cues"][0]["reviewed"] is False
+
+
+def test_single_singer_reset_preserves_review_and_word_times(workspace):
+    client, _, identifier, path = workspace
+    project = load_project(path)
+    original = copy.deepcopy(project["cues"])
+    project.update(singer_mode="gender", singers={"male-1": {"display_name": "男声"}}, singer_analysis={"assigned": 1})
+    project["cues"][0].update(role="male", singer_id="male-1", role_source="auto")
+    save_project(path, project)
+    endpoint = f"/api/assets/{identifier}"
+    revision = client.get(endpoint + "/project").json()["revision"]
+    response = client.put(endpoint + "/edits", json={
+        "revision": revision, "singer_mode": "off", "singers": {}, "cues": original,
+    })
+    assert response.status_code == 200
+    saved = load_project(path)
+    assert saved["cues"] == original
+    assert saved["singer_mode"] == "off" and not saved["singers"]
+    assert "singer_analysis" not in saved
 
 
 def test_role_only_edit_keeps_acoustic_words_and_requires_review(workspace):

@@ -14,8 +14,6 @@ import {
   AutoAwesomeRounded,
   CheckCircleOutlineRounded,
   CloudUploadOutlined,
-  ExpandLessRounded,
-  ExpandMoreRounded,
   LinkRounded,
   MusicNoteRounded,
   TuneRounded,
@@ -23,6 +21,7 @@ import {
 import { post, uploadBinary } from "../../api";
 import type { OperationRequest, Preflight } from "../../capabilities";
 import { normalizeLyricSongTitle } from "../../lyricSearch";
+import { rememberLyricsSource } from "../../preferences";
 import {
   LANGUAGE_OPTIONS,
   hasAvailableSource,
@@ -40,7 +39,6 @@ interface Props {
   onJob: (job: Job) => void;
   preflight: Preflight;
   onOpenSettings: () => void;
-  defaultExpanded?: boolean;
 }
 
 export default function QuickCreateCard({
@@ -49,13 +47,11 @@ export default function QuickCreateCard({
   onJob,
   preflight,
   onOpenSettings,
-  defaultExpanded = true,
 }: Props) {
-  const [expanded, setExpanded] = useState(defaultExpanded);
   const [text, setText] = useState("");
   const [resolved, setResolved] = useState<Resolved>();
   const [page, setPage] = useState(1);
-  const [upload, setUpload] = useState<{ id: string; title: string }>();
+  const [upload, setUpload] = useState<{ id: string; title: string; audioOnly: boolean }>();
   const [options, setOptions] = useState(() => creationDefaults(settings, capabilities));
   const touched = useRef(new Set<keyof typeof options>());
   const [lyricsText, setLyricsText] = useState("");
@@ -74,16 +70,17 @@ export default function QuickCreateCard({
   const sourceNames = availableProviders.map((item) => item.name).join("、");
 
   useEffect(() => {
-    setExpanded(defaultExpanded);
-  }, [defaultExpanded]);
-
-  useEffect(() => {
     setOptions((prev) => mergeCreationDefaults(prev, creationDefaults(settings, capabilities), touched.current));
-  }, [settings, capabilities.online_lyrics, capabilities.ai?.separation, capabilities.ai?.transcription]);
+  }, [settings, capabilities.online_lyrics, capabilities.ai?.separation, capabilities.ai?.transcription, capabilities.ai?.vision]);
 
   const choose = <K extends keyof typeof options>(key: K, value: (typeof options)[K]) => {
     touched.current.add(key);
     setOptions((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const chooseLyrics = (source: Settings["lyrics_source"]) => {
+    rememberLyricsSource(source);
+    choose("lyrics", source);
   };
 
   const resolveLink = async (input: string) => {
@@ -118,16 +115,20 @@ export default function QuickCreateCard({
 
   const handleUploadMedia = async (selected: File) => {
     resolveSeq.current++;
+    if (selected.size > 8 * 1024 ** 3) {
+      setError("单个音视频文件最大 8 GB，请选择更小的文件。");
+      return;
+    }
     setBusy("upload");
     setError("");
     try {
       const result = await uploadBinary(selected, selected.name);
-      setUpload(result);
+      setUpload({ ...result, audioOnly: /\.(wav|flac|mp3|m4a|ogg|opus|aac)$/i.test(selected.name) });
+      setPage(1);
       setResolved(undefined);
       setText("");
       setLyricsSong(normalizeLyricSongTitle(result.title));
       setLyricsArtist("");
-      setExpanded(true);
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
@@ -136,7 +137,7 @@ export default function QuickCreateCard({
   };
 
   const handleCreate = async () => {
-    if (!resolved && !upload) return;
+    if (!canSubmit) return;
     setBusy("create");
     setError("");
     try {
@@ -151,7 +152,7 @@ export default function QuickCreateCard({
       if (lyrics === "transcribe") {
         requirements.push({ id: "transcribe", model_id: model });
       }
-      if (singerMode === "voices" && lyrics !== "none") {
+      if (singerMode === "voices" && canSplitSingers) {
         requirements.push({ id: "singers", model_id: "3dspeaker-timbre" });
       }
       if (!(await preflight(requirements, { label: "开始制作歌曲" }))) return;
@@ -187,12 +188,15 @@ export default function QuickCreateCard({
   };
 
   const hasSource = Boolean(resolved || upload);
+  const canSplitSingers = options.lyrics !== "none" && (options.mode !== "none" || options.lyrics === "transcribe");
+  const ocrBlocked = upload?.audioOnly ? "当前素材是音频，请选择其他歌词来源。"
+    : capabilities.ai?.vision === false ? "需要安装画面识别组件，请选择其他歌词来源。" : "";
   const canSubmit =
     !busy &&
     hasSource &&
-    (options.lyrics !== "online" || (Boolean(lyricsSong.trim()) && capabilities.online_lyrics !== false)) &&
-    (options.lyrics !== "import" || Boolean(lyricsText.trim())) &&
-    (options.lyrics !== "video" || capabilities.ai?.vision !== false);
+    (options.lyrics !== "online" || (Boolean(lyricsSong.trim()) && lyricsSong.trim().length <= 200 && lyricsArtist.trim().length <= 100)) &&
+    (options.lyrics !== "import" || (Boolean(lyricsText.trim()) && lyricsText.length <= 10000)) &&
+    (options.lyrics !== "video" || !ocrBlocked);
 
   const providerHint = availableProviders.length === 1 ? availableProviders[0].placeholder : undefined;
   const linkPlaceholder = remoteReady
@@ -207,35 +211,25 @@ export default function QuickCreateCard({
 
   return (
     <section className="panel quick-create-card">
-      <div className="section-heading" style={{ marginBottom: expanded || hasSource ? 20 : 0 }}>
+      <div className="section-heading">
         <div className="heading-icon">
           <span className="icon-tile">
             <AutoAwesomeRounded />
           </span>
           <div>
-            <Typography variant="h6">添加新歌曲</Typography>
-            <Typography variant="body2" color="text.secondary">
-              {remoteReady
-                ? "上传本地音视频，或粘贴视频链接。"
-                : "选择本地音频或视频文件即可一键分离伴奏、自动打轴歌词并生成欢唱工程。"}
-              {sourceNames && <span style={{ display: "inline-block" }}>在线来源：{sourceNames}</span>}
-            </Typography>
+            <Typography variant="h6" component="h2">添加新歌曲</Typography>
+            {!hasSource && (
+              <Typography variant="body2" color="text.secondary">
+                {remoteReady ? "上传本地音视频，或粘贴视频链接。" : "选择本地音频或视频文件，制作欢唱工程。"}
+                {sourceNames && <span style={{ display: "inline-block" }}>在线来源：{sourceNames}</span>}
+              </Typography>
+            )}
           </div>
         </div>
-        {!defaultExpanded && !hasSource && (
-          <Button
-            size="small"
-            sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
-            endIcon={expanded ? <ExpandLessRounded /> : <ExpandMoreRounded />}
-            onClick={() => setExpanded((v) => !v)}
-          >
-            {expanded ? "收起" : "添加歌曲"}
-          </Button>
-        )}
       </div>
 
-      <Collapse in={expanded || hasSource}>
-        <div className="create-source-row">
+      <fieldset disabled={Boolean(busy) && busy !== "resolve"}>
+        <div className="create-source-row" hidden={hasSource}>
           {(remoteReady || providers.length > 0) && (
             <div className="source-input">
               <LinkRounded />
@@ -253,7 +247,7 @@ export default function QuickCreateCard({
                   setResolved(undefined);
                 }}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && !busy && !resolved && text.trim() && remoteReady) {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy && !resolved && text.trim() && remoteReady) {
                     void resolveLink(text);
                   }
                 }}
@@ -271,6 +265,7 @@ export default function QuickCreateCard({
           )}
 
           <Button
+            data-guide="add"
             variant={remoteReady ? "outlined" : "contained"}
             startIcon={<CloudUploadOutlined />}
             disabled={Boolean(busy)}
@@ -283,7 +278,7 @@ export default function QuickCreateCard({
             ref={mediaInput}
             type="file"
             hidden
-            accept="video/*,audio/*,.mkv,.flac,.wav,.mp3,.m4a,.ogg,.opus"
+            accept=".mp4,.mkv,.mov,.webm,.avi,.flv,.m4v,.m4s,.wav,.flac,.mp3,.m4a,.ogg,.opus,.aac"
             onChange={(event) => {
               const selected = event.target.files?.[0];
               event.target.value = "";
@@ -301,13 +296,14 @@ export default function QuickCreateCard({
         {!hasSource && (
           <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 1.5, flexWrap: "wrap" }}>
             <Typography variant="caption" color="text.secondary">
-              支持 MP4 / MKV / WAV / FLAC / MP3。想快速试用工作台？
+              支持 MP4、MKV、WAV、FLAC、MP3 等，单个文件最大 8 GB。
             </Typography>
             <Button
               size="small"
               startIcon={<MusicNoteRounded />}
               disabled={Boolean(busy)}
               onClick={async () => {
+                resolveSeq.current++;
                 setBusy("example");
                 setError("");
                 try {
@@ -326,12 +322,12 @@ export default function QuickCreateCard({
 
         {hasSource && (
           <div className="create-configure-area">
-            <div className="resolved-source">
+            <div className="resolved-source" data-guide="add">
               <span className="source-check">
                 <CheckCircleOutlineRounded />
               </span>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <Typography variant="subtitle1" noWrap>
+                <Typography variant="subtitle1" role="status" sx={{ overflowWrap: "anywhere" }}>
                   {upload?.title || resolved?.title}
                 </Typography>
                 <Typography variant="caption" color="text.secondary">
@@ -361,6 +357,7 @@ export default function QuickCreateCard({
                   setResolved(undefined);
                   setUpload(undefined);
                   setText("");
+                  setError("");
                 }}
               >
                 重选素材
@@ -376,6 +373,7 @@ export default function QuickCreateCard({
                   <button
                     type="button"
                     className={`choice-card ${options.mode === "all" ? "active" : ""}`}
+                    aria-pressed={options.mode === "all"}
                     onClick={() => choose("mode", "all")}
                   >
                     <strong>提取伴奏 + 人声分轨</strong>
@@ -384,10 +382,11 @@ export default function QuickCreateCard({
                   <button
                     type="button"
                     className={`choice-card ${options.mode === "none" ? "active" : ""}`}
+                    aria-pressed={options.mode === "none"}
                     onClick={() => choose("mode", "none")}
                   >
-                    <strong>仅保留原视频音频</strong>
-                    <span>秒级创建工程，适合自带伴奏的视频或稍后再分离</span>
+                    <strong>保留原声</strong>
+                    <span>适合自带伴奏的素材，选择 AI 听写时仍需分离人声</span>
                   </button>
                 </div>
               </div>
@@ -400,7 +399,8 @@ export default function QuickCreateCard({
                   <button
                     type="button"
                     className={`choice-card ${options.lyrics === "transcribe" ? "active" : ""}`}
-                    onClick={() => choose("lyrics", "transcribe")}
+                    aria-pressed={options.lyrics === "transcribe"}
+                    onClick={() => chooseLyrics("transcribe")}
                   >
                     <strong>AI 自动听写打轴</strong>
                     <span>本地 Whisper 自动识别歌词并生成逐字时间</span>
@@ -408,37 +408,39 @@ export default function QuickCreateCard({
                   <button
                     type="button"
                     className={`choice-card ${options.lyrics === "import" ? "active" : ""}`}
-                    onClick={() => choose("lyrics", "import")}
+                    aria-pressed={options.lyrics === "import"}
+                    onClick={() => chooseLyrics("import")}
                   >
                     <strong>导入 LRC / TXT</strong>
-                    <span>粘贴现成歌词或上传字幕文件，精准无错字</span>
+                    <span>保留 LRC 时间轴，纯文本可在工作台对齐</span>
                   </button>
                   <button
                     type="button"
                     className={`choice-card ${options.lyrics === "online" ? "active" : ""}`}
-                    onClick={() => choose("lyrics", "online")}
+                    aria-pressed={options.lyrics === "online"}
+                    onClick={() => chooseLyrics("online")}
                   >
-                    <strong>
-                      联网搜索歌词
-                      {capabilities.online_lyrics === false && <Chip size="small" label="需配 API" sx={{ ml: 0.5 }} />}
-                    </strong>
-                    <span>通过公开歌词库或联网大模型检索原版歌词</span>
+                    <strong>联网搜索歌词</strong>
+                    <span>按歌名和歌手搜索，优先查询公开歌词库</span>
                   </button>
                   <button
                     type="button"
                     className={`choice-card ${options.lyrics === "video" ? "active" : ""}`}
-                    onClick={() => choose("lyrics", "video")}
+                    aria-pressed={options.lyrics === "video"}
+                    disabled={Boolean(ocrBlocked)}
+                    onClick={() => chooseLyrics("video")}
                   >
                     <strong>
                       识别画面歌词
-                      {capabilities.ai?.vision === false && <Chip size="small" label="需组件" sx={{ ml: 0.5 }} />}
+                      {ocrBlocked && <Chip size="small" label={upload?.audioOnly ? "需视频" : "需组件"} sx={{ ml: 0.5 }} />}
                     </strong>
                     <span>读取视频自带的歌词字幕（OCR），按显示时间打轴</span>
                   </button>
                   <button
                     type="button"
                     className={`choice-card ${options.lyrics === "none" ? "active" : ""}`}
-                    onClick={() => choose("lyrics", "none")}
+                    aria-pressed={options.lyrics === "none"}
+                    onClick={() => chooseLyrics("none")}
                   >
                     <strong>暂不加歌词</strong>
                     <span>原视频已有内嵌字幕且无需逐句编辑，或进工作台后再补</span>
@@ -447,11 +449,13 @@ export default function QuickCreateCard({
               </div>
             </div>
 
+            {options.lyrics === "video" && ocrBlocked && <Alert severity="warning" sx={{ mt: 2 }}>{ocrBlocked}</Alert>}
+
             {options.lyrics === "import" && (
               <Stack spacing={1} sx={{ mt: 2 }}>
-                <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center" }}>
+                <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
                   <Typography variant="caption" color="text.secondary">
-                    粘贴 LRC（自动保留时间轴）或纯文本歌词（创建后可一键对齐）：
+                    粘贴 LRC 或每行一句的纯文本歌词
                   </Typography>
                   <Button size="small" sx={{ whiteSpace: "nowrap", flexShrink: 0 }} onClick={() => lyricInput.current?.click()}>
                     从文件读取 (.lrc / .txt)
@@ -464,7 +468,9 @@ export default function QuickCreateCard({
                   placeholder="[00:12.50] 粘贴 LRC 或纯文本歌词…"
                   value={lyricsText}
                   onChange={(event) => setLyricsText(event.target.value)}
-                  slotProps={{ htmlInput: { maxLength: 10000 } }}
+                  slotProps={{ htmlInput: { "aria-label": "歌词文本" } }}
+                  error={lyricsText.length > 10000}
+                  helperText={`${lyricsText.length} / 10000 字${lyricsText.length > 10000 ? "，请缩短后再制作" : ""}`}
                 />
                 <input
                   ref={lyricInput}
@@ -475,50 +481,50 @@ export default function QuickCreateCard({
                     const selected = event.target.files?.[0];
                     event.target.value = "";
                     if (!selected) return;
-                    void (async () => {
-                      if (selected.size > 128000) {
-                        setError("歌词文件过大，请控制在 128 KB 以内");
-                        return;
-                      }
-                      const content = (await selected.text()).replace(/^\uFEFF/, "");
-                      setLyricsText(content.slice(0, 10000));
-                    })();
+                    if (selected.size > 128000) {
+                      setError("歌词文件过大，请控制在 128 KB 以内");
+                      return;
+                    }
+                    setBusy("lyrics");
+                    setError("");
+                    void selected.text()
+                      .then(content => setLyricsText(content.replace(/^\uFEFF/, "")))
+                      .catch(() => setError("无法读取歌词文件，请重新选择或粘贴歌词。"))
+                      .finally(() => setBusy(""));
                   }}
                 />
               </Stack>
             )}
 
             {options.lyrics === "online" && (
-              <div style={{ marginTop: 16 }}>
-                {capabilities.online_lyrics === false ? (
-                  <Alert
-                    severity="warning"
-                    action={
-                      <Button color="inherit" size="small" onClick={onOpenSettings}>
-                        前往设置配置
-                      </Button>
-                    }
-                  >
-                    尚未配置在线歌词检索服务的 API Key。你可以先切换为「AI 自动听写打轴」或「导入 LRC / TXT」，或前往设置填写密钥。
+              <Stack spacing={1.5} sx={{ mt: 2 }}>
+                <div className="option-grid">
+                  <TextField
+                    required
+                    size="small"
+                    label="搜索歌名"
+                    value={lyricsSong}
+                    onChange={event => setLyricsSong(event.target.value)}
+                    error={!lyricsSong.trim() || lyricsSong.trim().length > 200}
+                    helperText={!lyricsSong.trim() ? "请填写歌名" : lyricsSong.trim().length > 200 ? "歌名最多 200 字" : "请核对搜索歌名"}
+                  />
+                  <TextField
+                    size="small"
+                    label="原唱 / 歌手（可选）"
+                    value={lyricsArtist}
+                    onChange={event => setLyricsArtist(event.target.value)}
+                    error={lyricsArtist.trim().length > 100}
+                    helperText={lyricsArtist.trim().length > 100 ? "歌手名最多 100 字" : undefined}
+                  />
+                </div>
+                {capabilities.online_lyrics === false && (
+                  <Alert severity="info" action={
+                    <Button color="inherit" size="small" onClick={onOpenSettings}>配置更多来源</Button>
+                  }>
+                    将搜索公开歌词库。若未找到歌词，可在工作台补充。
                   </Alert>
-                ) : (
-                  <div className="option-grid">
-                    <TextField
-                      size="small"
-                      label="搜索歌名"
-                      value={lyricsSong}
-                      onChange={(event) => setLyricsSong(event.target.value)}
-                      helperText="已根据标题自动预填，可修改为准确歌名"
-                    />
-                    <TextField
-                      size="small"
-                      label="原唱 / 歌手（可选）"
-                      value={lyricsArtist}
-                      onChange={(event) => setLyricsArtist(event.target.value)}
-                    />
-                  </div>
                 )}
-              </div>
+              </Stack>
             )}
 
             <Collapse in={advanced}>
@@ -551,6 +557,7 @@ export default function QuickCreateCard({
                 )}
                 <TextField
                   select
+                  disabled={!canSplitSingers}
                   size="small"
                   label="男女对唱角色拆分"
                   value={options.singerMode}
@@ -567,6 +574,7 @@ export default function QuickCreateCard({
               <Button
                 size="small"
                 color="inherit"
+                aria-expanded={advanced}
                 startIcon={<TuneRounded />}
                 onClick={() => setAdvanced((v) => !v)}
               >
@@ -590,7 +598,7 @@ export default function QuickCreateCard({
             {error}
           </Alert>
         )}
-      </Collapse>
+      </fieldset>
     </section>
   );
 }

@@ -10,6 +10,7 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
+  Snackbar,
   Stack,
   TextField,
   ThemeProvider,
@@ -22,6 +23,7 @@ import {
   GraphicEqRounded,
   LibraryMusicRounded,
   MicRounded,
+  SchoolOutlined,
   SettingsOutlined,
   TuneRounded,
 } from "@mui/icons-material";
@@ -35,28 +37,30 @@ import {
   type OperationRequest,
   type Preflight,
 } from "./capabilities";
+import GettingStarted, { shouldStartGuide, rememberGuide } from "./features/library/GettingStarted";
 import LibraryView, { JobListPanel } from "./features/library/LibraryView";
 import PartyRoom from "./features/room/PartyRoom";
 import RuntimePanel from "./features/settings/RuntimePanel";
 import { jobDestination, jobTitle, processingJobs, projectAsset } from "./jobs";
 import { newRequestId, type SingingQueue } from "./party";
+import { rememberLibraryView, restoreLibraryView } from "./preferences";
 import { defaults, type Asset, type Job, type StudioPage, type StudioState, type StudioTab, type WorkspaceTask } from "./types";
 import {
-  libraryView,
   parseRoute,
   readLocal,
-  readSession,
   rememberSong,
   songContext,
   writeLocal,
-  writeSession,
   type EditActions,
-  type LibraryFilterState,
   type WorkspaceRoute,
 } from "./workspace";
 
 const SongStudio = lazy(() => import("./features/studio/SongStudio"));
 const SettingsView = lazy(() => import("./features/settings/SettingsView"));
+
+const LyricsSettingsDialog = lazy(async () => ({
+  default: (await import("./features/settings/SettingsView")).LyricsSettingsDialog,
+}));
 
 const EMPTY_STATE: StudioState = {
   jobs: [],
@@ -74,12 +78,14 @@ export default function App() {
   const [completion, setCompletion] = useState<Job>();
   const [failure, setFailure] = useState<Job>();
   const [currentRoute, setCurrentRoute] = useState<WorkspaceRoute>({ page: "library" });
-  const [libraryState, setLibraryState] = useState(() => libraryView(readSession("biliktv-library-view")));
+  const [libraryState, setLibraryState] = useState(restoreLibraryView);
   const [dirty, setDirty] = useState(false);
   const [pendingNav, setPendingNav] = useState<(() => void) | undefined>(undefined);
   const [navSaving, setNavSaving] = useState(false);
   const [navError, setNavError] = useState("");
   const [jobsOpen, setJobsOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [lyricsSettingsOpen, setLyricsSettingsOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
   const [currentStageSongId, setCurrentStageSongId] = useState("");
@@ -98,7 +104,7 @@ export default function App() {
   const prepResolveRef = useRef<((ok: boolean) => void) | undefined>(undefined);
   const initialisedRef = useRef(false);
   const seenJobsRef = useRef<Map<string, string> | undefined>(undefined);
-  const pendingWorkspaceRef = useRef<{ jobId: string; sourceId: string; tab: StudioTab } | undefined>(undefined);
+  const pendingWorkspaceRef = useRef<{ jobId: string; sourceId: string; tab: StudioTab; task?: WorkspaceTask } | undefined>(undefined);
   const openingWorkspaceRef = useRef(false);
   const queueAddLocks = useRef(new Set<string>());
 
@@ -108,6 +114,7 @@ export default function App() {
   }, []);
 
   // #region Theme
+  const compact = useMediaQuery("(max-width:680px)");
   const systemDark = useMediaQuery("(prefers-color-scheme: dark)");
   const dark = state.settings.theme === "system" ? systemDark : state.settings.theme === "dark";
   const theme = useMemo(
@@ -115,8 +122,8 @@ export default function App() {
       createTheme({
         palette: {
           mode: dark ? "dark" : "light",
-          primary: { main: dark ? "#8fa6af" : "#3b7794" },
-          secondary: { main: dark ? "#8da39a" : "#527d71" },
+          primary: { main: dark ? "#8acbc4" : "#146e6b" },
+          secondary: { main: dark ? "#a4bdde" : "#42648e" },
           success: { main: dark ? "#799588" : "#4e7b67" },
           warning: { main: dark ? "#a59271" : "#8f7650" },
           error: { main: dark ? "#b3827b" : "#a9534d" },
@@ -126,7 +133,7 @@ export default function App() {
           },
           text: {
             primary: dark ? "#e2eaed" : "#20333c",
-            secondary: dark ? "#8e9fa5" : "#6c818b",
+            secondary: dark ? "#afc0c4" : "#536b77",
           },
           divider: dark ? "#2d3b40" : "#dce7ec",
         },
@@ -305,7 +312,10 @@ export default function App() {
         target = { page: "library" };
       }
       cancelPreparation();
+      setGuideOpen(false);
+      pendingWorkspaceRef.current = undefined;
       setCompletion(undefined);
+      if (target.page !== "library") window.scrollTo(0, 0);
       if (target.page !== "stage") setAutoPlayEntry("");
       setDirty(false);
       editActionsRef.current = undefined;
@@ -351,8 +361,20 @@ export default function App() {
       tab: params.get("tab") || undefined,
       task: params.get("task") || undefined,
     });
-    applyRoute(requested || { page: "library" }, true);
-  }, [ready, applyRoute]);
+    const initial = requested || { page: "library" };
+    applyRoute(initial, true);
+    setGuideOpen(shouldStartGuide(initial.page, state.capabilities.packaged || import.meta.env.MODE === "release"));
+  }, [ready, applyRoute, state.capabilities.packaged]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", beforeUnload);
+    return () => window.removeEventListener("beforeunload", beforeUnload);
+  }, [dirty]);
 
   useEffect(() => {
     const onPopState = (event: PopStateEvent) => {
@@ -363,7 +385,7 @@ export default function App() {
         history.pushState(
           { workspace: curr },
           "",
-          `#${new URLSearchParams({ page: curr.page, ...(curr.assetId ? { song: curr.assetId } : {}), ...(curr.tab ? { tab: curr.tab } : {}) })}`,
+          `#${new URLSearchParams({ page: curr.page, ...(curr.assetId ? { song: curr.assetId } : {}), ...(curr.tab ? { tab: curr.tab } : {}), ...(curr.task ? { task: curr.task } : {}) })}`,
         );
         guardedNavigate(() => applyRoute(target, true));
       } else {
@@ -383,18 +405,23 @@ export default function App() {
       }
       if (openingWorkspaceRef.current) return;
       openingWorkspaceRef.current = true;
+      const origin = routeRef.current;
       void (async () => {
         try {
           const res = await post<{ asset?: Asset; job?: Job }>(`/assets/${asset.id}/workspace`);
+          if (routeRef.current !== origin) {
+            void refresh();
+            return;
+          }
           if (res.asset) {
             const nextLib = [res.asset, ...state.library.filter((item) => item.id !== res.asset!.id)];
             setState((prev) => ({ ...prev, library: nextLib }));
             rememberSong(res.asset.id, songContext(asset.id), true);
-            applyRoute({ page: "studio", assetId: res.asset.id, tab }, false, nextLib);
+            applyRoute({ page: "studio", assetId: res.asset.id, tab, task }, false, nextLib);
           } else if (res.job) {
-            pendingWorkspaceRef.current = { jobId: res.job.id, sourceId: asset.id, tab };
+            pendingWorkspaceRef.current = { jobId: res.job.id, sourceId: asset.id, tab, task };
             handleNewJob(res.job);
-            setNotice("正在为该媒体初始化可编辑工作台，稍候将自动打开…");
+            setNotice("正在准备工程，完成后会自动打开。");
           }
         } catch (cause) {
           setNotice((cause as Error).message);
@@ -413,7 +440,7 @@ export default function App() {
     pendingWorkspaceRef.current = undefined;
     if (job.status === "completed" && job.asset_id && !dirty) {
       rememberSong(job.asset_id, songContext(pending.sourceId), true);
-      applyRoute({ page: "studio", assetId: job.asset_id, tab: pending.tab });
+      applyRoute({ page: "studio", assetId: job.asset_id, tab: pending.tab, task: pending.task });
       setNotice("");
     }
   }, [state.jobs, state.library, dirty, applyRoute]);
@@ -451,8 +478,9 @@ export default function App() {
   const singNow = (asset: Asset) =>
     guardedNavigate(() => {
       void (async () => {
+        const origin = routeRef.current;
         const saved = await addQueue(asset);
-        if (!saved) return;
+        if (!saved || routeRef.current !== origin) return;
         const entry = saved.entries.at(-1);
         applyRoute({ page: "stage", assetId: asset.id });
         if (entry && !saved.entries.some((item) => ["current", "preparing"].includes(item.status))) {
@@ -511,8 +539,8 @@ export default function App() {
 
   const navItems: { id: StudioPage; label: string; short: string; icon: React.ReactNode }[] = [
     { id: "library", label: "我的曲库", short: "曲库", icon: <LibraryMusicRounded /> },
-    { id: "stage", label: "KTV 欢唱房", short: "欢唱房", icon: <MicRounded /> },
-    { id: "settings", label: "设置与模型", short: "设置", icon: <SettingsOutlined /> },
+    { id: "stage", label: "欢唱房", short: "欢唱房", icon: <MicRounded /> },
+    { id: "settings", label: "设置", short: "设置", icon: <SettingsOutlined /> },
   ];
 
   const isNavActive = (pageId: StudioPage) =>
@@ -547,12 +575,13 @@ export default function App() {
             </span>
           </a>
 
-          <div className="nav-label">主功能区</div>
           <nav aria-label="主导航">
             {navItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
+                data-guide={item.id}
+                aria-current={isNavActive(item.id) ? "page" : undefined}
                 className={`nav-item ${isNavActive(item.id) ? "active" : ""}`}
                 onClick={() => handleNavClick(item.id)}
               >
@@ -578,7 +607,7 @@ export default function App() {
                     我的曲库
                   </button>
                   <span>/</span>
-                  <strong>{studioAsset.title}</strong>
+                  <strong title={studioAsset.title}>{studioAsset.title}</strong>
                 </>
               ) : (
                 <>
@@ -595,22 +624,37 @@ export default function App() {
                   size="small"
                   variant="outlined"
                   icon={<TuneRounded />}
-                  label={`继续编辑：${lastStudioTarget.asset.title.slice(0, 16)}${lastStudioTarget.asset.title.length > 16 ? "…" : ""}`}
+                  className="resume-edit"
+                  title={lastStudioTarget.asset.title}
+                  label={compact ? "继续编辑" : `继续编辑：${lastStudioTarget.asset.title.slice(0, 16)}${lastStudioTarget.asset.title.length > 16 ? "…" : ""}`}
                   onClick={() => openStudio(lastStudioTarget.asset, lastStudioTarget.tab)}
                 />
               )}
-              {currentStageSongId && currentRoute.page !== "stage" && (
+              {!compact && currentStageSongId && currentRoute.page !== "stage" && (
                 <Chip
                   size="small"
                   color="secondary"
                   icon={<MicRounded />}
-                  label="返回正在演唱"
+                  label="返回欢唱房"
                   onClick={() => handleNavClick("stage")}
                 />
               )}
-              {(runningJobCount > 0 || state.jobs.length > 0) && (
+              {ready && currentRoute.page === "library" && (
                 <Chip
                   size="small"
+                  variant="outlined"
+                  color="primary"
+                  icon={<SchoolOutlined />}
+                  label="新手教程"
+                  aria-haspopup="dialog"
+                  onClick={() => setGuideOpen(true)}
+                />
+              )}
+              {ready && (
+                <Chip
+                  size="small"
+                  data-guide="jobs"
+                  className="jobs-shortcut"
                   icon={<EqualizerRounded />}
                   color={runningJobCount > 0 ? "primary" : "default"}
                   variant={runningJobCount > 0 ? "filled" : "outlined"}
@@ -625,11 +669,6 @@ export default function App() {
             {error && (
               <Alert severity="warning" sx={{ mb: 2 }} action={<Button onClick={() => void refresh()}>重试连接</Button>}>
                 {error}
-              </Alert>
-            )}
-            {notice && (
-              <Alert severity="info" sx={{ mb: 2 }} onClose={() => setNotice("")}>
-                {notice}
               </Alert>
             )}
             {failure && (
@@ -713,17 +752,20 @@ export default function App() {
                       jobs={state.jobs}
                       settings={state.settings}
                       capabilities={state.capabilities}
+                      queue={state.queue}
+                      onNotice={setNotice}
+                      onOpenRoom={() => handleNavClick("stage")}
                       view={libraryState}
-                      onView={(next: LibraryFilterState) => {
+                      onView={(next) => {
                         setLibraryState(next);
-                        writeSession("biliktv-library-view", next);
+                        rememberLibraryView(libraryState, next);
                       }}
                       onSing={singNow}
                       onOpenStudio={(asset, tab, task) => openStudio(asset, tab, task)}
                       onQueue={(asset) => void addQueue(asset)}
                       onJob={handleNewJob}
                       onOpenJob={openJob}
-                      onOpenSettings={() => handleNavClick("settings")}
+                      onOpenSettings={() => setLyricsSettingsOpen(true)}
                       preflight={preflight}
                       refresh={refresh}
                     />
@@ -732,6 +774,7 @@ export default function App() {
                   {currentRoute.page === "studio" && studioAsset && (
                     <SongStudio
                       key={studioAsset.id}
+                      onRefresh={refresh}
                       asset={studioAsset}
                       assets={state.library}
                       settings={state.settings}
@@ -739,9 +782,10 @@ export default function App() {
                       jobs={state.jobs}
                       tab={currentRoute.tab || "lyrics"}
                       initialTask={currentRoute.task}
+                      pauseAutoSave={Boolean(pendingNav)}
                       onTabChange={(nextTab) =>
                         guardedNavigate(() =>
-                          applyRoute({ page: "studio", assetId: studioAsset.id, tab: nextTab }),
+                          applyRoute({ page: "studio", assetId: studioAsset.id, tab: nextTab }, nextTab === currentRoute.tab),
                         )
                       }
                       onBack={() => handleNavClick("library")}
@@ -749,13 +793,16 @@ export default function App() {
                       onDirty={setDirty}
                       onActions={onActions}
                       onJob={handleNewJob}
-                      onOpenSettings={() => handleNavClick("settings")}
+                      onOpenSettings={() => setLyricsSettingsOpen(true)}
                       preflight={preflight}
                     />
                   )}
 
                   {currentRoute.page === "settings" && (
                     <SettingsView
+                      onOpenLyrics={() => setLyricsSettingsOpen(true)}
+                      onDirty={setDirty}
+                      onActions={onActions}
                       settings={state.settings}
                       capabilities={state.capabilities}
                       onSave={(saved) => setState((prev) => ({ ...prev, settings: saved }))}
@@ -764,6 +811,9 @@ export default function App() {
 
                   <div hidden={currentRoute.page !== "stage"}>
                     <PartyRoom
+                      jobs={state.jobs}
+                      onJob={handleNewJob}
+                      preflight={preflight}
                       assets={state.library}
                       queue={state.queue}
                       settings={state.settings}
@@ -776,6 +826,7 @@ export default function App() {
                       onOpenStudio={(asset) => openStudio(asset, "mix")}
                       goLibrary={() => handleNavClick("library")}
                       setCurrentId={setCurrentStageSongId}
+                      onRefresh={refresh}
                     />
                   </div>
                 </>
@@ -795,6 +846,8 @@ export default function App() {
             <button
               key={item.id}
               type="button"
+              data-guide={item.id}
+              aria-current={isNavActive(item.id) ? "page" : undefined}
               className={isNavActive(item.id) ? "active" : ""}
               onClick={() => handleNavClick(item.id)}
             >
@@ -805,6 +858,39 @@ export default function App() {
             </button>
           ))}
         </nav>
+
+        <Snackbar
+          key={notice}
+          open={!!notice}
+          autoHideDuration={5500}
+          onClose={(_, reason) => { if (reason !== "clickaway") setNotice(""); }}
+          anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+          sx={{ bottom: { xs: "calc(88px + env(safe-area-inset-bottom))", md: 24 } }}
+          message={notice}
+          action={<Button color="inherit" size="small" onClick={() => setNotice("")}>关闭</Button>}
+        />
+
+        {guideOpen && !authOpen && (
+          <GettingStarted
+            onClose={() => {
+              rememberGuide();
+              setGuideOpen(false);
+            }}
+          />
+        )}
+
+        {lyricsSettingsOpen && (
+          <Suspense fallback={<Dialog open><DialogContent>正在读取搜词设置…</DialogContent></Dialog>}>
+            <LyricsSettingsDialog
+              onClose={() => setLyricsSettingsOpen(false)}
+              onSaved={() => {
+                setLyricsSettingsOpen(false);
+                setNotice("搜词配置已保存");
+                void refresh();
+              }}
+            />
+          </Suspense>
+        )}
 
         {/* AI Model Preflight Dialog */}
         <Dialog open={Boolean(preparation)} onClose={cancelPreparation} fullWidth maxWidth="lg">
@@ -844,33 +930,40 @@ export default function App() {
 
         {/* Unsaved Changes Navigation Guard */}
         <Dialog open={Boolean(pendingNav)} onClose={() => !navSaving && setPendingNav(undefined)} maxWidth="xs" fullWidth>
-          <DialogTitle>尚未完成保存</DialogTitle>
+          <DialogTitle>{dirty ? "保存更改后离开？" : "更改已保存，继续离开？"}</DialogTitle>
           <DialogContent>
-            <Typography variant="body2" color="text.secondary">
-              当前歌曲还有刚改动的修改尚未完成保存，是否在离开前立即保存？
-            </Typography>
-            {navError && (
+            {dirty && (
+              <Typography variant="body2" color="text.secondary">
+                {currentRoute.page === "settings" ? "使用偏好" : "当前歌曲"}有未保存的更改。
+              </Typography>
+            )}
+            {dirty && navError && (
               <Alert severity="error" sx={{ mt: 2 }}>
                 {navError}
               </Alert>
             )}
           </DialogContent>
-          <DialogActions>
+          <DialogActions disableSpacing sx={{ gap: 1, "@media(max-width:400px)": { flexDirection: "column-reverse", alignItems: "stretch" } }}>
             <Button disabled={navSaving} onClick={() => setPendingNav(undefined)}>
               留在此页
             </Button>
-            <Button
-              color="inherit"
-              disabled={navSaving}
-              onClick={() => {
-                editActionsRef.current?.discard();
-                const action = pendingNav;
-                setPendingNav(undefined);
-                action?.();
-              }}
-            >
-              放弃修改
-            </Button>
+            {dirty && (
+              <Button
+                color="inherit"
+                disabled={navSaving}
+                onClick={() => {
+                  if (editActionsRef.current?.isSaving?.()) {
+                    setNavError("保存请求已发出，请等它完成后再操作。");
+                    return;
+                  }
+                  editActionsRef.current?.discard();
+                  setPendingNav(undefined);
+                  pendingNav?.();
+                }}
+              >
+                放弃修改
+              </Button>
+            )}
             <Button
               variant="contained"
               disabled={navSaving || !editActionsRef.current}
@@ -878,7 +971,7 @@ export default function App() {
                 setNavSaving(true);
                 setNavError("");
                 try {
-                  await editActionsRef.current!.save();
+                  if (dirty) await editActionsRef.current!.save();
                   const action = pendingNav;
                   setPendingNav(undefined);
                   action?.();
@@ -889,14 +982,14 @@ export default function App() {
                 }
               }}
             >
-              {navSaving ? "正在保存…" : "保存并跳转"}
+              {navSaving ? "正在保存…" : dirty ? "保存并离开" : "继续离开"}
             </Button>
           </DialogActions>
         </Dialog>
 
         {/* Global Job History Dialog */}
         <Dialog open={jobsOpen} onClose={() => setJobsOpen(false)} fullWidth maxWidth="md">
-          <DialogTitle>后台任务中心</DialogTitle>
+          <DialogTitle>后台任务</DialogTitle>
           <DialogContent>
             <Stack sx={{ pt: 1 }}>
               <JobListPanel
@@ -921,7 +1014,7 @@ export default function App() {
           <DialogTitle>输入访问令牌</DialogTitle>
           <DialogContent>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-              请使用主机「系统设置 → 存储、网络与诊断」中的多设备管理链接打开，或粘贴访问令牌。
+              请使用主机「设置 → 网络与维护」中的多设备管理链接打开，或粘贴访问令牌。
             </Typography>
             <TextField
               fullWidth

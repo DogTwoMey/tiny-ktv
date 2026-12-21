@@ -67,6 +67,8 @@ it("renders the shared mobile workspace and Android host switch with disconnecte
   expect(html).toContain('aria-label="来宾功能"');
   expect(html).toContain('aria-label="主机任务"');
   expect(html).toContain('aria-label="我的点歌"');
+  expect(html.indexOf("我的点歌")).toBeLessThan(html.indexOf("主机任务"));
+  expect(html).toContain('class="guest-order" hidden=""');
   expect(html).toContain('disabled="">提交点歌');
   expect(html).toContain('disabled="">预渲染伴奏');
   expect(html).not.toContain("guest-session");

@@ -69,6 +69,17 @@ export interface MixMarker {
   label: string;
 }
 
+export interface ProductionInfo {
+  revision: string;
+  cue_count: number;
+  singer_ids: string[];
+  stems: { id: string; label: string; available: boolean }[];
+  mix_defaults: MixSettings;
+  quality: { rubberband: boolean };
+  can_separate: boolean;
+  inference?: { device: string; stages?: { model: string; backend: string }[] };
+}
+
 export interface MixSettings {
   key: number;
   tempo: number;
@@ -260,6 +271,7 @@ export interface Asset {
   kind: "video" | "project" | "bundle" | "audio";
   url?: string;
   created_at: number;
+  edited_at?: number;
   duration?: number;
   language?: string;
   artist?: string | null;
@@ -269,13 +281,14 @@ export interface Asset {
   has_stems?: boolean;
   stem_kinds?: string[];
   singer_count?: number;
+  singers?: Project["singers"];
   has_harmony?: boolean;
   musical_key?: string | null;
   mix_key?: number;
   mix_tempo?: number;
   readiness?: string[];
   todo?: Partial<Record<WorkspaceTask, number>>;
-  production?: { format?: string; mix?: Partial<MixSettings> };
+  production?: { format?: string; mix?: Partial<MixSettings>; burn_subtitles?: boolean };
 }
 
 export interface SourceProviderInfo {
@@ -335,6 +348,7 @@ export interface Resolved {
 }
 
 export interface CastDevice {
+  model?: string;
   id: string;
   name: string;
   address?: string;

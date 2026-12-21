@@ -2,12 +2,11 @@
 import copy
 from pathlib import Path
 from collections import Counter
-import re
 
 import numpy as np
 import soundfile as sf
 
-from ..lyrics.subtitles import is_harmony_cue
+from ..lyrics.subtitles import default_singer_names, is_default_singer_name, is_harmony_cue
 from .timbre import DEFAULT_THRESHOLDS, available_encoder, cluster_embeddings, extract_timbre_embedding
 
 MIN_LEVEL = 0.008
@@ -85,9 +84,6 @@ def _assign_spectral(cues, features, role):
     return len(confident)
 
 
-_AUTO_ROLE_NAME_RE = re.compile(r"^(?:男声|女声)\s*\d+$")
-
-
 def _norm_lyric_key(cue) -> str:
     text = "".join(t.get("text", "") for t in cue.get("tokens", []))
     return "".join(ch for ch in text if ch.isalnum())
@@ -104,7 +100,6 @@ def _assign_neural(cues, features, role, encoder_name):
     return len(groups)
 
 
-# Preserve user-edited singer names while keeping auto-numbered role labels unique and sequential.
 def _display_names(previous, cues, mode):
     old_cues = previous["cues"]
     old_names = previous.get("singers", {})
@@ -112,6 +107,7 @@ def _display_names(previous, cues, mode):
     for index, cue in enumerate(cues):
         if cue.get("singer_id"):
             grouped.setdefault(cue["singer_id"], []).append(index)
+    defaults = default_singer_names(grouped)
     names, claimed, used_names = {}, set(), set()
     for singer_id, indices in grouped.items():
         if mode == "gender":
@@ -123,17 +119,17 @@ def _display_names(previous, cues, mode):
         gender, number = singer_id.split("-", 1)
         palette = _SINGER_PALETTE.get(gender, ("#B8CCD4",))
         palette_upper = {c.upper() for c in palette}
-        default_name = f"{'男声' if gender == 'male' else '女声'} {number}"
         default_color = palette[(max(1, int(number)) - 1) % len(palette)]
 
         raw_name = (existing.get("display_name") or "").strip()
-        is_custom_name = bool(raw_name and not _AUTO_ROLE_NAME_RE.match(raw_name) and raw_name not in used_names)
+        is_custom_name = bool(raw_name and not is_default_singer_name(old_id, raw_name)
+                              and raw_name not in used_names and raw_name not in defaults.values())
         raw_color = (existing.get("color") or "").strip()
         is_custom_color = bool(raw_color and (is_custom_name or raw_color.upper() not in palette_upper))
         if is_custom_name or is_custom_color:
             claimed.add(old_id)
 
-        chosen_name = raw_name if is_custom_name else default_name
+        chosen_name = raw_name if is_custom_name else defaults[singer_id]
         used_names.add(chosen_name)
         names[singer_id] = {
             "display_name": chosen_name,

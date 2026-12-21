@@ -101,6 +101,7 @@ class ProjectSummaryCache:
                 readiness.append("待复核")
             summary = {
                 "revision": hashlib.sha256(raw).hexdigest(),
+                "edited_at": stat.st_mtime,
                 "preview_name": preview_name,
                 "duration": project["duration"],
                 "language": project["language"],
@@ -110,6 +111,7 @@ class ProjectSummaryCache:
                 "reviewed_count": reviewed_count,
                 "has_stems": bool(stems.get("instrumental")),
                 "stem_kinds": stem_kinds,
+                "singers": project.get("singers") or {},
                 "singer_count": len(project.get("singers") or {}),
                 "has_harmony": bool(segments),
                 "musical_key": musical_key,

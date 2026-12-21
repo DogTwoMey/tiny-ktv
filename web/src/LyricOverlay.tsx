@@ -1,6 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { readToken } from "./api";
-import { activeCues, cueText, isHarmonyCue, lyricHighlightColor, progress, singerLabel, timedTokens } from "./lyrics";
+import { activeCues, cueText, isHarmonyCue, lyricHighlightColor, progress, roleLabels, singerLabel, singingVoices, timedTokens } from "./lyrics";
 import type { Cue, Project, Settings } from "./types";
 import { chordLabel, type ChordQuality } from "./musicTheory";
 import "./lyrics.css";
@@ -13,6 +13,7 @@ interface Props {
 }
 
 export const HARMONY_LEAD_SECONDS = 2.0;
+const NEXT_LINE_LEAD_SECONDS = 3;
 
 // Use the media clock for every singer lane, with harmony cues pre-appearing and singing on a centered upper tier.
 export default function LyricOverlay({ project, settings, time, fontUrl }: Props) {
@@ -23,6 +24,14 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
   const mainActive = active.filter(cue => !isHarmonyCue(cue));
   const harmonyCues = project.cues.filter(isHarmonyCue);
   const regularCues = project.cues.filter(cue => !isHarmonyCue(cue));
+
+  const { solo } = singingVoices(project.cues);
+  const showLabel = (cue: Cue) => {
+    if (isHarmonyCue(cue) && cue.role_source !== "manual") return true;
+    if (!cue.role || cue.role === "lead") return false;
+    if (!solo || cue.role === "duet") return true;
+    return !!cue.singer_id && singerLabel(cue, project) !== roleLabels[cue.role];
+  };
 
   const upcomingHarmony = (() => {
     if (harmonyActive.length) return [];
@@ -40,16 +49,22 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
     ...upcomingHarmony.map(cue => ({ cue, upcoming: true })),
   ];
 
-  const nextPool = regularCues.length ? regularCues : project.cues;
-  const next = nextPool.find(cue => cue.start > lyricTime);
+  const next = regularCues.find(cue => cue.start > lyricTime);
   const split = (style?.layout ?? "ktv") === "ktv";
-  const nextIndex = next ? project.cues.indexOf(next) : -1;
-  const previousEnd = nextIndex > 0 ? Math.max(...project.cues.slice(0, nextIndex).map(cue => cue.end)) : 0;
+  const countdown = style?.countdown ?? true;
+  const opening = next && next === regularCues[0] && (style?.next_line || countdown) ? next : undefined;
   const timeToNext = next ? next.start - lyricTime : Infinity;
-  const gapCountdown = !!style?.countdown && !active.length && !harmonyEntries.length && nextIndex > 0 && !!next &&
-    next.start - previousEnd > 20 && 0 < timeToNext && timeToNext <= 3;
-  const showNext = !!style?.next_line && mainActive.length < 2 && !!next && !isHarmonyCue(next) &&
-    (next.start - lyricTime <= 3 || split && mainActive.length > 0);
+  const dots = (() => {
+    if (!countdown || !next || lyricTime < 0 || timeToNext > 3) return 0;
+    if (!opening) {
+      const previousEnd = Math.max(...regularCues.slice(0, regularCues.indexOf(next)).map(cue => cue.end));
+      if (next.start - previousEnd <= 20) return 0;
+    }
+    return Math.ceil(timeToNext / Math.min(3, next.start) * 3);
+  })();
+  const previewAnchor = split && mainActive.length === 1 ? mainActive[0].end : lyricTime;
+  const showNext = !!style?.next_line && !opening && mainActive.length < 2 && !!next &&
+    next.start <= previewAnchor + NEXT_LINE_LEAD_SECONDS;
   const chords = project.harmony?.analysis?.segments || [];
   const rawChord = style?.show_chords ? chords.find(segment => segment.start <= lyricTime && lyricTime < segment.end && segment.quality !== "N") : undefined;
   const chord = rawChord ? { ...rawChord, quality: rawChord.quality as ChordQuality } : undefined;
@@ -98,8 +113,8 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
       ? `current-lyric harmony-lyric lyric-side-${side} ${upcoming ? "harmony-upcoming" : "harmony-active"}`
       : `current-lyric singer-${role} lyric-side-${side}`;
     return <div key={`${cue.start}-${harmony ? "harmony" : role}`} className={rowClass} style={{ "--lyric-color": color } as CSSProperties}>
-      {!harmony && chord && <span className="lyric-chord">{chordLabel(chord)}</span>}
-      {(harmony || role !== "lead") && (
+      {!harmony && !upcoming && chord && <span className="lyric-chord">{chordLabel(chord)}</span>}
+      {showLabel(cue) && (
         <span className={`singer-label${harmony ? " harmony-label" : ""}`} style={{ color: upcoming ? undefined : color }}>
           {singerLabel(cue, project)}
         </span>
@@ -122,15 +137,19 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
         {harmonyEntries.map(({ cue, upcoming }) => renderCue(cue, upcoming))}
       </div>
     )}
-    {mainActive.length ? mainActive.map(cue => renderCue(cue)) : harmonyEntries.length > 0 ? (
+    {dots > 0 && <span className="lyric-countdown" style={{ color: style?.color || "#FFD54F" }}>
+      {Array(dots).fill("●").join(" ")}
+    </span>}
+    {opening ? renderCue(opening, true) : mainActive.length ? mainActive.map(cue => renderCue(cue)) : harmonyEntries.length > 0 ? (
       <div className="current-lyric harmony-main-spacer" aria-hidden="true" />
     ) : (
-      <div className="current-lyric lyric-wait">
-        {gapCountdown ? <span className="lyric-countdown" style={{ color: style?.color || "#FFD54F" }}>{Array(Math.ceil(timeToNext)).fill("●").join(" ")}</span> : "♪"}
-      </div>
+      !dots && <div className="current-lyric lyric-wait">♪</div>
+    )}
+    {opening && split && style?.next_line && regularCues.length > 1 && (
+      <div className="next-lyric" aria-hidden="true">&nbsp;</div>
     )}
     {showNext && <div className={`next-lyric lyric-side-${cueSide(next)}`} style={split ? { maxWidth: "82%" } : undefined}>
-      {next.role && next.role !== "lead" && <span className="next-singer-label">{singerLabel(next, project)}</span>}
+      {showLabel(next) && <span className="next-singer-label">{singerLabel(next, project)}</span>}
       {next.tokens.map((token, i) => token.ruby ? <ruby key={i}>{token.text}<rt>{token.ruby}</rt></ruby> : <span key={i}>{token.text}</span>)}
     </div>}
     <span className="lyric-accessible">{[...harmonyActive, ...mainActive].map(cueText).join(" / ")}</span>

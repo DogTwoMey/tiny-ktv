@@ -83,8 +83,14 @@ def test_ktv_upcoming_and_current_lines_alternate_sides_and_span_gap(tmp_path):
     preview_ass = tmp_path / "preview.ass"
     write_ass(long_gap, preview_ass)
     gap_lines = preview_ass.read_text(encoding="utf-8-sig").splitlines()
-    assert any(line.endswith("下一句在这里") and ",0:00:02.00,0:00:04.00," in line for line in gap_lines)
-    assert any(line.endswith("下一句在这里") and ",0:00:06.00,0:00:09.00," in line for line in gap_lines)
+    assert sorted(line.split(",")[1:3] for line in gap_lines if line.endswith("下一句在这里")) == [
+        ["0:00:06.00", "0:00:09.00"], ["0:00:09.00", "0:00:11.00"],
+    ]
+
+    long_gap["cues"][0]["end"] = 6
+    write_ass(long_gap, preview_ass)
+    assert any(line.endswith("下一句在这里") and ",0:00:02.00,0:00:09.00," in line
+               for line in preview_ass.read_text(encoding="utf-8-sig").splitlines())
 
 
 def test_upcoming_line_ass_and_burn_in_keep_ruby(tmp_path, monkeypatch):

@@ -17,18 +17,18 @@ import {
   Typography,
 } from "@mui/material";
 import { FileUploadOutlined, SearchRounded } from "@mui/icons-material";
-import { api, post } from "../../api";
+import { api, post, put } from "../../api";
 import type { OperationRequest, Preflight } from "../../capabilities";
 import { isHarmonyCue, parseLrc, reflowCues, roleLabels, singerTimelineColor, timingWarning } from "../../lyrics";
 import {
   lyricCandidates,
   normalizeLyricSongTitle,
-  referenceLyrics,
   wrapLyrics,
-  type LyricCandidate,
   type LyricSearchResult,
 } from "../../lyricSearch";
-import type { Asset, Cue, Job, LyricStyle, Project, Settings, StudioCapabilities } from "../../types";
+import { restoreLyricsSource } from "../../preferences";
+import type { Asset, Cue, Job, LyricReference, LyricStyle, Project, Settings, StudioCapabilities } from "../../types";
+import { singleSingerProject } from "./timelineView";
 
 interface Props {
   asset: Asset;
@@ -46,7 +46,6 @@ interface Props {
   singerDialogOpen: boolean;
   styleDialogOpen: boolean;
   reflowText: string | null;
-  isDirty: () => boolean;
   setBusy: (busy: string) => void;
   setError: (error: string) => void;
   setMessage: (message: string) => void;
@@ -63,57 +62,136 @@ interface Props {
   preflight: Preflight;
 }
 
-export default function LyricsDialogs({
-  asset,
-  project,
-  settings,
-  capabilities,
-  selected,
-  cue,
-  style,
-  activeJob,
-  busy,
-  error,
-  importOpen,
-  alignDialogOpen,
-  singerDialogOpen,
-  styleDialogOpen,
-  reflowText,
-  isDirty,
-  setBusy,
-  setError,
-  setMessage,
-  setImportOpen,
-  setAlignDialogOpen,
-  setSingerDialogOpen,
-  setStyleDialogOpen,
-  setReflowText,
-  persistEdits,
-  commitProject,
-  onReplaceServerProject,
-  onJob,
-  onOpenSettings,
-  preflight,
-}: Props) {
-  const [importTab, setImportTab] = useState<"paste" | "online" | "video">(project.lyrics_search ? "online" : "paste");
-  const [importText, setImportText] = useState("");
+type AlignScope = "all" | "uncertain" | "current" | "role";
+
+export function needsTimingReview(cue: Cue) {
+  return ["时间待打点", "对齐待试听", "逐字待校"].includes(timingWarning(cue));
+}
+
+export async function submitLyrics(
+  { asset, project, settings, selected, preflight, persistEdits, onReplaceServerProject, onJob, activeJob }: Pick<
+    Props,
+    "asset" | "project" | "settings" | "selected" | "preflight" | "persistEdits" | "onReplaceServerProject" | "onJob" | "activeJob"
+  >,
+  { reference, scope, trusted }: { reference?: LyricReference; scope?: AlignScope; trusted: boolean },
+) {
+  if (activeJob) throw new Error("请等待当前任务完成后再操作。");
+  const text = reference?.text.trim();
+  if (reference && !text) throw new Error("请先填写歌词。");
+  const lrc = text && /\[\d+:\d/.test(text) ? parseLrc(text, project.duration) : null;
+  if (scope) {
+    const model = project.transcription_model || project.generator?.model || settings.model || "turbo";
+    if (!(await preflight([{ id: "align", model_id: model }], {
+      label: "AI 自动打轴", assetId: asset.id, revision: project.revision,
+    }))) return;
+  }
+  const saved = await persistEdits();
+  if (reference && text) {
+    const imported = lrc
+      ? await put<Project>(`/assets/${asset.id}/edits`, {
+          revision: saved.revision, cues: lrc, reference, lyrics_search: null,
+        })
+      : await post<Project>(`/assets/${asset.id}/lyrics`, { text, reference, trust_master: trusted });
+    onReplaceServerProject(imported);
+  }
+  if (!scope) return;
+  const options =
+    scope === "current"
+      ? { indices: [selected] }
+      : scope === "role"
+        ? { role: saved.cues[selected]?.role || "lead" }
+        : scope === "uncertain"
+          ? { indices: saved.cues.flatMap((item, i) => needsTimingReview(item) ? [i] : []) }
+          : {};
+  if ("indices" in options && !options.indices?.length) throw new Error("所选范围内没有需要重新打轴的歌词。");
+  onJob(await post<Job>(`/assets/${asset.id}/align`, { ...options, trust_master: trusted }));
+}
+
+export default function LyricsDialogs(props: Props) {
+  const {
+    asset,
+    project,
+    settings,
+    capabilities,
+    selected,
+    cue,
+    style,
+    activeJob,
+    busy,
+    error,
+    importOpen,
+    alignDialogOpen,
+    singerDialogOpen,
+    styleDialogOpen,
+    reflowText,
+    setBusy,
+    setError,
+    setMessage,
+    setImportOpen,
+    setAlignDialogOpen,
+    setSingerDialogOpen,
+    setStyleDialogOpen,
+    setReflowText,
+    persistEdits,
+    commitProject,
+    onJob,
+    onOpenSettings,
+    preflight,
+  } = props;
+  const [importTab, setImportTab] = useState<"paste" | "online" | "video">(() => {
+    const source = restoreLyricsSource(settings.lyrics_source);
+    if (project.lyrics_search || source === "online") return "online";
+    return source === "video" && capabilities.ai?.vision !== false ? "video" : "paste";
+  });
   const [lineLimit, setLineLimit] = useState(14);
-  const [trustMaster, setTrustMaster] = useState(false);
   const [songQuery, setSongQuery] = useState(() => project.reference?.song || normalizeLyricSongTitle(asset.title));
-  const [artistQuery, setArtistQuery] = useState(() => project.reference?.artist || "");
+  const [artistQuery, setArtistQuery] = useState(() => project.reference?.artist || asset.artist || "");
   const [versionQuery, setVersionQuery] = useState("");
-  const [candidates, setCandidates] = useState<LyricCandidate[]>([]);
   const [chosenCandidate, setChosenCandidate] = useState<number | null>(null);
-  const [searchResult, setSearchResult] = useState<LyricSearchResult | null>(null);
-
-  const [alignScope, setAlignScope] = useState<"all" | "uncertain" | "current" | "role">("all");
+  const [searchResult, setSearchResult] = useState<{ query: string; result: LyricSearchResult }>();
+  const [drafts, setDrafts] = useState<Record<string, { text: string; reviewed: boolean }>>({});
+  const query = { song: songQuery.trim(), artist: artistQuery.trim(), version: versionQuery.trim() };
+  const result = searchResult?.query === JSON.stringify(query) ? searchResult.result : undefined;
+  const candidates = useMemo(() => result ? lyricCandidates(result) : [], [result]);
+  const candidate = importTab === "online" && chosenCandidate !== null ? candidates[chosenCandidate] : undefined;
+  const draftKey = candidate ? JSON.stringify([candidate.song, candidate.artist, candidate.version, candidate.text]) : importTab;
+  const importText = drafts[draftKey]?.text ?? candidate?.text ?? "";
+  const trustMaster = drafts[draftKey]?.reviewed ?? false;
+  const setDraft = (text: string, reviewed = false) => {
+    setDrafts((prev) => ({ ...prev, [draftKey]: { text, reviewed } }));
+    setError("");
+  };
+  const hasEditor = importTab === "paste" || Boolean(candidate);
+  const isLrc = /\[\d+:\d/.test(importText);
+  const canImport = hasEditor && Boolean(importText.trim()) && !busy && !activeJob;
+  const canAlign = capabilities.ai?.alignment !== false;
+  const replacing = project.cues.length > 0;
+  const [alignScope, setAlignScope] = useState<AlignScope>("all");
   const [alignTrusted, setAlignTrusted] = useState(project.reference?.reviewed === true);
+  const uncertainCount = useMemo(() => project.cues.filter(needsTimingReview).length, [project.cues]);
 
-  const [singerMode, setSingerMode] = useState<"gender" | "voices" | "references">(
-    settings.singer_mode === "voices" ? "voices" : "gender",
-  );
+  useEffect(() => {
+    setAlignTrusted(project.reference?.reviewed === true);
+    setAlignScope("all");
+  }, [project.reference?.text, project.reference?.reviewed]);
+
+  const [singerMode, setSingerMode] = useState<Settings["singer_mode"] | "references">("gender");
+  useEffect(() => {
+    if (singerDialogOpen) setSingerMode(project.singer_mode ?? settings.singer_mode);
+  }, [singerDialogOpen, project.singer_mode, settings.singer_mode]);
   const [fonts, setFonts] = useState<string[]>([]);
   const lyricFileRef = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<AbortController | null>(null);
+  useEffect(() => () => searchRef.current?.abort(), []);
+
+  const closeImport = () => {
+    if (busy && busy !== "search") return;
+    searchRef.current?.abort();
+    searchRef.current = null;
+    setBusy("");
+    setError("");
+    setImportOpen(false);
+  };
   const hasTimedCues = useMemo(
     () => project.cues.some((c) => !isHarmonyCue(c) && !c.alignment?.estimated && c.end > c.start),
     [project.cues],
@@ -135,83 +213,74 @@ export default function LyricsDialogs({
     }
   }, [project, reflowText]);
 
-  const handleSearchOnline = async (qSong = songQuery, qArtist = artistQuery, qVer = versionQuery) => {
+  const handleSearchOnline = async () => {
+    if (busy || !query.song) return;
+    const controller = new AbortController();
+    searchRef.current = controller;
     setBusy("search");
     setError("");
+    setChosenCandidate(null);
+    setSearchResult(undefined);
     try {
-      const result = await post<LyricSearchResult>("/lyrics/search", {
-        song: qSong,
-        artist: qArtist,
-        version: qVer,
+      const response = await api<LyricSearchResult>("/lyrics/search", {
+        method: "POST", body: JSON.stringify(query), signal: controller.signal,
       });
-      const editions = lyricCandidates(result);
-      const fallbackText = referenceLyrics(result);
-      const fallbackList: LyricCandidate[] =
-        !editions.length && fallbackText
-          ? [
-              {
-                song: result.song || qSong,
-                artist: result.artist || qArtist,
-                version: qVer || "检索结果",
-                text: fallbackText,
-                status: "lyrics_found",
-                sources: result.sources || [],
-              },
-            ]
-          : editions;
-      setSearchResult(result);
-      setCandidates(fallbackList);
-      setChosenCandidate(fallbackList.length === 1 ? 0 : null);
-      if (fallbackList.length === 1) {
-        setImportText(fallbackList[0].text);
-      }
+      if (controller.signal.aborted) return;
+      setSearchResult({ query: JSON.stringify(query), result: response });
+      setChosenCandidate(lyricCandidates(response).length === 1 ? 0 : null);
     } catch (cause) {
-      setError((cause as Error).message);
+      if (controller.signal.aborted) return;
+      const reason = (cause as Error).message;
+      setError(capabilities.online_lyrics === false && /api-token/i.test(reason)
+        ? "公开歌词库未找到完整歌词。可调整歌名、歌手或版本，或配置更多来源。"
+        : reason);
     } finally {
-      setBusy("");
+      if (searchRef.current === controller) {
+        searchRef.current = null;
+        setBusy("");
+      }
     }
   };
 
-  const handleApplyImportedLyrics = async () => {
-    if (!importText.trim()) return;
-    setBusy("import");
+  const handleApplyImportedLyrics = async (autoAlign: boolean) => {
+    if (!canImport) return;
+    const reference: LyricReference = {
+      ...(candidate && {
+        song: candidate.song, artist: candidate.artist, version: candidate.version,
+        retrieved_text: candidate.text, provider: result?.provider || "search", retrieved_at: result?.retrieved_at || "",
+      }),
+      text: importText.trim(),
+      status: "lyrics_found",
+      sources: candidate?.sources || [],
+      reviewed: trustMaster,
+    };
+    let imported = false;
+    setBusy(autoAlign ? "import-align" : "import");
     setError("");
     try {
-      const candidate = chosenCandidate === null ? null : candidates[chosenCandidate];
-      const reference = candidate
-        ? {
-            ...candidate,
-            retrieved_text: candidate.text,
-            provider: searchResult?.provider || "search",
-            retrieved_at: searchResult?.retrieved_at || "",
-            text: importText,
-            reviewed: trustMaster,
+      await submitLyrics({
+        ...props,
+        onReplaceServerProject: (saved) => {
+          props.onReplaceServerProject(saved);
+          imported = true;
+          setAlignScope("all");
+          setAlignTrusted(saved.reference?.reviewed === true);
+          if (!autoAlign) {
+            setMessage(isLrc
+              ? `已保留 LRC 时间，导入 ${saved.cues.length} 句歌词。可播放试听并校对。`
+              : `已导入 ${saved.cues.length} 句歌词。${canAlign ? "可选择「AI 自动打轴」或「按键打轴」。" : "可使用「按键打轴」。"}`);
           }
-        : { text: importText, sources: [], status: "lyrics_found", reviewed: trustMaster };
-
-      if (/\[\d+:\d/.test(importText)) {
-        const next: Project = {
-          ...project,
-          cues: parseLrc(importText, project.duration).map((c) => ({ ...c, reviewed: trustMaster })),
-          reference,
-          lyrics_search: undefined,
-        };
-        commitProject(next, 0);
-        setImportOpen(false);
-        setMessage("LRC 时间轴歌词已导入并自动保存。");
-      } else {
-        if (isDirty()) await persistEdits();
-        const saved = await post<Project>(`/assets/${asset.id}/lyrics`, {
-          text: importText,
-          reference,
-          trust_master: trustMaster,
-        });
-        onReplaceServerProject(saved);
-        setImportOpen(false);
-        setMessage("纯文本歌词已导入！你可以点击「AI 自动打轴」对齐时间，或使用「听歌按键打轴」手动打点。");
-      }
+        },
+      }, { reference, trusted: trustMaster, scope: autoAlign ? "all" : undefined });
+      if (imported) setImportOpen(false);
     } catch (cause) {
-      setError((cause as Error).message);
+      if (imported) {
+        setImportOpen(false);
+        setAlignDialogOpen(true);
+        setError(`歌词已保存。请查看任务状态，若打轴未启动可在此重试。${(cause as Error).message}`);
+      } else {
+        setError((cause as Error).message);
+      }
     } finally {
       setBusy("");
     }
@@ -221,7 +290,7 @@ export default function LyricsDialogs({
     setBusy("video-lyrics");
     setError("");
     try {
-      if (isDirty()) await persistEdits();
+      await persistEdits();
       onJob(await post<Job>(`/assets/${asset.id}/video-lyrics`));
       setImportOpen(false);
       setMessage("已开始识别画面歌词，完成后会自动替换当前歌词。");
@@ -233,41 +302,14 @@ export default function LyricsDialogs({
   };
 
   const handleRunAlign = async () => {
+    if (busy || activeJob) return;
     setBusy("align");
     setError("");
     try {
-      const model =
-        typeof project.transcription_model === "string"
-          ? project.transcription_model
-          : project.generator?.model || settings.model || "turbo";
-      if (
-        !(await preflight([{ id: "align", model_id: model }], {
-          label: "AI 歌词音频对齐",
-          assetId: asset.id,
-          revision: project.revision,
-        }))
-      ) {
-        return;
-      }
-      const saved = await persistEdits();
-      const options =
-        alignScope === "current"
-          ? { indices: [selected] }
-          : alignScope === "role"
-            ? { role: saved.cues[selected]?.role || "lead" }
-            : alignScope === "uncertain"
-              ? {
-                  indices: saved.cues.flatMap((item, i) =>
-                    ["时间待打点", "对齐待试听", "逐字待校"].includes(timingWarning(item)) ? [i] : [],
-                  ),
-                }
-              : {};
-      if ("indices" in options && !options.indices?.length) {
-        throw new Error("所选范围内没有需要重新对齐的歌词行");
-      }
-      const job = await post<Job>(`/assets/${asset.id}/align`, { ...options, trust_master: alignTrusted });
-      onJob(job);
-      setAlignDialogOpen(false);
+      await submitLyrics({ ...props, onJob: (job) => {
+        onJob(job);
+        setAlignDialogOpen(false);
+      } }, { scope: alignScope, trusted: alignTrusted });
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
@@ -277,164 +319,140 @@ export default function LyricsDialogs({
 
   return (
     <>
-      {/* Import / Online Lyrics Search */}
-      <Dialog open={importOpen} onClose={() => !busy && setImportOpen(false)} maxWidth="md" fullWidth>
-        <DialogTitle>导入或在线搜索歌词</DialogTitle>
+      <Dialog open={importOpen} onClose={closeImport} maxWidth="md" fullWidth>
+        <DialogTitle>导入歌词</DialogTitle>
         <DialogContent>
-          {error && (
-            <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>
-              {error}
-            </Alert>
-          )}
-          <Tabs value={importTab} onChange={(_, v) => setImportTab(v)} sx={{ mb: 2 }}>
-            <Tab value="paste" label="粘贴 LRC / 纯文本文件" />
-            <Tab value="online" label="联网检索原版歌词" />
-            <Tab value="video" label="识别视频画面歌词" />
+          <Tabs
+            value={importTab}
+            aria-label="歌词来源"
+            onChange={(_, value) => { setImportTab(value); setError(""); }}
+            variant="scrollable"
+            sx={{ mb: 2 }}
+          >
+            <Tab value="paste" label="粘贴或上传" disabled={Boolean(busy)} />
+            <Tab value="online" label="在线搜词" disabled={Boolean(busy)} />
+            <Tab value="video" label="识别画面" disabled={Boolean(busy)} />
           </Tabs>
-
-          {importTab === "video" ? (
-            <Stack spacing={2}>
-              <Typography variant="body2" color="text.secondary">
-                适用于视频本身带有歌词字幕的 MV / 翻唱。本地 OCR 会逐帧读取画面文字，自动忽略水印、标题和翻译行，
-                按字幕在画面上出现的时间生成歌词行；已缓存对齐模型时还会自动与音轨逐字对齐。
-              </Typography>
-              {capabilities.ai?.vision === false ? (
-                <Alert severity="warning">当前安装缺少画面文字识别组件（rapidocr），请在工作室主机安装完整 AI 环境。</Alert>
-              ) : (
-                project.cues.length > 0 && (
-                  <Alert severity="info">识别成功后会替换当前工程的全部歌词行。</Alert>
-                )
-              )}
-            </Stack>
-          ) : importTab === "online" ? (
-            <Stack spacing={2}>
-              {capabilities.online_lyrics === false ? (
-                <Alert
-                  severity="warning"
-                  action={
-                    <Button
-                      color="inherit"
-                      size="small"
-                      onClick={() => {
-                        setImportOpen(false);
-                        onOpenSettings();
-                      }}
-                    >
-                      去设置配置 API
-                    </Button>
-                  }
+          <Stack spacing={2}>
+            {importTab === "video" && (
+              <>
+                <Typography variant="body2" color="text.secondary">
+                  适用于画面带歌词的 MV 或翻唱视频。本地识别字幕，按出现时间生成歌词；已缓存对齐模型时还会与音轨逐字对齐。
+                </Typography>
+                {capabilities.ai?.vision === false ? (
+                  <Alert severity="warning">主机缺少画面文字识别组件（rapidocr）。可先粘贴歌词或在线搜词。</Alert>
+                ) : replacing && (
+                  <Alert severity="warning">识别成功后会替换全部 {project.cues.length} 句歌词及时间轴。</Alert>
+                )}
+              </>
+            )}
+            {importTab === "online" && (
+              <>
+                {capabilities.online_lyrics === false && (
+                  <Alert
+                    severity="info"
+                    action={<Button color="inherit" size="small" disabled={Boolean(busy)} onClick={onOpenSettings}
+                      sx={{ whiteSpace: "nowrap" }}>配置更多来源</Button>}
+                  >
+                    可直接搜索公开歌词库。要使用联网模型，请在「账号与搜词」中配置。
+                  </Alert>
+                )}
+                {project.lyrics_search?.message && !searchResult && !busy && !error && (
+                  <Alert severity="info">{project.lyrics_search.message}</Alert>
+                )}
+                <Stack
+                  component="form"
+                  onSubmit={(e) => { e.preventDefault(); void handleSearchOnline(); }}
+                  direction={{ xs: "column", sm: "row" }}
+                  spacing={1}
                 >
-                  尚未配置在线歌词检索服务的 API Key。你可以直接切到「粘贴 LRC / 纯文本文件」手动粘贴，或前往设置配置。
-                </Alert>
-              ) : (
-                <>
-                  <Stack direction={{ xs: "column", sm: "row" }} spacing={1}>
-                    <TextField
-                      size="small"
-                      label="歌曲名称"
-                      value={songQuery}
-                      onChange={(e) => setSongQuery(e.target.value)}
-                      fullWidth
-                    />
-                    <TextField
-                      size="small"
-                      label="歌手 / 原唱（可选）"
-                      value={artistQuery}
-                      onChange={(e) => setArtistQuery(e.target.value)}
-                      fullWidth
-                    />
-                    <TextField
-                      size="small"
-                      label="版本说明（如 TV size）"
-                      value={versionQuery}
-                      onChange={(e) => setVersionQuery(e.target.value)}
-                      fullWidth
-                    />
-                    <Button
-                      variant="contained"
-                      startIcon={busy === "search" ? <CircularProgress size={16} color="inherit" /> : <SearchRounded />}
-                      disabled={Boolean(busy) || !songQuery.trim()}
-                      onClick={() => void handleSearchOnline()}
-                      sx={{ whiteSpace: "nowrap" }}
-                    >
-                      搜索
-                    </Button>
-                  </Stack>
-
-                  {candidates.map((cand, idx) => (
-                    <div className="lyric-candidate" key={idx}>
-                      <Stack
-                        direction="row"
-                        sx={{ justifyContent: "space-between", alignItems: "center", gap: 1, flexWrap: "wrap" }}
-                      >
-                        <div>
-                          <Typography variant="subtitle2">
-                            {cand.song} {cand.artist ? `· ${cand.artist}` : ""} {cand.version ? `(${cand.version})` : ""}
+                  <TextField
+                    size="small"
+                    label="歌名"
+                    disabled={Boolean(busy)}
+                    value={songQuery}
+                    onChange={(e) => setSongQuery(e.target.value)}
+                    slotProps={{ htmlInput: { maxLength: 200 } }}
+                    fullWidth
+                  />
+                  <TextField
+                    size="small"
+                    label="歌手（可选）"
+                    disabled={Boolean(busy)}
+                    value={artistQuery}
+                    onChange={(e) => setArtistQuery(e.target.value)}
+                    slotProps={{ htmlInput: { maxLength: 100 } }}
+                    fullWidth
+                  />
+                  <TextField
+                    size="small"
+                    label="版本（如 Live）"
+                    disabled={Boolean(busy)}
+                    value={versionQuery}
+                    onChange={(e) => setVersionQuery(e.target.value)}
+                    slotProps={{ htmlInput: { maxLength: 120 } }}
+                    fullWidth
+                  />
+                  <Button
+                    type="submit"
+                    variant={result ? "outlined" : "contained"}
+                    startIcon={busy === "search" ? <CircularProgress size={16} color="inherit" /> : <SearchRounded />}
+                    disabled={Boolean(busy) || !query.song}
+                    sx={{ whiteSpace: "nowrap", px: 3 }}
+                  >
+                    {busy === "search" ? "搜索中…" : "搜索"}
+                  </Button>
+                </Stack>
+                {result && !candidates.length && (
+                  <Alert severity="info">未找到完整歌词。可调整歌名、歌手或版本，也可粘贴歌词。</Alert>
+                )}
+                {candidates.length > 1 && (
+                  <TextField
+                    select
+                    size="small"
+                    label={`选择歌词版本（共 ${candidates.length} 版）`}
+                    value={chosenCandidate ?? ""}
+                    disabled={Boolean(busy)}
+                    onChange={(e) => setChosenCandidate(Number(e.target.value))}
+                  >
+                    {candidates.map((cand, idx) => (
+                      <MenuItem key={idx} value={idx}>
+                        <div style={{ minWidth: 0 }}>
+                          <Typography variant="subtitle2" noWrap>
+                            {idx + 1}. {cand.song || query.song} {cand.artist && `· ${cand.artist}`} {cand.version && `（${cand.version}）`}
                           </Typography>
-                          {cand.sources?.length > 0 && (
-                            <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", mt: 0.25 }}>
-                              {cand.sources.slice(0, 3).map((src, sIdx) => (
-                                <Typography
-                                  key={sIdx}
-                                  variant="caption"
-                                  component="a"
-                                  href={src.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                >
-                                  来源：{src.title || src.url}
-                                </Typography>
-                              ))}
-                            </Stack>
-                          )}
+                          <Typography variant="body2" color="text.secondary" noWrap>
+                            {cand.text.split(/\r?\n/).slice(0, 2).join(" / ")}
+                          </Typography>
                         </div>
-                        <Stack direction="row" spacing={1}>
-                          <Button
-                            size="small"
-                            variant="outlined"
-                            onClick={() => {
-                              setChosenCandidate(idx);
-                              setImportText(cand.text);
-                              setImportTab("paste");
-                            }}
-                          >
-                            填入编辑框微调
-                          </Button>
-                          <Button
-                            size="small"
-                            variant={chosenCandidate === idx ? "contained" : "outlined"}
-                            onClick={() => {
-                              setChosenCandidate(idx);
-                              setImportText(cand.text);
-                            }}
-                          >
-                            {chosenCandidate === idx ? "已选中此版本" : "选中此版本"}
-                          </Button>
-                        </Stack>
-                      </Stack>
-                      <Typography
-                        variant="body2"
-                        color="text.secondary"
-                        sx={{ whiteSpace: "pre-line", mt: 1, maxHeight: 160, overflowY: "auto", pr: 1 }}
-                      >
-                        {cand.text}
+                      </MenuItem>
+                    ))}
+                  </TextField>
+                )}
+                {candidate && (
+                  <div className="lyric-candidate">
+                    {candidates.length === 1 && (
+                      <Typography variant="subtitle2">
+                        {candidate.song || query.song} {candidate.artist && `· ${candidate.artist}`} {candidate.version && `（${candidate.version}）`}
                       </Typography>
-                    </div>
-                  ))}
-                  {searchResult && searchResult.status !== "lyrics_found" && (
-                    <Alert severity="info">未检索到可直接使用的完整歌词，请调整歌名或直接粘贴歌词文本。</Alert>
-                  )}
-                </>
-              )}
-            </Stack>
-          ) : (
-            <Stack spacing={2}>
+                    )}
+                    {candidate.sources.slice(0, 3).map((src, sIdx) => (
+                      <Typography key={sIdx} variant="caption" component="a" href={src.url}
+                        target="_blank" rel="noreferrer" sx={{ overflowWrap: "anywhere" }}>
+                        来源：{src.title || src.url}
+                      </Typography>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+            {importTab === "paste" && (
               <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
                 <Typography variant="body2" color="text.secondary">
-                  支持带 `[00:12.34]` 时间标签的 LRC，或每行一句的纯文本歌词。
+                  每行一句，或粘贴带 [00:12.34] 时间标签的 LRC。
                 </Typography>
-                <Button size="small" startIcon={<FileUploadOutlined />} onClick={() => lyricFileRef.current?.click()}>
-                  从本地读取 .lrc / .txt
+                <Button size="small" disabled={Boolean(busy)} startIcon={<FileUploadOutlined />} onClick={() => lyricFileRef.current?.click()}>
+                  读取 LRC / TXT 文件
                 </Button>
                 <input
                   ref={lyricFileRef}
@@ -449,81 +467,124 @@ export default function LyricsDialogs({
                       setError("歌词文件请控制在 128 KB 以内");
                       return;
                     }
-                    setImportText((await f.text()).replace(/^\uFEFF/, ""));
+                    setBusy("file");
+                    try {
+                      const text = (await f.text()).replace(/^\uFEFF/, "");
+                      if (!text.trim()) throw new Error("文件中没有歌词，请重新选择。");
+                      setDraft(text);
+                    } catch (cause) {
+                      setError((cause as Error).message);
+                    } finally {
+                      setBusy("");
+                    }
                   }}
                 />
               </Stack>
-
-              <TextField
-                multiline
-                minRows={7}
-                maxRows={14}
-                placeholder="在此粘贴歌词文本或 LRC…"
-                value={importText}
-                onChange={(e) => setImportText(e.target.value)}
-              />
-
-              {!importText.includes("[0") && importText.trim() && (
-                <Stack direction="row" spacing={1.5} sx={{ alignItems: "center", flexWrap: "wrap" }}>
-                  <TextField
-                    size="small"
-                    type="number"
-                    label="每句字数上限"
-                    value={lineLimit}
-                    sx={{ width: 130 }}
-                    slotProps={{ htmlInput: { min: 6, max: 60 } }}
-                    onChange={(e) => setLineLimit(Number(e.target.value))}
-                  />
-                  <Button
-                    size="small"
-                    variant="outlined"
-                    onClick={() => {
-                      try {
-                        setImportText(wrapLyrics(importText, lineLimit));
-                      } catch (c) {
-                        setError((c as Error).message);
-                      }
-                    }}
-                  >
-                    长句自动折行
-                  </Button>
-                  <FormControlLabel
-                    control={<Checkbox checked={trustMaster} onChange={(_, v) => setTrustMaster(v)} />}
-                    label="歌词文字已核对无误（全部标记为已校对）"
-                  />
-                </Stack>
-              )}
-            </Stack>
-          )}
+            )}
+            {hasEditor && (
+              <>
+                <TextField
+                  multiline
+                  minRows={6}
+                  maxRows={12}
+                  label={candidate ? "预览与校对" : "歌词文本"}
+                  placeholder="粘贴歌词或 LRC…"
+                  value={importText}
+                  disabled={Boolean(busy)}
+                  onChange={(e) => setDraft(e.target.value)}
+                />
+                {!isLrc && importText.trim() && (
+                  <Stack direction="row" sx={{ alignItems: "center", gap: 1.5, flexWrap: "wrap" }}>
+                    <TextField
+                      size="small"
+                      type="number"
+                      label="每句字数上限"
+                      value={lineLimit}
+                      disabled={Boolean(busy)}
+                      sx={{ width: 130 }}
+                      slotProps={{ htmlInput: { min: 6, max: 80 } }}
+                      onChange={(e) => setLineLimit(Number(e.target.value))}
+                    />
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      disabled={Boolean(busy)}
+                      onClick={() => {
+                        try {
+                          setDraft(wrapLyrics(importText, lineLimit));
+                        } catch (cause) {
+                          setError((cause as Error).message);
+                        }
+                      }}
+                    >
+                      长句自动折行
+                    </Button>
+                    <FormControlLabel
+                      control={<Checkbox disabled={Boolean(busy)} checked={trustMaster}
+                        onChange={(_, checked) => setDraft(importText, checked)} />}
+                      label="已核对文字和演唱顺序"
+                    />
+                  </Stack>
+                )}
+              </>
+            )}
+          </Stack>
         </DialogContent>
-        <DialogActions>
-          <Button disabled={Boolean(busy)} onClick={() => setImportOpen(false)}>
-            取消
+
+        <Stack spacing={1} sx={{ px: 3 }}>
+          {error && <Alert severity="error" onClose={() => setError("")}>{error}</Alert>}
+          {activeJob && <Alert severity="info">当前任务完成后即可导入歌词。</Alert>}
+          {hasEditor && importText.trim() && (
+            <Typography role="status" variant="body2" color={replacing ? "warning.main" : "text.secondary"}>
+              {chosenCandidate !== null && candidate && candidates.length > 1 && `已选第 ${chosenCandidate + 1} 版。 `}
+              {replacing && `将替换当前全部 ${project.cues.length} 句歌词。 `}
+              {isLrc ? "保留 LRC 时间，导入后可试听校对。"
+                : canAlign ? "自动打轴会按演唱音频重新生成全曲时间。"
+                  : "主机缺少自动打轴组件，导入后可按键打轴。"}
+            </Typography>
+          )}
+        </Stack>
+        <DialogActions disableSpacing sx={{ flexWrap: "wrap", gap: 1 }}>
+          <Button disabled={Boolean(busy) && busy !== "search"} onClick={closeImport}>
+            {busy === "search" ? "取消搜索" : "取消"}
           </Button>
           {importTab === "video" ? (
             <Button
               variant="contained"
-              disabled={Boolean(busy) || capabilities.ai?.vision === false}
+              disabled={Boolean(busy) || Boolean(activeJob) || capabilities.ai?.vision === false}
               startIcon={busy === "video-lyrics" ? <CircularProgress size={16} color="inherit" /> : undefined}
               onClick={() => void handleRecognizeVideoLyrics()}
             >
               开始识别画面歌词
             </Button>
-          ) : (
-            <Button
-              variant="contained"
-              disabled={Boolean(busy) || !importText.trim()}
-              onClick={() => void handleApplyImportedLyrics()}
-            >
-              {project.cues.length > 0 ? "替换当前工程歌词" : "导入到工程"}
-            </Button>
+          ) : hasEditor && (
+            <>
+              <Button
+                variant={isLrc || !canAlign ? "contained" : "outlined"}
+                disabled={!canImport}
+                startIcon={busy === "import" ? <CircularProgress size={16} color="inherit" /> : undefined}
+                onClick={() => void handleApplyImportedLyrics(false)}
+              >
+                {isLrc ? "按 LRC 时间导入" : replacing ? "仅替换歌词" : "仅导入歌词"}
+              </Button>
+              {!isLrc && canAlign && (
+                <Button
+                  variant="contained"
+                  disabled={!canImport}
+                  startIcon={busy === "import-align" ? <CircularProgress size={16} color="inherit" /> : undefined}
+                  onClick={() => void handleApplyImportedLyrics(true)}
+                >
+                  {replacing ? "替换并自动打轴" : "导入并自动打轴"}
+                </Button>
+              )}
+            </>
           )}
         </DialogActions>
       </Dialog>
 
       {/* AI Forced Alignment */}
       <Dialog open={alignDialogOpen} onClose={() => !busy && setAlignDialogOpen(false)} maxWidth="xs" fullWidth>
-        <DialogTitle>AI 自动歌词打轴</DialogTitle>
+        <DialogTitle>AI 自动打轴</DialogTitle>
         <DialogContent>
           {error && (
             <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>
@@ -532,23 +593,25 @@ export default function LyricsDialogs({
           )}
           <Stack spacing={2} sx={{ pt: 1 }}>
             <Typography variant="body2" color="text.secondary">
-              使用本地语音模型将文字与演唱音频逐词对齐，自动生成卡拉 OK 扫字时间。
+              按本地演唱音频重新生成所选范围的时间轴。完成后可试听并逐句确认。
             </Typography>
+            {!canAlign && <Alert severity="warning">主机缺少自动打轴组件，可使用「按键打轴」。</Alert>}
             <TextField
               select
               size="small"
-              label="对齐范围"
+              disabled={Boolean(busy)}
+              label="打轴范围"
               value={alignScope}
               onChange={(e) => setAlignScope(e.target.value as typeof alignScope)}
             >
-              <MenuItem value="all">全曲所有歌词</MenuItem>
-              <MenuItem value="uncertain">仅未打点或低置信度的句子</MenuItem>
-              <MenuItem value="current">仅当前选中的第 {selected + 1} 句</MenuItem>
-              <MenuItem value="role">仅当前角色（{roleLabels[cue?.role || "lead"]}）</MenuItem>
+              <MenuItem value="all">全曲（{project.cues.length} 句）</MenuItem>
+              <MenuItem value="uncertain" disabled={!uncertainCount}>仅时间轴待核对（{uncertainCount} 句）</MenuItem>
+              <MenuItem value="current" disabled={!cue}>仅当前选中的第 {selected + 1} 句</MenuItem>
+              <MenuItem value="role" disabled={!cue}>仅当前角色（{roleLabels[cue?.role || "lead"]}）</MenuItem>
             </TextField>
             <FormControlLabel
-              control={<Checkbox checked={alignTrusted} onChange={(_, v) => setAlignTrusted(v)} />}
-              label="歌词无错漏字（使用宽松匹配窗口）"
+              control={<Checkbox disabled={Boolean(busy)} checked={alignTrusted} onChange={(_, v) => setAlignTrusted(v)} />}
+              label="已核对文字和演唱顺序"
             />
           </Stack>
         </DialogContent>
@@ -556,15 +619,18 @@ export default function LyricsDialogs({
           <Button disabled={Boolean(busy)} onClick={() => setAlignDialogOpen(false)}>
             取消
           </Button>
-          <Button variant="contained" disabled={Boolean(busy)} onClick={() => void handleRunAlign()}>
-            开始对齐
+          <Button variant="contained"
+            disabled={Boolean(busy || activeJob) || !canAlign || !project.cues.length ||
+              (alignScope === "uncertain" && !uncertainCount) || (["role", "current"].includes(alignScope) && !cue)}
+            onClick={() => void handleRunAlign()}>
+            {busy === "align" ? "正在准备…" : "开始打轴"}
           </Button>
         </DialogActions>
       </Dialog>
 
       {/* Singer Roles & Colors */}
       <Dialog open={singerDialogOpen} onClose={() => !busy && setSingerDialogOpen(false)} maxWidth="sm" fullWidth>
-        <DialogTitle>男女声与合唱角色管理</DialogTitle>
+        <DialogTitle>演唱角色管理</DialogTitle>
         <DialogContent>
           {error && (
             <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>
@@ -572,7 +638,7 @@ export default function LyricsDialogs({
             </Alert>
           )}
           <Stack spacing={2.5} sx={{ pt: 1 }}>
-            {!hasTimedCues && (
+            {singerMode !== "off" && !hasTimedCues && (
               <Alert
                 severity="warning"
                 action={
@@ -596,30 +662,34 @@ export default function LyricsDialogs({
               </Alert>
             )}
             <div>
-              <Typography variant="subtitle2" sx={{ mb: 1 }}>
-                AI 自动识别每句演唱角色
-              </Typography>
               <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5}>
                 <TextField
                   select
                   size="small"
-                  label="识别方式"
+                  label="演唱方式"
                   value={singerMode}
                   onChange={(e) => setSingerMode(e.target.value as typeof singerMode)}
                   fullWidth
                 >
+                  <MenuItem value="off">单人演唱（不区分男女声）</MenuItem>
                   <MenuItem value="gender">区分男声 / 女声 / 合唱</MenuItem>
                   <MenuItem value="voices">区分同性别多名演唱者（推荐 · 3D-Speaker）</MenuItem>
                   <MenuItem value="references">多参考声纹库匹配（3D-Speaker）</MenuItem>
                 </TextField>
                 <Button
                   variant="contained"
-                  disabled={!hasTimedCues || Boolean(busy) || Boolean(activeJob)}
+                  disabled={(singerMode !== "off" && !hasTimedCues) || Boolean(busy) || Boolean(activeJob)}
                   sx={{ whiteSpace: "nowrap" }}
                   onClick={async () => {
                     setBusy("singers");
                     setError("");
                     try {
+                      if (singerMode === "off") {
+                        commitProject(singleSingerProject(project));
+                        setSingerDialogOpen(false);
+                        setMessage("已切换为单人演唱，可用 Ctrl+Z 撤销。");
+                        return;
+                      }
                       const reqs: OperationRequest[] = [];
                       if (singerMode !== "references" && (!project.stems?.male || !project.stems?.female)) {
                         reqs.push({ id: "separate", model_id: "gender" });
@@ -647,9 +717,14 @@ export default function LyricsDialogs({
                     }
                   }}
                 >
-                  开始识别
+                  {singerMode === "off" ? "应用" : "开始识别"}
                 </Button>
               </Stack>
+              {singerMode === "off" && (
+                <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+                  全曲统一为主唱，清除男女声、合唱标记及角色混音。保留和声、歌词、时间轴和原始分轨。可撤销。
+                </Typography>
+              )}
             </div>
 
             {Object.keys(project.singers || {}).length > 0 && (
@@ -800,6 +875,17 @@ export default function LyricsDialogs({
                   />
                 }
                 label="提前预告下一句歌词"
+              />
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    checked={style.countdown ?? true}
+                    onChange={(_, checked) =>
+                      commitProject({ ...project, subtitle_style: { ...style, countdown: checked } })
+                    }
+                  />
+                }
+                label="开唱前和长间奏后的三点提示"
               />
               <FormControlLabel
                 control={

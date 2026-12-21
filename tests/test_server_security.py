@@ -68,6 +68,7 @@ def test_cast_ticket_is_asset_expiry_and_renderer_scoped(client, tmp_path, monke
         return {'device_id': identifier, 'action': 'play'}
 
     monkeypatch.setattr(app.state.caster, 'cast', cast)
+    assert client.put('/api/cast/trust', json={'device_id': 'fake-renderer', 'address': RENDERER}).status_code == 200
     response = client.post('/api/cast', json={'device_id': 'fake-renderer', 'asset_id': asset['id']})
     assert response.status_code == 200
     path = urlsplit(calls[0]).path

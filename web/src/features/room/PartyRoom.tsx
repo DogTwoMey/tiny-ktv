@@ -10,8 +10,9 @@ import {
   DialogTitle,
   FormControlLabel,
   IconButton,
+  Menu,
+  MenuItem,
   Slider,
-  Snackbar,
   Stack,
   Tab,
   Tabs,
@@ -23,23 +24,22 @@ import {
   ArrowDownwardRounded,
   ArrowUpwardRounded,
   CastConnectedRounded,
-  CheckCircleOutlineRounded,
   CheckRounded,
   ClearAllRounded,
   DeleteOutlineRounded,
   DragIndicatorRounded,
   LibraryMusicRounded,
   MicRounded,
+  MoreHorizRounded,
   PlayArrowRounded,
   PlaylistAddRounded,
-  QrCode2Rounded,
   ReplayRounded,
   SkipNextRounded,
   SkipPreviousRounded,
   TuneRounded,
   VerticalAlignTopRounded,
 } from "@mui/icons-material";
-import { ApiError, api, del, post } from "../../api";
+import { ApiError, api, post } from "../../api";
 import { libraryProjects } from "../../jobs";
 import {
   moveQueuedEntry,
@@ -55,17 +55,12 @@ import {
 import Player from "../../Player";
 import { trackPresets } from "../../trackAudio";
 import { hasAvailableSource, type Asset, type PlaybackClock, type Project, type Settings, type StudioCapabilities } from "../../types";
-import CastPanel from "./CastPanel";
-import OutputControls from "./OutputControls";
+import { isPlayable, matchesSong } from "../library/songSearch";
+import type { CastLibrary } from "./CastPicker";
+import RoomConnections from "./RoomConnections";
+import "./room.css";
 
-interface PartySession {
-  id: string;
-  expires: number;
-  url?: string;
-  qr?: string;
-}
-
-interface Props {
+interface Props extends Pick<CastLibrary, "jobs" | "onJob" | "preflight"> {
   assets: Asset[];
   queue?: SingingQueue;
   settings: Settings;
@@ -78,10 +73,38 @@ interface Props {
   onOpenStudio: (asset: Asset) => void;
   goLibrary: () => void;
   setCurrentId: (id: string) => void;
+  onRefresh?: () => Promise<void>;
+}
+
+// Resolve the active playable asset, synthesizing a fallback record if library state lags behind queue state.
+export function resolvePlayableAsset(current: SingingEntry | undefined, assets: Asset[]): Asset | undefined {
+  if (!current) return undefined;
+  const source = assets.find((a) => a.id === current.asset_id);
+  if (current.prepared_asset_id) {
+    return (
+      assets.find((a) => a.id === current.prepared_asset_id) || {
+        id: current.prepared_asset_id,
+        title: source?.title || "正在准备曲目…",
+        kind: "video",
+        created_at: 0,
+      }
+    );
+  }
+  return (
+    source || {
+      id: current.asset_id,
+      title: "正在准备曲目…",
+      kind: "project",
+      created_at: 0,
+    }
+  );
 }
 
 export default function PartyRoom({
   assets,
+  jobs,
+  onJob,
+  preflight,
   queue,
   settings,
   capabilities,
@@ -93,20 +116,23 @@ export default function PartyRoom({
   onOpenStudio,
   goLibrary,
   setCurrentId,
+  onRefresh,
 }: Props) {
-  const [project, setProject] = useState<Project | null>(null);
+  const [loadedProject, setLoadedProject] = useState<{ assetId: string; editedAt?: number; value: Project } | null>(
+    null,
+  );
+  const [projectError, setProjectError] = useState("");
+  const [projectRetrySeq, setProjectRetrySeq] = useState(0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<SingingEntry>();
   const [stems, setStems] = useState<{ id: string; label: string; available: boolean }[]>([]);
   const [stemLoading, setStemLoading] = useState(false);
-  const [choosing, setChoosing] = useState(false);
+  const [dialog, setDialog] = useState<"connections" | "picker" | "clear">();
   const [query, setQuery] = useState("");
-  const [joining, setJoining] = useState<PartySession>();
   const [autoPlayId, setAutoPlayId] = useState("");
-  const [showCast, setShowCast] = useState(false);
   const [queueTab, setQueueTab] = useState<"queue" | "history">("queue");
-  const [seekCmd, setSeekCmd] = useState<{ time: number; key: number }>();
+  const [actions, setActions] = useState<{ id: string; anchor: HTMLElement }>();
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; position: "before" | "after" } | null>(null);
 
@@ -120,6 +146,7 @@ export default function PartyRoom({
   const nextSong = useMemo(() => nextEntry(entries), [entries]);
   const pendingEntries = useMemo(() => entries.filter((e) => e.status === "pending"), [entries]);
   const queuedEntries = useMemo(() => entries.filter((e) => e.status === "queued"), [entries]);
+  const actionIndex = actions ? queuedEntries.findIndex(entry => entry.id === actions.id) : -1;
   const historyEntries = useMemo(
     () => entries.filter((e) => ["completed", "skipped", "rejected"].includes(e.status)).reverse(),
     [entries],
@@ -127,9 +154,12 @@ export default function PartyRoom({
 
   const assetTitle = (assetId?: string) => assets.find((a) => a.id === assetId)?.title || "歌曲已被移除";
   const source = assets.find((a) => a.id === current?.asset_id);
-  const playable =
-    assets.find((a) => a.id === current?.prepared_asset_id) || (current?.prepared_asset_id ? undefined : source);
-  const singableSongs = libraryProjects(assets).filter((a) => a.kind !== "bundle");
+  const playable = resolvePlayableAsset(current, assets);
+  const project = loadedProject && loadedProject.assetId === current?.asset_id ? loadedProject.value : null;
+  const singableSongs = useMemo(() => libraryProjects(assets).filter(isPlayable), [assets]);
+  const matchingSongs = useMemo(() => singableSongs.filter(song => matchesSong(song, query)), [singableSongs, query]);
+  const editingAsset = assets.find(item => item.id === editing?.asset_id);
+  const canMix = editingAsset?.kind === "project";
 
   // #region Queue commands
   const command = async (operation: string, values: Record<string, unknown> = {}, silent422 = false) => {
@@ -154,7 +184,7 @@ export default function PartyRoom({
     } catch (cause) {
       pendingCommand.current = null;
       if (silent422 && cause instanceof ApiError && cause.status === 422) {
-        return undefined;
+        return null;
       }
       if (cause instanceof ApiError && cause.status === 422 && ["previous", "switch", "clear_history"].includes(operation)) {
         setError("后端服务尚未重启以加载新接口，请重启 start.cmd 后重试该功能。");
@@ -209,7 +239,7 @@ export default function PartyRoom({
       return;
     }
     // NOTE: Fallback for an un-restarted backend that predates the atomic "switch" operation.
-    if (target?.status === "queued" && !inFlight.current) {
+    if (saved === null && target?.status === "queued" && !inFlight.current) {
       inFlight.current = true;
       setBusy(true);
       setError("");
@@ -245,7 +275,7 @@ export default function PartyRoom({
   const clearHistory = async () => {
     if (!queue || !historyEntries.length) return;
     const saved = await command("clear_history", {}, true);
-    if (saved) return;
+    if (saved !== null) return;
     // NOTE: Fallback for an un-restarted backend that predates "clear_history".
     if (!inFlight.current) {
       inFlight.current = true;
@@ -272,17 +302,14 @@ export default function PartyRoom({
     }
   };
 
-  const replayCurrent = () => {
-    setSeekCmd((prev) => ({ time: 0, key: (prev?.key ?? 0) + 1 }));
-  };
-
   const quickPickAndStart = async (song: Asset) => {
     setBusy(true);
     setError("");
     try {
       const saved = await onAdd(song);
       if (!saved) return;
-      setChoosing(false);
+      setDialog(undefined);
+      setQueueTab("queue");
       if (!saved.entries.some((entry) => ["current", "preparing"].includes(entry.status))) {
         const entry = saved.entries.at(-1);
         if (entry) {
@@ -346,33 +373,65 @@ export default function PartyRoom({
 
   // #region Effects
   useEffect(() => {
-    let active = true;
-    setProject(null);
-    if (source?.kind === "project") {
-      void api<Project>(`/assets/${source.id}/project`)
-        .then((p) => {
-          if (active) setProject(p);
-        })
-        .catch((cause) => {
-          if (active) setError((cause as Error).message);
-        });
+    setCurrentId(current?.asset_id || "");
+  }, [current?.asset_id]);
+
+  useEffect(() => {
+    if (!current || !onRefresh) return;
+    const missingSource = !assets.some((a) => a.id === current.asset_id);
+    const missingPrepared = Boolean(
+      current.prepared_asset_id && !assets.some((a) => a.id === current.prepared_asset_id),
+    );
+    if (missingSource || missingPrepared) {
+      void onRefresh();
     }
-    setCurrentId(source?.id || "");
+  }, [current?.asset_id, current?.prepared_asset_id, assets, onRefresh]);
+
+  useEffect(() => {
+    setProjectError("");
+  }, [current?.id, current?.asset_id]);
+
+  useEffect(() => {
+    if (!current || suspended || (source && source.kind !== "project")) return;
+    if (loadedProject?.assetId === current.asset_id && loadedProject.editedAt === source?.edited_at) return;
+    let active = true;
+    const targetId = current.asset_id;
+    const editedAt = source?.edited_at;
+    setProjectError("");
+    void api<Project>(`/assets/${targetId}/project`)
+      .then((p) => {
+        if (!active) return;
+        setLoadedProject({ assetId: targetId, editedAt, value: p });
+        setProjectError("");
+      })
+      .catch((cause) => {
+        if (active) setProjectError((cause as Error).message);
+      });
     return () => {
       active = false;
     };
-  }, [current?.id, source?.id]);
+  }, [
+    current?.id,
+    current?.asset_id,
+    current?.status,
+    source?.id,
+    source?.kind,
+    source?.edited_at,
+    suspended,
+    projectRetrySeq,
+    loadedProject?.assetId,
+    loadedProject?.editedAt,
+  ]);
 
   useEffect(() => {
     let active = true;
     setStems([]);
-    const target = assets.find((item) => item.id === editing?.asset_id);
-    if (target?.kind !== "project") {
+    if (editingAsset?.kind !== "project") {
       setStemLoading(false);
       return;
     }
     setStemLoading(true);
-    void api<{ stems: typeof stems }>(`/assets/${target.id}/production`)
+    void api<{ stems: typeof stems }>(`/assets/${editingAsset.id}/production`)
       .then((value) => {
         if (active) setStems(value.stems);
       })
@@ -385,15 +444,19 @@ export default function PartyRoom({
     return () => {
       active = false;
     };
-  }, [editing?.asset_id, assets]);
+  }, [editingAsset?.id, editingAsset?.kind, editingAsset?.edited_at]);
 
   useEffect(() => {
-    if (suspended) setAutoPlayId("");
+    if (suspended) {
+      setAutoPlayId("");
+      setDialog(undefined);
+      setEditing(undefined);
+      setActions(undefined);
+    }
   }, [suspended]);
 
   useEffect(() => {
     clock.current = { time: 0, playing: false, rate: current?.rate || 1 };
-    setSeekCmd(undefined);
   }, [current?.id]);
 
   useEffect(() => {
@@ -417,202 +480,116 @@ export default function PartyRoom({
     };
   }, [current?.id, current?.status, suspended]);
 
-  useEffect(() => {
-    void api<PartySession[]>("/party/sessions")
-      .then((list) => {
-        if (list[0]) setJoining(list[0]);
-      })
-      .catch(() => {});
-  }, []);
   // #endregion
 
-  const activeQueueBadge = (current ? 1 : 0) + queuedEntries.length + pendingEntries.length;
+  const problem = error && <Alert severity="error" onClose={() => setError("")}>{error}</Alert>;
 
   return (
     <div className="stage-page page-enter">
       <div className="section-heading">
-        <div>
-          <Typography variant="h4">KTV 欢唱房</Typography>
-          <Typography color="text.secondary">
-            实时消原唱跟唱、多人排队点歌、手机扫码点歌台与双屏/包厢大屏投屏。
-          </Typography>
-        </div>
-        <Stack direction="row" spacing={1}>
-          <Button variant="outlined" startIcon={<CastConnectedRounded />} onClick={() => setShowCast((v) => !v)}>
-            {showCast ? "收起包厢投屏" : "连接包厢大屏"}
-          </Button>
-          <Button variant="contained" startIcon={<PlaylistAddRounded />} onClick={() => setChoosing(true)}>
-            点歌选曲
-          </Button>
+        <Typography variant="h4">欢唱房</Typography>
+        <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
+          <Tooltip describeChild title="大屏投屏、第二屏与扫码点歌">
+            <Button variant="outlined" startIcon={<CastConnectedRounded />} aria-haspopup="dialog"
+              onClick={() => setDialog("connections")}>
+              设备与邀请
+            </Button>
+          </Tooltip>
+          {singableSongs.length > 0 && (
+            <Button variant="contained" startIcon={<PlaylistAddRounded />} aria-haspopup="dialog"
+              onClick={() => { setQuery(""); setDialog("picker"); }}>
+              点歌
+            </Button>
+          )}
         </Stack>
       </div>
 
-      {error && (
-        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>
-          {error}
-        </Alert>
-      )}
+      {!editing && dialog !== "picker" && problem}
 
       <div className="stage-grid">
-        <Stack spacing={2.5}>
+        <Stack className="room-stage" spacing={1.5}>
           {current ? (
-            <div className="panel stage-now-header">
-              <div className="stage-now-meta">
-                <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap", mb: 0.75 }}>
-                  <Chip
-                    size="small"
-                    color="secondary"
-                    icon={<MicRounded />}
-                    label={current.status === "preparing" ? "正在准备" : "正在演唱"}
-                  />
-                  {current.singer && <Chip size="small" variant="outlined" label={`演唱：${current.singer}`} />}
-                  <Chip
-                    size="small"
-                    variant="outlined"
-                    label={`${current.key === 0 ? "原调" : `${current.key > 0 ? "+" : ""}${current.key} 半音`} · ${current.rate}×`}
-                  />
-                  {nextSong && (
-                    <Typography variant="caption" color="text.secondary" noWrap sx={{ maxWidth: 260 }}>
-                      下一首：{assetTitle(nextSong.asset_id)}
-                    </Typography>
-                  )}
-                </Stack>
-                <Typography variant="h5" noWrap>
-                  {source?.title || "正在准备曲目…"}
-                </Typography>
+            <div className="room-now">
+              <div className="room-track">
+                <Chip size="small" color="secondary" icon={<MicRounded />}
+                  label={current.status === "preparing" ? "正在准备" : "正在演唱"} />
+                <Typography variant="h6" noWrap title={source?.title}>{source?.title || "正在准备曲目…"}</Typography>
               </div>
-
-              <div className="stage-transport">
-                <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", alignItems: "center" }}>
-                  <Tooltip title={prevSong ? `上一首：${assetTitle(prevSong.asset_id)}` : "暂无上一首"}>
-                    <span>
-                      <Button
-                        size="small"
-                        variant="outlined"
-                        startIcon={<SkipPreviousRounded />}
-                        disabled={busy || !prevSong}
-                        onClick={() => void goPrevious()}
-                      >
-                        上一首
-                      </Button>
-                    </span>
-                  </Tooltip>
-                  <Tooltip title="从头重唱当前歌曲">
-                    <span>
-                      <Button
-                        size="small"
-                        variant="outlined"
-                        startIcon={<ReplayRounded />}
-                        disabled={busy || current.status !== "current"}
-                        onClick={replayCurrent}
-                      >
-                        重唱
-                      </Button>
-                    </span>
-                  </Tooltip>
-                  <Tooltip title={nextSong ? `切到下一首：${assetTitle(nextSong.asset_id)}` : "结束当前演唱"}>
-                    <span>
-                      <Button
-                        size="small"
-                        variant="contained"
-                        startIcon={<SkipNextRounded />}
-                        disabled={busy}
-                        onClick={() => void finishCurrent("skip", true)}
-                      >
-                        {nextSong ? "切歌 / 下一首" : "结束本首"}
-                      </Button>
-                    </span>
-                  </Tooltip>
-                  <Button
-                    size="small"
-                    variant="outlined"
-                    startIcon={<CheckCircleOutlineRounded />}
-                    disabled={busy}
-                    onClick={() => void finishCurrent("finish", true)}
-                  >
-                    唱完切下首
-                  </Button>
-                </Stack>
-
-                <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", alignItems: "center" }}>
-                  <Button
-                    size="small"
-                    startIcon={<TuneRounded />}
-                    disabled={busy}
-                    onClick={() => setEditing({ ...current, gains: { ...current.gains } })}
-                  >
-                    升降调 / 调音
-                  </Button>
-                  {source && source.kind !== "bundle" && (
-                    <Button size="small" onClick={() => onOpenStudio(source)}>
-                      进工作台调伴奏/歌词
+              <Stack direction="row" sx={{ alignItems: "center", flexWrap: "wrap", gap: 1 }}>
+                <Typography variant="body2" color="text.secondary" sx={{ mr: "auto", overflowWrap: "anywhere" }}>
+                  {current.singer && `${current.singer} · `}
+                  {current.key === 0 ? "原调" : `${current.key > 0 ? "+" : ""}${current.key} 半音`}
+                </Typography>
+                <Button size="small" startIcon={<TuneRounded />} disabled={busy}
+                  onClick={() => setEditing({ ...current, gains: { ...current.gains } })}>
+                  调音
+                </Button>
+                {source && source.kind !== "bundle" && (
+                  <Button size="small" onClick={() => onOpenStudio(source)}>编辑歌曲</Button>
+                )}
+              </Stack>
+              <div className="room-transport">
+                <Tooltip title={prevSong ? `上一首：${assetTitle(prevSong.asset_id)}` : "暂无上一首"}>
+                  <span>
+                    <Button size="small" variant="outlined" startIcon={<SkipPreviousRounded />}
+                      disabled={busy || !prevSong} onClick={() => void goPrevious()}>
+                      上一首
                     </Button>
-                  )}
-                </Stack>
+                  </span>
+                </Tooltip>
+                <Tooltip describeChild title={nextSong ? `跳过本首，播放：${assetTitle(nextSong.asset_id)}` : "跳过当前歌曲"}>
+                  <Button size="small" variant="outlined" startIcon={<SkipNextRounded />}
+                    disabled={busy} onClick={() => void finishCurrent("skip", true)}>
+                    跳过
+                  </Button>
+                </Tooltip>
+                <Button size="small" variant="contained" disabled={busy} onClick={() => void finishCurrent("finish", true)}>
+                  {nextSong ? "唱完切下首" : "唱完"}
+                </Button>
               </div>
             </div>
           ) : (
-            <div className="panel empty-state">
-              <MicRounded sx={{ fontSize: 44, color: "secondary.main" }} />
-              <Typography variant="h5">
-                {nextSong ? "队列中已有待唱歌曲" : "舞台已就绪，点一首歌开唱吧"}
-              </Typography>
-              <Typography color="text.secondary">
-                {nextSong
-                  ? `下一首准备开唱：${assetTitle(nextSong.asset_id)}`
-                  : singableSongs.length
-                    ? "从下方快速选一首曲库里的歌立即开唱，或让朋友用手机扫码点歌。"
-                    : hasAvailableSource(capabilities)
-                      ? "曲库里还没有歌曲，先去曲库粘贴视频链接或上传本地歌曲吧。"
-                      : "曲库里还没有歌曲，先去曲库上传本地音视频歌曲吧。"}
-              </Typography>
-
-              {(nextSong || prevSong) && (
-                <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", justifyContent: "center", mt: 1 }}>
-                  {prevSong && (
-                    <Button
-                      variant="outlined"
-                      startIcon={<SkipPreviousRounded />}
-                      disabled={busy}
-                      onClick={() => void goPrevious()}
-                    >
-                      返回上一首：{assetTitle(prevSong.asset_id)}
-                    </Button>
-                  )}
-                  {nextSong && (
-                    <Button
-                      variant="contained"
-                      startIcon={<PlayArrowRounded />}
-                      disabled={busy}
-                      onClick={() => void startEntry(nextSong.id)}
-                    >
-                      开始演唱：{assetTitle(nextSong.asset_id)}
-                    </Button>
-                  )}
-                </Stack>
-              )}
-
-              {singableSongs.length > 0 ? (
-                <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", justifyContent: "center", mt: 1 }}>
-                  {singableSongs.slice(0, 4).map((song) => (
-                    <Button
-                      key={song.id}
-                      variant="outlined"
-                      size="small"
-                      startIcon={<PlayArrowRounded />}
-                      disabled={busy}
-                      onClick={() => void quickPickAndStart(song)}
-                    >
-                      {song.title}
-                    </Button>
-                  ))}
-                  <Button variant={nextSong ? "text" : "contained"} size="small" onClick={() => setChoosing(true)}>
-                    查看全部 {singableSongs.length} 首…
+            <div className="panel empty-state room-idle">
+              <MicRounded sx={{ fontSize: 40, color: "secondary.main" }} />
+              {!queue ? (
+                <Typography color="text.secondary">正在同步点歌队列…</Typography>
+              ) : nextSong ? (
+                <>
+                  <Typography variant="body2" color="text.secondary">
+                    下一首{nextSong.singer ? ` · ${nextSong.singer}` : ""}
+                  </Typography>
+                  <Typography variant="h5">{assetTitle(nextSong.asset_id)}</Typography>
+                  <Button variant="contained" startIcon={<PlayArrowRounded />} disabled={busy}
+                    onClick={() => void startEntry(nextSong.id)}>
+                    开始演唱
                   </Button>
-                </Stack>
+                </>
+              ) : singableSongs.length ? (
+                <>
+                  <Typography variant="h5">选一首歌开唱</Typography>
+                  <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap", justifyContent: "center" }}>
+                    {singableSongs.slice(0, 4).map(song => (
+                      <Button key={song.id} variant="outlined" startIcon={<PlayArrowRounded />}
+                        disabled={busy} onClick={() => void quickPickAndStart(song)}>
+                        {song.title}
+                      </Button>
+                    ))}
+                  </Stack>
+                </>
               ) : (
-                <Button variant="contained" startIcon={<LibraryMusicRounded />} onClick={goLibrary}>
-                  前往曲库添加第一首歌
+                <>
+                  <Typography variant="h5">曲库里还没有可唱的歌</Typography>
+                  <Typography color="text.secondary">
+                    {hasAvailableSource(capabilities) ? "粘贴视频链接或上传本地音视频，制作第一首歌。" : "上传本地音视频，制作第一首歌。"}
+                  </Typography>
+                  <Button variant="contained" startIcon={<LibraryMusicRounded />} onClick={goLibrary}>
+                    去曲库添加歌曲
+                  </Button>
+                </>
+              )}
+              {prevSong && (
+                <Button startIcon={<SkipPreviousRounded />} disabled={busy} onClick={() => void goPrevious()}>
+                  返回上一首：{assetTitle(prevSong.asset_id)}
                 </Button>
               )}
             </div>
@@ -622,137 +599,52 @@ export default function PartyRoom({
             <Alert severity="info">正在为本次演唱实时合成升降调与伴唱音轨，请稍候几秒…</Alert>
           )}
 
-          {current?.status === "current" && playable && (source?.kind !== "project" || project) && (
+          {projectError && current?.status === "current" && (!source || source.kind === "project") && !project && (
+            <Alert
+              severity="warning"
+              action={
+                <Button color="inherit" size="small" onClick={() => setProjectRetrySeq((n) => n + 1)}>
+                  重试
+                </Button>
+              }
+            >
+              歌词与分轨信息加载失败（{projectError}），当前先以基础视频模式播放。
+            </Alert>
+          )}
+
+          {current?.status === "current" && playable && (
             <Player
               key={current.id}
               asset={playable}
               project={project}
               settings={settings}
-              seek={seekCmd}
               initialTime={0}
               initialRate={current.rate}
               autoPlay={!suspended && (autoPlayId === current.id || autoPlayEntry === current.id)}
               suspended={suspended}
-              keyboardEnabled={keyboardEnabled}
+              collapseMixer
+              keyboardEnabled={keyboardEnabled !== false && !dialog && !editing && actionIndex < 0}
               onClock={(value) => {
                 clock.current = value;
               }}
               onEnded={() => void finishCurrent("finish", settings.auto_play_next)}
             />
           )}
-
-          <OutputControls asset={current?.status === "current" ? playable : undefined} clock={clock} />
-
-          {showCast && <CastPanel asset={current?.status === "current" ? playable : undefined} assets={assets} />}
-
-          {/* Mobile Guest Jukebox Card */}
-          <section className="panel" style={{ padding: 20 }}>
-            <div className="section-heading">
-              <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
-                <QrCode2Rounded color="secondary" />
-                <div>
-                  <Typography variant="h6">手机扫码点歌台</Typography>
-                  <Typography variant="body2" color="text.secondary">
-                    朋友无需安装任何 App，用微信或系统相机扫码即可搜歌、点歌、选升降调。
-                  </Typography>
-                </div>
-              </Stack>
-              <Button
-                variant="outlined"
-                size="small"
-                disabled={busy || capabilities.lan === false}
-                onClick={async () => {
-                  setBusy(true);
-                  setError("");
-                  try {
-                    const session = await post<PartySession>("/party/sessions");
-                    setJoining(session);
-                  } catch (cause) {
-                    setError((cause as Error).message);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                生成点歌二维码
-              </Button>
-            </div>
-
-            {capabilities.lan === false ? (
-              <Alert severity="info">
-                当前以单机模式（127.0.0.1）运行，仅供本机浏览器使用。如需让同一 Wi-Fi 下的手机扫码点歌，请使用{" "}
-                <code>start.cmd --lan</code> 启动服务。
-              </Alert>
-            ) : joining?.qr ? (
-              <Stack direction={{ xs: "column", sm: "row" }} spacing={2.5} sx={{ alignItems: "center", mt: 1 }}>
-                <img
-                  src={joining.qr}
-                  alt="手机扫码点歌二维码"
-                  width={168}
-                  height={168}
-                  style={{ borderRadius: 12, background: "#fff", padding: 8 }}
-                />
-                <Stack spacing={1} sx={{ flex: 1, width: "100%" }}>
-                  <TextField
-                    size="small"
-                    fullWidth
-                    label="点歌台网页链接"
-                    value={joining.url || ""}
-                    slotProps={{ input: { readOnly: true } }}
-                  />
-                  <Typography variant="caption" color="text.secondary">
-                    有效至 {new Date(joining.expires * 1000).toLocaleTimeString()} · 来宾仅能浏览曲库与提交点歌，无法修改主机文件。
-                  </Typography>
-                  <Button
-                    size="small"
-                    color="warning"
-                    sx={{ alignSelf: "flex-start" }}
-                    onClick={async () => {
-                      try {
-                        await del(`/party/sessions/${joining.id}`);
-                        setJoining(undefined);
-                      } catch (cause) {
-                        setError((cause as Error).message);
-                      }
-                    }}
-                  >
-                    关闭此点歌二维码
-                  </Button>
-                </Stack>
-              </Stack>
-            ) : null}
-          </section>
         </Stack>
 
-        {/* Right Column: Mainstream KTV Queue Panel */}
-        <section className="panel queue-panel">
-          <div className="section-heading" style={{ marginBottom: 8 }}>
-            <div>
-              <Typography variant="h6">已点歌曲（{activeQueueBadge}）</Typography>
-              <Typography variant="caption" color="text.secondary">
-                支持拖动切换位置、一键置顶顶歌与单曲调音
-              </Typography>
-            </div>
-            <Button size="small" variant="outlined" onClick={() => setChoosing(true)}>
-              + 点歌
-            </Button>
-          </div>
-
+        <section className="panel queue-panel" aria-label="点歌队列">
           <Tabs
             value={queueTab}
             onChange={(_, value: "queue" | "history") => setQueueTab(value)}
             variant="fullWidth"
             className="queue-tabs"
+            aria-label="点歌队列"
           >
-            <Tab value="queue" label={`待唱队列 (${activeQueueBadge})`} />
-            <Tab value="history" label={`已唱历史 (${historyEntries.length})`} />
+            <Tab value="queue" label={`待唱 ${queuedEntries.length}${pendingEntries.length ? ` · 待审核 ${pendingEntries.length}` : ""}`} />
+            <Tab value="history" label={`历史 ${historyEntries.length}`} />
           </Tabs>
 
-          {!queue ? (
-            <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
-              正在同步点歌队列…
-            </Typography>
-          ) : queueTab === "queue" ? (
+          {!queue ? null : queueTab === "queue" ? (
             <Stack spacing={1} sx={{ mt: 1.5 }}>
               {pendingEntries.length > 0 && (
                 <div className="queue-section">
@@ -789,37 +681,12 @@ export default function PartyRoom({
                 </div>
               )}
 
-              {current && (
-                <div className="queue-row queue-row-current">
-                  <div className="queue-song">
-                    <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
-                      <Chip size="small" color="secondary" label={current.status === "preparing" ? "准备中" : "演唱中"} />
-                      <span className="queue-song-title">{assetTitle(current.asset_id)}</span>
-                    </Stack>
-                    <small>
-                      {current.singer ? `${current.singer} · ` : ""}
-                      {current.key === 0 ? "原调" : `${current.key > 0 ? "+" : ""}${current.key} 半音`}
-                      {current.rate !== 1 ? ` · ${current.rate}×` : ""}
-                    </small>
-                  </div>
-                  <Tooltip title="升降调 / 调音">
-                    <span>
-                      <IconButton
-                        size="small"
-                        disabled={busy}
-                        onClick={() => setEditing({ ...current, gains: { ...current.gains } })}
-                      >
-                        <TuneRounded fontSize="small" />
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                </div>
-              )}
-
               {queuedEntries.length === 0 ? (
-                <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
-                  {current ? "暂无下一首待唱歌曲，点击「+ 点歌」继续排歌。" : "待唱队列为空，点击「点歌选曲」添加歌曲。"}
-                </Typography>
+                !pendingEntries.length && (
+                  <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
+                    {current ? "暂无下一首，点歌后会排在这里。" : "还没有待唱歌曲。"}
+                  </Typography>
+                )
               ) : (
                 <div className="queue-list">
                   {queuedEntries.map((entry, qIndex) => {
@@ -845,8 +712,8 @@ export default function PartyRoom({
                         </div>
 
                         <div className="queue-song">
-                          <span>
-                            {qIndex === 0 ? "下一首 · " : `${qIndex + 1}. `}
+                          <span title={assetTitle(entry.asset_id)}>
+                            {nextSong?.id === entry.id ? "下一首 · " : `${qIndex + 1}. `}
                             {assetTitle(entry.asset_id)}
                           </span>
                           <small>
@@ -877,19 +744,6 @@ export default function PartyRoom({
                             e.stopPropagation();
                           }}
                         >
-                          <Tooltip title={qIndex === 0 ? "已是下一首" : "置顶（设为下一首）"}>
-                            <span>
-                              <IconButton
-                                size="small"
-                                color={qIndex === 0 ? "default" : "primary"}
-                                disabled={busy || qIndex === 0}
-                                aria-label="置顶"
-                                onClick={() => void command("reorder", { order: pinEntry(queue.entries, entry.id) })}
-                              >
-                                <VerticalAlignTopRounded fontSize="small" />
-                              </IconButton>
-                            </span>
-                          </Tooltip>
                           <Tooltip title={current ? "立即切到这首" : "立即开唱"}>
                             <span>
                               <IconButton
@@ -914,41 +768,12 @@ export default function PartyRoom({
                               </IconButton>
                             </span>
                           </Tooltip>
-                          <Tooltip title="上移">
-                            <span>
-                              <IconButton
-                                size="small"
-                                disabled={busy || qIndex === 0}
-                                aria-label="上移"
-                                onClick={() => void command("reorder", { order: moveQueuedEntry(queue.entries, entry.id, -1) })}
-                              >
-                                <ArrowUpwardRounded fontSize="small" />
-                              </IconButton>
-                            </span>
-                          </Tooltip>
-                          <Tooltip title="下移">
-                            <span>
-                              <IconButton
-                                size="small"
-                                disabled={busy || qIndex === queuedEntries.length - 1}
-                                aria-label="下移"
-                                onClick={() => void command("reorder", { order: moveQueuedEntry(queue.entries, entry.id, 1) })}
-                              >
-                                <ArrowDownwardRounded fontSize="small" />
-                              </IconButton>
-                            </span>
-                          </Tooltip>
-                          <Tooltip title="从队列移除">
-                            <span>
-                              <IconButton
-                                size="small"
-                                disabled={busy}
-                                aria-label="移除"
-                                onClick={() => void command("remove", { entry_id: entry.id })}
-                              >
-                                <DeleteOutlineRounded fontSize="small" />
-                              </IconButton>
-                            </span>
+                          <Tooltip describeChild title="排序或移除">
+                            <IconButton size="small" aria-label={`更多操作：${assetTitle(entry.asset_id)}`}
+                              aria-haspopup="menu" aria-expanded={actions?.id === entry.id} disabled={busy}
+                              onClick={event => setActions({ id: entry.id, anchor: event.currentTarget })}>
+                              <MoreHorizRounded fontSize="small" />
+                            </IconButton>
                           </Tooltip>
                         </Stack>
                       </div>
@@ -961,24 +786,22 @@ export default function PartyRoom({
             <Stack spacing={1} sx={{ mt: 1.5 }}>
               {historyEntries.length > 0 && (
                 <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center", px: 0.5 }}>
-                  <Typography variant="caption" color="text.secondary">
-                    按最近演唱顺序排列
-                  </Typography>
+                  <Typography variant="caption" color="text.secondary">演唱、跳过与婉拒记录</Typography>
                   <Button
                     size="small"
                     color="inherit"
                     startIcon={<ClearAllRounded />}
                     disabled={busy}
-                    onClick={() => void clearHistory()}
+                    onClick={() => setDialog("clear")}
                   >
-                    清空已唱
+                    清空历史
                   </Button>
                 </Stack>
               )}
 
               {historyEntries.length === 0 ? (
                 <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
-                  还没有已唱或跳过的歌曲。
+                  还没有历史记录。
                 </Typography>
               ) : (
                 historyEntries.map((entry) => {
@@ -1043,48 +866,95 @@ export default function PartyRoom({
         </section>
       </div>
 
-      {/* Song Picker Dialog */}
-      <Dialog open={choosing} onClose={() => !busy && setChoosing(false)} fullWidth maxWidth="sm">
+      {queue && actions && actionIndex >= 0 && (
+        <Menu open anchorEl={actions.anchor} onClose={() => setActions(undefined)}
+          onClick={() => setActions(undefined)} slotProps={{ list: { "aria-label": "排序或移除" } }}>
+          <MenuItem disabled={busy || actionIndex === 0}
+            onClick={() => void command("reorder", { order: pinEntry(queue.entries, actions.id) })}>
+            <VerticalAlignTopRounded fontSize="small" sx={{ mr: 1 }} />置顶
+          </MenuItem>
+          <MenuItem disabled={busy || actionIndex === 0}
+            onClick={() => void command("reorder", { order: moveQueuedEntry(queue.entries, actions.id, -1) })}>
+            <ArrowUpwardRounded fontSize="small" sx={{ mr: 1 }} />上移
+          </MenuItem>
+          <MenuItem disabled={busy || actionIndex === queuedEntries.length - 1}
+            onClick={() => void command("reorder", { order: moveQueuedEntry(queue.entries, actions.id, 1) })}>
+            <ArrowDownwardRounded fontSize="small" sx={{ mr: 1 }} />下移
+          </MenuItem>
+          <MenuItem disabled={busy} sx={{ color: "error.main" }}
+            onClick={() => void command("remove", { entry_id: actions.id })}>
+            <DeleteOutlineRounded fontSize="small" sx={{ mr: 1 }} />从队列移除
+          </MenuItem>
+        </Menu>
+      )}
+
+      <RoomConnections
+        open={dialog === "connections" && !suspended}
+        onClose={() => setDialog(undefined)}
+        clock={clock}
+        capabilities={capabilities}
+        asset={current?.status === "current" ? playable : undefined}
+        assets={assets}
+        jobs={jobs}
+        onJob={onJob}
+        preflight={preflight}
+        onRefresh={onRefresh}
+      />
+
+      <Dialog open={dialog === "clear"} onClose={() => setDialog(undefined)} fullWidth maxWidth="xs">
+        <DialogTitle>清空历史记录？</DialogTitle>
+        <DialogContent>将删除 {historyEntries.length} 条演唱、跳过与婉拒记录。曲库与待唱队列会保留。</DialogContent>
+        <DialogActions>
+          <Button autoFocus onClick={() => setDialog(undefined)}>取消</Button>
+          <Button color="error" variant="contained" disabled={busy} onClick={() => {
+            setDialog(undefined);
+            void clearHistory();
+          }}>清空历史</Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={dialog === "picker"} onClose={() => !busy && setDialog(undefined)} fullWidth maxWidth="sm">
         <DialogTitle>从曲库点歌</DialogTitle>
         <DialogContent>
+          {problem}
           <TextField
+            autoFocus
             fullWidth
+            type="search"
             size="small"
-            placeholder="输入歌名搜索…"
+            label="搜索歌名或歌手"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             sx={{ my: 1 }}
           />
           <Stack spacing={1} sx={{ mt: 1.5, maxHeight: 380, overflowY: "auto" }}>
-            {singableSongs
-              .filter((song) => song.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
-              .map((song) => (
-                <Stack
-                  direction="row"
-                  key={song.id}
-                  sx={{ justifyContent: "space-between", gap: 1, alignItems: "center", py: 0.5 }}
+            {matchingSongs.map((song) => (
+              <Stack
+                direction="row"
+                key={song.id}
+                sx={{ justifyContent: "space-between", gap: 1, alignItems: "center", py: 0.5 }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <Typography variant="subtitle2" noWrap>
+                    {song.title}
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {song.artist && `${song.artist} · `}{song.has_stems ? "可切换伴奏" : "原声媒体"}
+                    {song.cue_count ? ` · ${song.cue_count} 句歌词` : ""}
+                  </Typography>
+                </div>
+                <Button
+                  variant={current ? "outlined" : "contained"}
+                  size="small"
+                  disabled={busy}
+                  onClick={() => void quickPickAndStart(song)}
+                  sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <Typography variant="subtitle2" noWrap>
-                      {song.title}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {song.has_stems ? "支持消原唱伴奏" : "原声媒体"}
-                      {song.cue_count ? ` · ${song.cue_count} 句歌词` : ""}
-                    </Typography>
-                  </div>
-                  <Button
-                    variant={current ? "outlined" : "contained"}
-                    size="small"
-                    disabled={busy}
-                    onClick={() => void quickPickAndStart(song)}
-                    sx={{ whiteSpace: "nowrap" }}
-                  >
-                    {current ? "加入队列" : "立即开唱"}
-                  </Button>
-                </Stack>
-              ))}
-            {!singableSongs.some((song) => song.title.toLocaleLowerCase().includes(query.toLocaleLowerCase())) && (
+                  {current ? "加入队列" : "立即开唱"}
+                </Button>
+              </Stack>
+            ))}
+            {!matchingSongs.length && (
               <Typography variant="body2" color="text.secondary" sx={{ py: 2, textAlign: "center" }}>
                 {hasAvailableSource(capabilities)
                   ? "没有找到匹配的歌曲，可前往曲库粘贴视频链接或上传本地歌曲添加新歌。"
@@ -1094,21 +964,22 @@ export default function PartyRoom({
           </Stack>
         </DialogContent>
         <DialogActions>
-          <Button onClick={goLibrary}>去曲库添加新歌</Button>
-          <Button disabled={busy} onClick={() => setChoosing(false)}>
+          <Button disabled={busy} onClick={() => { setDialog(undefined); goLibrary(); }}>去曲库添加新歌</Button>
+          <Button disabled={busy} onClick={() => setDialog(undefined)}>
             关闭
           </Button>
         </DialogActions>
       </Dialog>
 
-      {/* Per-Singer Entry Tuning Dialog */}
       <Dialog open={Boolean(editing)} onClose={() => !busy && setEditing(undefined)} fullWidth maxWidth="sm">
-        <DialogTitle>本次演唱专属调音</DialogTitle>
+        <DialogTitle sx={{ overflowWrap: "anywhere" }}>本次调音 · {editingAsset?.title}</DialogTitle>
         <DialogContent>
           <Stack spacing={2} sx={{ pt: 1 }}>
+            {problem}
             <TextField
               size="small"
               label="演唱者昵称（选填）"
+              slotProps={{ htmlInput: { maxLength: 80 } }}
               value={editing?.singer || ""}
               onChange={(e) => setEditing((v) => v && { ...v, singer: e.target.value })}
             />
@@ -1117,6 +988,7 @@ export default function PartyRoom({
                 size="small"
                 type="number"
                 label="升降调（半音）"
+                disabled={!canMix}
                 value={editing?.key ?? 0}
                 slotProps={{ htmlInput: { min: -12, max: 12 } }}
                 onChange={(e) => setEditing((v) => v && { ...v, key: Number(e.target.value) })}
@@ -1131,7 +1003,7 @@ export default function PartyRoom({
               />
             </div>
 
-            <div>
+            {canMix ? <div>
               <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center", mb: 1 }}>
                 <Typography variant="subtitle2">伴唱声部组合</Typography>
                 <Button size="small" onClick={() => setEditing((v) => v && { ...v, gains: {} })}>
@@ -1195,7 +1067,9 @@ export default function PartyRoom({
                     />
                   </Stack>
                 ))}
-            </div>
+            </div> : (
+              <Typography variant="body2" color="text.secondary">升降调和伴唱声部仅适用于歌曲工程。</Typography>
+            )}
           </Stack>
         </DialogContent>
         <DialogActions>
@@ -1224,17 +1098,6 @@ export default function PartyRoom({
           </Button>
         </DialogActions>
       </Dialog>
-
-      <Snackbar
-        open={Boolean(error)}
-        autoHideDuration={6000}
-        onClose={() => setError("")}
-        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
-      >
-        <Alert severity="error" variant="filled" onClose={() => setError("")}>
-          {error}
-        </Alert>
-      </Snackbar>
     </div>
   );
 }

@@ -137,16 +137,20 @@ class Studio:
         except KeyError:
             return Preferences().model_dump()
 
-    def state(self) -> dict:
-        assets = self.records("asset")
-        titles = {asset["id"]: asset["title"] for asset in assets}
-        jobs = self.records("job")
-        by_id = {asset["id"]: asset for asset in assets}
+    def _linked_assets(self, jobs: list[dict]) -> dict[str, dict]:
+        by_id = {asset["id"]: asset for asset in self.records("asset")}
         for job in jobs:
             source = by_id.get(job.get("source_asset_id"))
             output = by_id.get(job.get("asset_id"))
             if source and output and source["kind"] == "project" and source["id"] != output["id"]:
                 output.setdefault("source_asset_id", source["id"])
+        return by_id
+
+    def state(self) -> dict:
+        jobs = self.records("job")
+        by_id = self._linked_assets(jobs)
+        assets = by_id.values()
+        titles = {asset["id"]: asset["title"] for asset in assets}
         for asset in assets:
             asset["project_id"] = self.project_id(asset["id"], by_id)
         for job in jobs:
@@ -177,6 +181,7 @@ class Studio:
                     public.update(
                         readiness=readiness,
                         todo=todo,
+                        edited_at=summary["edited_at"],
                         duration=summary["duration"],
                         language=summary["language"],
                         artist=summary["artist"],
@@ -185,6 +190,7 @@ class Studio:
                         reviewed_count=summary["reviewed_count"],
                         has_stems=summary["has_stems"],
                         stem_kinds=summary["stem_kinds"],
+                        singers=summary["singers"],
                         singer_count=summary["singer_count"],
                         has_harmony=summary["has_harmony"],
                         musical_key=summary["musical_key"],
@@ -257,6 +263,35 @@ class Studio:
                     path.unlink(missing_ok=True)
         self.notify("state")
 
+    def delete_exports(self, project_id: str, identifiers: list[str]) -> list[str]:
+        with self.lock:
+            if self.get("asset", project_id)["kind"] != "project" or not identifiers:
+                raise ValueError("请选择工程及其成品")
+            if self.asset_busy(project_id):
+                raise Conflict("工程正在处理，请稍后再删除成品")
+            assets = self._linked_assets(self.records("job"))
+            targets = {}
+            for identifier in identifiers:
+                item = assets[identifier]
+                path = Path(item["path"])
+                if (item["kind"] not in ("audio", "video", "bundle")
+                        or item.get("source_asset_id") != project_id or self.project_id(identifier, assets) != project_id
+                        or path.parent.resolve() != self.output.resolve() or path.is_symlink()):
+                    raise ValueError("只能删除该工程在曲库中生成的成品")
+                targets[identifier] = path
+
+            failed = []
+            with self.store.db:
+                for identifier, path in targets.items():
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        failed.append(identifier)
+                        continue
+                    self.store.db.execute("DELETE FROM records WHERE kind='asset' AND id=?", (identifier,))
+        self.notify("state")
+        return failed
+
     def asset_busy(self, identifier: str) -> bool:
         with self.lock:
             assets = {asset["id"]: asset for asset in self.records("asset")}
@@ -270,12 +305,7 @@ class Studio:
 
     def project_id(self, identifier: str, assets: dict[str, dict] | None = None) -> str:
         if assets is None:
-            assets = {asset["id"]: asset for asset in self.records("asset")}
-            for job in self.records("job"):
-                source = assets.get(job.get("source_asset_id"))
-                output = assets.get(job.get("asset_id"))
-                if source and output and source["kind"] == "project" and source["id"] != output["id"]:
-                    output.setdefault("source_asset_id", source["id"])
+            assets = self._linked_assets(self.records("job"))
         seen: set[str] = set()
         while identifier in assets and identifier not in seen:
             seen.add(identifier)
@@ -397,6 +427,9 @@ class Studio:
             if not isinstance(updated.get("cues"), list):
                 raise ValueError("字幕行数无效")
 
+            single_singer = updated.get("singer_mode") == "off" and not updated.get("singers") and all(
+                isinstance(cue, dict) and cue.get("role", "lead") == "lead" for cue in updated["cues"]
+            )
             originals = {(c["start"], c["end"], cue_text(c), c.get("role", "lead")): c for c in current["cues"]}
             timed_originals: dict[tuple, list[dict]] = {}
             for old in current["cues"]:
@@ -425,13 +458,18 @@ class Studio:
                     invalidate_word_timing(cue, original)
                     if provisional and "alignment" not in cue:
                         cue["alignment"] = provisional
-                if original and (cue.get("words") != original.get("words") or cue.get("role", "lead") != original.get("role", "lead")):
+                if original and (
+                    cue.get("words") != original.get("words")
+                    or (not single_singer and cue.get("role", "lead") != original.get("role", "lead"))
+                ):
                     cue["reviewed"] = False
 
             validate(updated)
             asset = self.get("asset", identifier)
             path = Path(asset["path"])
-            if self.identity_cue_digest(updated) != self.identity_cue_digest(current):
+            if single_singer:
+                updated.pop("singer_analysis", None)
+            if (single_singer and current.get("singer_mode") != "off") or self.identity_cue_digest(updated) != self.identity_cue_digest(current):
                 updated.pop("singer_identity", None)
             self.write_project_file(path, updated, validated=True)
             if asset["title"] != updated["title"]:
@@ -1418,7 +1456,7 @@ class Studio:
                             fontsdir=fontsdir,
                         )
                 runner.check()
-                return self.register(target, project["title"], source_asset_id=identifier, source_revision=project["revision"], production=saved_req)
+                return self.register(target, project["title"], source_asset_id=identifier, source_revision=project["revision"], singers=project.get("singers") or {}, production=saved_req)
 
             return self.submit(project["title"] + " · 制作导出", action, identifier, {"operation": "produce", "asset_id": identifier, "request": saved_req})
 

@@ -319,7 +319,7 @@ export function leadSheetBars(
       chords: chords.filter((label, i) => i === 0 || label !== chords[i - 1]),
       lyrics: cues
         .filter((cue) => start <= cue.start && cue.start < end)
-        .map((cue) => (cue.singer_id && singers ? `${singerLabel(cue, { singers })}：${cueText(cue)}` : cueText(cue))),
+        .map((cue) => (cue.singer_id && singers ? `${singerLabel(cue, { singers, cues })}：${cueText(cue)}` : cueText(cue))),
     };
   });
 }

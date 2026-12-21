@@ -6,6 +6,7 @@ import re
 import uuid
 import copy
 import unicodedata
+from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
 from functools import lru_cache
@@ -20,8 +21,25 @@ SINGER_PALETTES = {
     "female": ("#FF91C3", "#F4AD83", "#DCA5F0", "#F1BE77", "#FB7185", "#C084FC", "#FDBA74", "#F472B6"),
 }
 STYLE_DEFAULTS = {"mode": "static", "font_size": 48, "color": "#FFD54F", "bottom": 110,
-                  "next_line": False, "countdown": False, "font_family": "", "layout": "ktv", "show_chords": False}
+                  "next_line": False, "countdown": True, "font_family": "", "layout": "ktv", "show_chords": False}
 HARMONY_LEAD_SECONDS = 2.0
+NEXT_LINE_LEAD_SECONDS = 3.0
+SINGER_LABELS = {"male": "男声", "female": "女声"}
+
+
+def is_default_singer_name(singer_id, name):
+    role, number = singer_id.split("-", 1)
+    label = SINGER_LABELS[role]
+    return name.strip() == label or re.sub(r"\s+", "", name) == label + number
+
+
+def default_singer_names(singer_ids):
+    parts = {singer_id: singer_id.split("-", 1) for singer_id in singer_ids}
+    counts = Counter(role for role, _ in parts.values())
+    return {
+        singer_id: SINGER_LABELS[role] + (f" {number}" if counts[role] > 1 else "")
+        for singer_id, (role, number) in parts.items()
+    }
 
 
 def save_project(path, project, *, validated=False):
@@ -705,10 +723,9 @@ def cue_side(cue, index, style):
 
 
 def gap_countdown_start(cues, index):
-    """Return the three-second cue after an instrumental gap longer than 20 seconds."""
-    if index == 0:
-        return None
     next_start = cues[index]["start"]
+    if index == 0:
+        return max(0, next_start - 3) if next_start > 0 else None
     previous_end = max(cue["end"] for cue in cues[:index])
     return next_start - 3 if next_start - previous_end > 20 else None
 
@@ -782,24 +799,32 @@ def write_ass(project, path):
         lines.append(f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{{{tags}}}" + (text if markup else ass_text(text)))
     regular_indices = [i for i, item in enumerate(project["cues"]) if not is_harmony_cue(item)]
     regular_rank = {idx: pos for pos, idx in enumerate(regular_indices)}
+    regular_cues = [project["cues"][i] for i in regular_indices]
     harmony_indices = [i for i, item in enumerate(project["cues"]) if is_harmony_cue(item)]
+    voices = [cue for cue in project["cues"] if cue.get("role") in ("male", "female")
+              and (cue.get("role_source") == "manual" or not is_harmony_cue(cue))]
+    defaults = default_singer_names(cue["singer_id"] for cue in voices if cue.get("singer_id"))
+    solo = len({cue["role"] for cue in voices}) <= 1 and len(defaults) <= 1
     for index, cue in enumerate(project["cues"]):
         harmony = is_harmony_cue(cue)
         rgb = cue_color(project, cue, style)[1:]
         color = "&H" + rgb[4:6] + rgb[2:4] + rgb[:2] + "&"
         side = "center" if harmony else cue_side(cue, regular_rank[index], style)
+        opening = not harmony and regular_rank[index] == 0 and cue["start"] > 0 and (style["next_line"] or style["countdown"])
         base, ruby, groups = layout(cue, language=project["language"], style={**style, "_side": side})
         left, right = lyric_bounds(base, ruby, groups)
         singer_id = cue.get("singer_id")
-        singer = project.get("singers", {}).get(singer_id, {}) if singer_id else {}
+        singer_label = project.get("singers", {}).get(singer_id, {}).get("display_name")
+        if not singer_label or is_default_singer_name(singer_id, singer_label):
+            singer_label = None if solo else defaults.get(singer_id)
         if harmony and cue.get("role_source") != "manual":
             top = max(20, groups[0][2] - ruby.size - 28)
             event(cue["start"], cue["end"], "和声", f"\\an8\\pos(640,{top:.0f})\\fs22\\1c{color}", 2)
-        elif singer:
+        elif singer_label:
             x = 640 if harmony else (max(40, left) if side == "left" else min(1240, right))
             anchor = 8 if harmony else (7 if side == "left" else 9)
             top = max(20, groups[0][2] - ruby.size - (90 if style["show_chords"] and not harmony else 35))
-            event(cue["start"], cue["end"], singer["display_name"],
+            event(0 if opening else cue["start"], cue["end"], singer_label,
                   f"\\an{anchor}\\pos({x:.0f},{top:.0f})\\fs26\\1c{color}", 2)
         milliseconds = round((cue["end"] - cue["start"]) * 1000)
         offset = 0
@@ -810,6 +835,8 @@ def write_ass(project, path):
                     size = sum(font.getmetrics())
                     top -= font.getbbox(text)[1]
                     tags = f"\\an8\\pos({x:.2f},{top})\\fs{size}"
+                    if opening:
+                        event(0, cue["start"], text, tags)
                     timed = style["mode"] == "karaoke" and bool(cue.get("words")) and font is base
                     content = karaoke_text(cue, offset, len(text)) if timed else text
                     role_color = (harmony or cue.get("role", "lead") != "lead" or "lead" in project.get("role_colors", {})) and (style["mode"] == "static" or style["mode"] == "karaoke" and not cue.get("words"))
@@ -833,9 +860,9 @@ def write_ass(project, path):
             if cue.get("role_source") != "manual":
                 top = max(20, groups[0][2] - ruby.size - 28)
                 event(harm_lead, cue["start"], "和声", f"\\an8\\pos(640,{top:.0f})\\fs22\\1c&HCAB9AC&\\1a&H38&\\fad(220,0)", 2)
-            elif singer:
+            elif singer_label:
                 top = max(20, groups[0][2] - ruby.size - 35)
-                event(harm_lead, cue["start"], singer["display_name"],
+                event(harm_lead, cue["start"], singer_label,
                       f"\\an8\\pos(640,{top:.0f})\\fs26\\1c&HCAB9AC&\\1a&H38&\\fad(220,0)", 2)
             for token, x, y in groups:
                 for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
@@ -845,37 +872,33 @@ def write_ass(project, path):
                         event(harm_lead, cue["start"], text,
                               f"\\an8\\pos({x:.2f},{top})\\fs{size}\\1c&HCAB9AC&\\1a&H38&\\fad(220,0)")
         prev_regular = next((project["cues"][i] for i in reversed(regular_indices) if i < index), None)
-        lead = max(prev_regular["start"] if prev_regular else 0, cue["start"] - 3)
-        if not harmony and style["next_line"] and lead < cue["start"]:
+        lead = max(prev_regular["start"] if prev_regular else 0, cue["start"] - NEXT_LINE_LEAD_SECONDS)
+        if style["layout"] == "ktv" and prev_regular and cue["start"] <= prev_regular["end"] + NEXT_LINE_LEAD_SECONDS:
+            lead = prev_regular["start"]
+        if not harmony and not opening and style["next_line"] and lead < cue["start"]:
             base, ruby, groups = layout(cue, language=project["language"],
                                         style={**style, "font_size": 32, "next_line": False, "_side": side})
             preview_left, preview_right = lyric_bounds(base, ruby, groups)
-            preview_ranges = [(lead, cue["start"])]
-            if style["layout"] == "ktv" and prev_regular is not None:
-                previous_end = min(prev_regular["end"], cue["start"])
-                if previous_end >= lead:
-                    preview_ranges = [(prev_regular["start"], cue["start"])]
-                elif prev_regular["start"] < previous_end:
-                    preview_ranges.insert(0, (prev_regular["start"], previous_end))
-            for start, end in preview_ranges:
-                if singer:
-                    x = max(40, preview_left) if side == "left" else min(1240, preview_right)
-                    top = max(20, groups[0][2] - ruby.size - 35)
-                    event(start, end, singer["display_name"],
-                          f"\\an{7 if side == 'left' else 9}\\pos({x:.0f},{top:.0f})\\fs22\\1c&HCAB9AC&")
-                for token, x, y in groups:
-                    for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
-                        if text:
-                            top -= font.getbbox(text)[1]
-                            event(start, end, text, f"\\an8\\pos({x:.2f},{top})\\fs{sum(font.getmetrics())}\\1c&HCAB9AC&")
-        countdown_start = gap_countdown_start(project["cues"], index)
-        if style["countdown"] and countdown_start is not None:
+            if singer_label:
+                x = max(40, preview_left) if side == "left" else min(1240, preview_right)
+                top = max(20, groups[0][2] - ruby.size - 35)
+                event(lead, cue["start"], singer_label,
+                      f"\\an{7 if side == 'left' else 9}\\pos({x:.0f},{top:.0f})\\fs22\\1c&HCAB9AC&")
+            for token, x, y in groups:
+                for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
+                    if text:
+                        top -= font.getbbox(text)[1]
+                        event(lead, cue["start"], text, f"\\an8\\pos({x:.2f},{top})\\fs{sum(font.getmetrics())}\\1c&HCAB9AC&")
+        countdown_start = gap_countdown_start(regular_cues, regular_rank[index]) if style["countdown"] and not harmony else None
+        if countdown_start is not None:
+            step = (cue["start"] - countdown_start) / 3
+            font = load_font(font_path(project["language"], style["font_family"]), 38)
+            left = (1280 - font.getlength("● ● ●")) / 2
+            top = groups[0][2] - ruby.size - (90 if singer_label else 35) - 50 if opening else 720 - style["bottom"] - 80
             for count in (3, 2, 1):
-                start, end = cue["start"] - count, cue["start"] - count + 1
+                start, end = cue["start"] - count * step, cue["start"] - (count - 1) * step
                 dots = " ".join("●" for _ in range(count))
-                font = load_font(font_path(project["language"], style["font_family"]), 48)
-                left = (1280 - font.getlength("● ● ●")) / 2
                 x = left + font.getlength(dots) / 2
-                top = 720 - style["bottom"] - 80 - font.getbbox(dots)[1]
-                event(start, end, dots, f"\\an8\\pos({x:.0f},{top})\\fs{sum(font.getmetrics())}\\1c{countdown_color}")
+                if ass_time(start) != ass_time(end):
+                    event(start, end, dots, f"\\an8\\pos({x:.0f},{max(12, top)})\\fs{sum(font.getmetrics())}\\1c{countdown_color}")
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8-sig")

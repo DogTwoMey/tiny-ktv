@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from ..core.config import PACKAGED
+from ..core.store import Conflict
 from ..core.preferences import JobRequest
 from ..lyrics.lyrics_api import is_configured as online_lyrics_configured
 from ..lyrics.subtitles import export_text, write_ass
@@ -129,6 +130,18 @@ def import_asset(value: PathInput, request: Request, ctx: AppContext = Depends(g
 @router.delete("/api/assets/{identifier}", status_code=204)
 def delete_asset(identifier: str, ctx: AppContext = Depends(get_ctx)):
     ctx.studio.delete_asset(identifier)
+
+
+@router.post("/api/assets/{identifier}/exports/delete")
+def delete_exports(identifier: str, identifiers: list[str], ctx: AppContext = Depends(get_ctx)):
+    with ctx.studio.lock:
+        selected = set(identifiers)
+        for entry in ctx.party.snapshot()["entries"]:
+            if entry["status"] in ("current", "preparing", "queued", "pending") and (
+                entry["asset_id"] in selected or entry.get("prepared_asset_id") in selected
+            ):
+                raise Conflict("所选成品正在欢唱队列中，请先从队列移除")
+        return {"failed": ctx.studio.delete_exports(identifier, identifiers)}
 
 
 @router.post("/api/jobs", status_code=202)

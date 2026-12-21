@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -20,7 +21,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from ..core.config import DATA_ROOT, ROOT
+from ..core.config import CREATE_NO_WINDOW, DATA_ROOT, ROOT
 from ..core.events import EventBus
 from ..core.models import ModelDownloads
 from ..core.studio import Conflict, Studio, StudioBusy
@@ -60,7 +61,32 @@ def client_origin(value: str) -> str:
     return value.rstrip("/")
 
 
+def _wlan_ipv4() -> str | None:
+    command = (
+        "[Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | "
+        "Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -eq 'Wireless80211' "
+        "-and $_.GetIPProperties().GatewayAddresses.Count } | "
+        "ForEach-Object { $_.GetIPProperties().UnicastAddresses } | "
+        "Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | "
+        "ForEach-Object { $_.Address.IPAddressToString }"
+    )
+    shell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        result = subprocess.run(
+            [str(shell), "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, check=True, timeout=5, creationflags=CREATE_NO_WINDOW,
+        )
+        addresses = result.stdout.decode("ascii").split()
+        if len(addresses) == 1:
+            return urlsplit(private_url("http://" + addresses[0])).hostname
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
 def detect_lan_ipv4() -> str | None:
+    if sys.platform == "win32" and (address := _wlan_ipv4()):
+        return address
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.connect(("10.255.255.255", 1))
@@ -281,6 +307,11 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    directory = Path(args.data_dir or DATA_ROOT / ".local" / "studio").resolve()
+    if not sys.argv[1:] and (directory / "lan.enabled").is_file():
+        if detected := detect_lan_ipv4():
+            args.lan = True
+            args.public_url = f"http://{detected}:{args.port}"
     if not 1 <= args.port <= 65535:
         parser.error("--port 必须介于 1 与 65535 之间")
     if args.public_url and not args.lan:
@@ -300,7 +331,6 @@ def main() -> None:
     if args.cast_url and not args.lan:
         parser.error("--cast-url 需要 --lan")
 
-    directory = Path(args.data_dir or DATA_ROOT / ".local" / "studio").resolve()
     if sys.stdout is None or sys.stderr is None:
         directory.mkdir(parents=True, exist_ok=True)
         log = (directory / "server.log").open("a", encoding="utf-8", buffering=1)
@@ -364,6 +394,7 @@ def main() -> None:
             def shutdown():
                 time.sleep(0.2)
                 service.should_exit = True
+                app.state.events.close()
 
             app.state.shutdown_callback = shutdown
             service.run(sockets=[listener])

@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      notes: ${{ steps.ver.outputs.notes }}
       prerelease: ${{ steps.ver.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
@@ -36,9 +37,12 @@ jobs:
           if ref.startswith('refs/tags/v'):
               tag_ver = ref.removeprefix('refs/tags/v')
               assert tag_ver == py_ver, f'Git tag v{tag_ver} does not match manifest version {py_ver}'
+          notes = pathlib.Path('docs/releases') / f'v{py_ver}.md'
           is_pre = '-' in py_ver
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
               out.write(f'version={py_ver}\n')
+              if notes.is_file():
+                  out.write('notes<<END_RELEASE_NOTES\n' + notes.read_text('utf-8').strip() + '\nEND_RELEASE_NOTES\n')
               out.write(f'prerelease={str(is_pre).lower()}\n')
           "
       - uses: actions/setup-node@v4
@@ -159,5 +163,6 @@ jobs:
         with:
           name: tiny-ktv Studio v${{ needs.gate.outputs.version }}
           prerelease: ${{ needs.gate.outputs.prerelease == 'true' }}
+          body: ${{ needs.gate.outputs.notes }}
           generate_release_notes: true
           files: release-assets/*

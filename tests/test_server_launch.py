@@ -22,6 +22,30 @@ def arguments(monkeypatch, directory, *extra):
     monkeypatch.setattr(sys, 'argv', ['tiny-ktv', '--data-dir', str(directory), *extra])
 
 
+def test_saved_lan_start_rechecks_wireless_and_falls_back_offline(tmp_path, monkeypatch):
+    root = tmp_path / ".local" / "studio"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(server, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["tiny-ktv"])
+    monkeypatch.setattr(server, "detect_lan_ipv4", lambda: "192.168.16.158")
+    launches = []
+
+    def capture(directory, **kwargs):
+        launches.append(kwargs["public_url"])
+        raise StopIteration
+
+    monkeypatch.setattr(server, "create_app", capture)
+    with pytest.raises(StopIteration):
+        server.main()
+    (root / "lan.enabled").touch()
+    with pytest.raises(StopIteration):
+        server.main()
+    monkeypatch.setattr(server, "detect_lan_ipv4", lambda: None)
+    with pytest.raises(StopIteration):
+        server.main()
+    assert launches == [None, "http://192.168.16.158:8930", None]
+
+
 def test_project_cli_loads_server_entrypoint():
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]

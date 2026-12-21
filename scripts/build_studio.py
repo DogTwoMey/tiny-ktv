@@ -444,7 +444,7 @@ def build(
         work = Path(temporary)
         if not skip_npm_ci:
             subprocess.run([npm, "--prefix", "web", "ci"], cwd=root, check=True)
-        subprocess.run([npm, "--prefix", "web", "run", "build"], cwd=root, check=True)
+        subprocess.run([npm, "--prefix", "web", "run", "build", "--", "--mode", "release"], cwd=root, check=True)
         bridge_dir = None
         if with_downkyi:
             bridge_dir = work / "bridge"

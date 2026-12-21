@@ -836,3 +836,183 @@ def test_trailing_outlier_with_spaces_and_vocal_tail_rescued_across_long_outro_s
     assert repaired[0]["words"][-1]["start"] < repaired[0]["words"][-1]["end"]
 
 
+@pytest.mark.parametrize("trusted", [True, False])
+def test_long_silent_intro_trims_to_vocal_onset_and_rejects_silent_hallucinations(tmp_path, monkeypatch, trusted):
+    import sys
+    import numpy as np
+    from types import SimpleNamespace
+    from biliktv.lyrics.alignment import align_project_cues
+    from biliktv.lyrics.subtitles import cue_text, validate
+
+    lines = [
+        "清晨的站台",
+        "窗边的纸船",
+        "正穿过长街",
+        "向东出发",
+        "有人在桥边",
+        "数远处灯光",
+        "列车停靠海岸",
+        "缓缓开门",
+    ]
+    true_spans = [
+        (35.61, 38.29),
+        (38.55, 41.09),
+        (42.41, 45.35),
+        (45.81, 47.89),
+        (49.45, 52.45),
+        (52.95, 55.05),
+        (56.03, 59.61),
+        (59.95, 63.71),
+    ]
+    base = project()
+    base["duration"] = 65.0
+    data = reference_project(base, "\n".join(lines))
+    data["reference"] = {"text": "\n".join(lines), "sources": [], "reviewed": trusted}
+
+    sr = 16000
+    wav = np.full(65 * sr, 1e-4, dtype=np.float32)
+    t = np.arange(65 * sr, dtype=np.float32) / sr
+    tone = 0.16 * np.sin(2 * np.pi * 260 * t)
+    wav[int(35.30 * sr):int(63.80 * sr)] = tone[int(35.30 * sr):int(63.80 * sr)]
+
+    vocals_path = tmp_path / "vocals.wav"
+    vocals_path.write_bytes(b"placeholder")
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_audio=lambda _: wav))
+
+    def fake_align(source_or_clip, text, **_options):
+        req_lines = [ln for ln in text.splitlines() if ln.strip()]
+        # Untrimmed audio (>=35s intro included): simulate Whisper 30s-window collapse & silent hallucination
+        if isinstance(source_or_clip, str) or len(source_or_clip) >= 45 * sr:
+            if len(req_lines) != len(lines):
+                return None
+            collapsed = []
+            for idx, ln in enumerate(lines):
+                if idx == 0:
+                    # Low-confidence hallucination inside dead silence [0.76, 1.12]
+                    words = [
+                        {"word": ch, "start": round(0.76 + k * 0.07, 3), "end": round(0.76 + (k + 1) * 0.07, 3), "probability": 0.187}
+                        for k, ch in enumerate(ln)
+                    ]
+                    collapsed.append({"text": ln, "start": 0.76, "end": 1.11, "words": words})
+                elif idx < 6:
+                    words = [{"word": ch, "start": 10.0, "end": 10.0, "probability": 0.08} for ch in ln]
+                    collapsed.append({"text": ln, "start": 10.0, "end": 10.0, "words": words})
+                else:
+                    s, e = true_spans[idx]
+                    step = (e - s) / len(ln)
+                    words = [
+                        {"word": ch, "start": round(s + k * step, 3), "end": round(s + (k + 1) * step, 3), "probability": 0.92}
+                        for k, ch in enumerate(ln)
+                    ]
+                    collapsed.append({"text": ln, "start": s, "end": e, "words": words})
+            return SimpleNamespace(to_dict=lambda: {"segments": collapsed})
+
+        # Trimmed clip starting near the 35.3s vocal onset: shift true_spans relative to clip start
+        clip_offset = 65.0 - len(source_or_clip) / sr
+        if req_lines == lines:
+            segs = []
+            for ln, (s, e) in zip(lines, true_spans):
+                rs, re = round(s - clip_offset, 3), round(e - clip_offset, 3)
+                step = (re - rs) / len(ln)
+                words = [
+                    {"word": ch, "start": round(rs + k * step, 3), "end": round(rs + (k + 1) * step, 3), "probability": 0.88}
+                    for k, ch in enumerate(ln)
+                ]
+                segs.append({"text": ln, "start": rs, "end": re, "words": words})
+            return SimpleNamespace(to_dict=lambda: {"segments": segs})
+        return None
+
+    aligned, _ = align_project_cues(SimpleNamespace(align=fake_align), vocals_path, data)
+    validate(aligned)
+    assert [cue_text(c) for c in aligned["cues"]] == lines
+    assert not any((c.get("alignment") or {}).get("estimated") for c in aligned["cues"])
+    for cue, (exp_s, exp_e) in zip(aligned["cues"], true_spans):
+        assert abs(cue["start"] - exp_s) <= 0.15
+        assert abs(cue["end"] - exp_e) <= 0.15
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_repair_missing_segments_trims_long_silence_and_rejects_silent_anchor(monkeypatch, trusted):
+    import sys
+    import numpy as np
+    from types import SimpleNamespace
+    from biliktv.lyrics.alignment import apply_alignment, repair_missing_segments
+    from biliktv.lyrics.subtitles import validate
+
+    lines = [
+        "清晨的站台",
+        "窗边的纸船",
+        "正穿过长街",
+        "向东出发",
+        "有人在桥边",
+        "数远处灯光",
+        "列车停靠海岸",
+        "缓缓开门",
+    ]
+    true_spans = [
+        (35.61, 38.29),
+        (38.55, 41.09),
+        (42.41, 45.35),
+        (45.81, 47.89),
+        (49.45, 52.45),
+        (52.95, 55.05),
+        (56.03, 59.61),
+        (59.95, 63.71),
+    ]
+    base = project()
+    base["duration"] = 65.0
+    data = reference_project(base, "\n".join(lines))
+    data["reference"] = {"text": "\n".join(lines), "sources": [], "reviewed": trusted}
+
+    sr = 16000
+    wav = np.full(65 * sr, 1e-4, dtype=np.float32)
+    t = np.arange(65 * sr, dtype=np.float32) / sr
+    tone = 0.16 * np.sin(2 * np.pi * 260 * t)
+    wav[int(35.30 * sr):int(63.80 * sr)] = tone[int(35.30 * sr):int(63.80 * sr)]
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_audio=lambda _: wav))
+
+    # Initial segments: line 0 hallucinated in dead silence [0.76, 1.11] with prob=0.187, lines 1..5 collapsed, lines 6..7 anchored
+    initial = []
+    for idx, ln in enumerate(lines):
+        if idx == 0:
+            words = [
+                {"word": ch, "start": round(0.76 + k * 0.07, 3), "end": round(0.76 + (k + 1) * 0.07, 3), "probability": 0.187}
+                for k, ch in enumerate(ln)
+            ]
+            initial.append({"text": ln, "start": 0.76, "end": 1.11, "words": words})
+        elif idx < 6:
+            initial.append({"text": ln, "start": 10.0, "end": 10.0, "words": [{"word": ch, "start": 10.0, "end": 10.0, "probability": 0.05} for ch in ln]})
+        else:
+            s, e = true_spans[idx]
+            step = (e - s) / len(ln)
+            words = [
+                {"word": ch, "start": round(s + k * step, 3), "end": round(s + (k + 1) * step, 3), "probability": 0.92}
+                for k, ch in enumerate(ln)
+            ]
+            initial.append({"text": ln, "start": s, "end": e, "words": words})
+
+    def fake_align(clip, text, **_options):
+        req_lines = [ln for ln in text.splitlines() if ln.strip()]
+        # Trimmed active vocal clip for lines 0..6 spans ~34.95..56.03 (~21.1s)
+        if req_lines == lines[:6] and len(clip) <= 25 * sr:
+            clip_start = 56.03 - len(clip) / sr
+            segs = []
+            for ln, (s, e) in zip(lines[:6], true_spans[:6]):
+                rs, re = round(s - clip_start, 3), round(e - clip_start, 3)
+                step = (re - rs) / len(ln)
+                words = [
+                    {"word": ch, "start": round(rs + k * step, 3), "end": round(rs + (k + 1) * step, 3), "probability": 0.85}
+                    for k, ch in enumerate(ln)
+                ]
+                segs.append({"text": ln, "start": rs, "end": re, "words": words})
+            return SimpleNamespace(to_dict=lambda: {"segments": segs})
+        return None
+
+    repaired, recovered = repair_missing_segments(SimpleNamespace(align=fake_align), "vocals.wav", data, initial)
+    final = apply_alignment(data, repaired, audio=wav, active_thr=0.038)
+    validate(final)
+    assert recovered == 6
+    assert not any((c.get("alignment") or {}).get("estimated") for c in final["cues"])
+    for cue, (exp_s, exp_e) in zip(final["cues"][:6], true_spans[:6]):
+        assert abs(cue["start"] - exp_s) <= 0.15
+        assert abs(cue["end"] - exp_e) <= 0.15

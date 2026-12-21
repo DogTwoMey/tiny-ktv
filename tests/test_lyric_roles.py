@@ -89,7 +89,7 @@ def test_alignment_keeps_selected_small_model(tmp_path, monkeypatch):
     monkeypatch.setattr("biliktv.media.separate.select_device", lambda: (SimpleNamespace(type="cpu"), "test"))
     monkeypatch.setattr(alignment, "align_with_retry", lambda *args: ([], 100))
     monkeypatch.setattr(alignment, "repair_trailing_outliers", lambda *args: ([], 0))
-    monkeypatch.setattr(alignment, "apply_alignment", lambda data, segments: data)
+    monkeypatch.setattr(alignment, "apply_alignment", lambda data, segments, *, audio=None, active_thr=None: data)
     alignment.align_audio(tmp_path / "audio.wav", request, target)
     assert requested == ["small"]
     assert load_project(target)["alignment"]["model"] == "small"

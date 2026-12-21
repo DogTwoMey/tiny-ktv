@@ -41,6 +41,11 @@ class SearchInput(StrictInput):
         return self
 
 
+class CastTrust(StrictInput):
+    device_id: str = Field(min_length=1, max_length=128)
+    address: str = Field(min_length=7, max_length=15)
+
+
 class CastInput(StrictInput):
     device_id: str = Field(min_length=1, max_length=128)
     asset_id: str = Field(min_length=1, max_length=128)
@@ -49,6 +54,7 @@ class CastInput(StrictInput):
 class ControlInput(StrictInput):
     device_id: str = Field(min_length=1, max_length=128)
     action: Literal["play", "pause", "stop", "state"]
+    manual_stop: bool = False
 
 
 class PlaybackInput(StrictInput):

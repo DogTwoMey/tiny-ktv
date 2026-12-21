@@ -1,10 +1,11 @@
-import type { Project, StudioPage, StudioTab, WorkspaceTask } from "./types";
+import type { Asset, Project, StudioPage, StudioTab, WorkspaceTask } from "./types";
 
 export type { StudioPage, StudioTab, WorkspaceTask };
 
 export interface EditActions {
   save: () => Promise<unknown>;
   discard: () => void;
+  isSaving?: () => boolean;
 }
 
 export interface WorkspaceRoute {
@@ -14,7 +15,29 @@ export interface WorkspaceRoute {
   task?: WorkspaceTask;
 }
 
+export function unfinishedCount(asset: Asset) {
+  return Object.values(asset.todo ?? {}).reduce((sum, count) => sum + count, 0);
+}
+
+export const LIBRARY_SORTS = {
+  opened: { label: "按最后访问时间排列", rank: (asset) => -(songContext(asset.id).openedAt || asset.created_at) },
+  edited: { label: "按最后编辑时间排列", rank: (asset) => -(asset.edited_at ?? asset.created_at) },
+  addedAsc: { label: "按添加时间 · 从早到晚", rank: (asset) => asset.created_at },
+  addedDesc: { label: "按添加时间 · 从晚到早", rank: (asset) => -asset.created_at },
+  todoAsc: { label: "按未完成项 · 从少到多", rank: unfinishedCount },
+  todoDesc: { label: "按未完成项 · 从多到少", rank: (asset) => -unfinishedCount(asset) },
+} satisfies Record<string, { label: string; rank: (asset: Asset) => number }>;
+
+export function sortLibrary(assets: Asset[], sort: keyof typeof LIBRARY_SORTS) {
+  const { rank } = LIBRARY_SORTS[sort];
+  return assets
+    .map((asset) => ({ asset, rank: rank(asset) }))
+    .sort((a, b) => a.rank - b.rank)
+    .map(({ asset }) => asset);
+}
+
 export interface LibraryFilterState {
+  sort: keyof typeof LIBRARY_SORTS;
   query: string;
   filter: string;
   anchor?: string;
@@ -87,6 +110,7 @@ const SAFE_ID_RE = /^[\w-]+$/;
 export function libraryView(value: Partial<LibraryFilterState> | undefined): LibraryFilterState {
   const filter = value?.filter && VALID_FILTERS.has(value.filter) ? value.filter : "all";
   return {
+    sort: value?.sort && Object.hasOwn(LIBRARY_SORTS, value.sort) ? value.sort : "opened",
     query: value?.query || "",
     filter,
     anchor: value?.anchor && SAFE_ID_RE.test(value.anchor) ? value.anchor : undefined,

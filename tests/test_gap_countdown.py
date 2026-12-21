@@ -33,18 +33,39 @@ def test_ktv_is_default_for_unspecified_layout():
     assert subtitle_style(data)["layout"] == "center"
 
 
-def test_three_dot_cue_requires_interlude_longer_than_twenty_seconds(tmp_path):
+def test_opening_uses_full_size_before_highlight_and_counts_down(tmp_path):
     data = project()
-    assert gap_countdown_start(data["cues"], 0) is None
+    data["cues"][0].update(start=6, end=8)
+    data["subtitle_style"]["mode"] = "sweep"
+    target = tmp_path / "intro.ass"
+    write_ass(data, target)
+    lines = target.read_text(encoding="utf-8-sig").splitlines()
+    opening, active, sweep = [line.split(",", 9) for line in lines if line.endswith("第一句")]
+    assert opening[1:3] == ["0:00:00.00", "0:00:06.00"]
+    assert opening[9] == active[9]
+    assert sweep[1] == "0:00:06.00" and "\\clip" in sweep[9]
+    assert [(line.split(",")[1], line.split("}")[-1]) for line in lines if "●" in line] == [
+        ("0:00:03.00", "● ● ●"), ("0:00:04.00", "● ●"), ("0:00:05.00", "●"),
+    ]
+    data["subtitle_style"]["countdown"] = False
+    write_ass(data, target)
+    assert "●" not in target.read_text(encoding="utf-8-sig")
+
+
+def test_three_dot_cue_compresses_short_intro_and_returns_after_long_interlude(tmp_path):
+    data = project()
+    assert gap_countdown_start(data["cues"], 0) == 0
     assert gap_countdown_start(data["cues"], 1) == 21
     target = tmp_path / "long.ass"
     write_ass(data, target)
     content = target.read_text(encoding="utf-8-sig")
     dots = [line.rsplit("}", 1)[-1] for line in content.splitlines() if line.startswith("Dialogue:") and "●" in line]
-    assert dots == ["● ● ●", "● ●", "●"]
+    assert dots == ["● ● ●", "● ●", "●"] * 2
+    assert "0:00:00.33" in content and "0:00:00.67" in content
     assert "0:00:21.00" in content and "0:00:24.00" in content
 
     short = project(gap=20)
+    short["cues"][0]["start"] = 0
     assert gap_countdown_start(short["cues"], 1) is None
     write_ass(short, tmp_path / "short.ass")
     assert "●" not in (tmp_path / "short.ass").read_text(encoding="utf-8-sig")

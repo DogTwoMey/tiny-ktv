@@ -110,11 +110,12 @@ def stem_paths(project, folder):
     return result
 
 
-def describe(project_path):
+def describe(project_path, project=None):
     """Describe available production assets without exposing worker paths."""
     from ..lyrics.subtitles import load_project
     project_path = Path(project_path)
-    project = load_project(project_path)
+    if project is None:
+        project = load_project(project_path)
     paths = stem_paths(project, project_path.parent)
     defaults = MixSettings.model_validate(project.get("mix_settings", {"key": project["key"]})).model_dump()
     return {"stems": [{"id": name, "label": label, "available": name in paths}

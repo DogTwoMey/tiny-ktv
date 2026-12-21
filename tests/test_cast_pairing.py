@@ -108,16 +108,39 @@ def test_room_state_keeps_the_authenticated_connection_after_cache_expiry(tmp_pa
     with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000),
                     headers={'Authorization': 'Bearer ' + token}) as client:
         device = client.post('/api/cast/connect', json={'text': LINK}).json()
+        trust = {"device_id": device["id"], "address": device["address"]}
+        command = {"device_id": device["id"], "action": "state"}
+        assert client.post("/api/cast/control", json=command).status_code == 403
+        assert client.put("/api/cast/trust", json={**trust, "address": "192.168.1.55"}).status_code == 400
+        assert client.put("/api/cast/trust", json=trust).json() == trust
+        assert client.get("/api/cast/trust").json() == trust
         clock[0] += casting._CACHE_SECONDS + 1
+        assert client.post('/api/cast/control', json={'device_id': device['id'], 'action': 'stop'}).status_code == 409
+        assert 'Stop' not in actions
         for command in ('state', 'pause', 'play', 'stop', 'state'):
-            result = client.post('/api/cast/control', json={'device_id': device['id'], 'action': command})
+            payload = {'device_id': device['id'], 'action': command}
+            if command == 'stop':
+                payload['manual_stop'] = True
+            result = client.post('/api/cast/control', json=payload)
             assert result.status_code == 200, result.text
         assert result.json()['CurrentTransportState'] == 'PLAYING'
         video = tmp_path / 'cast.mp4'
         video.write_bytes(b'video' * 100)
         asset = app.state.studio.register(video)
+        assert actions.count('Stop') == 1
+        actions_before_cast = len(actions)
         assert client.post('/api/cast', json={'device_id': device['id'], 'asset_id': asset['id']}).status_code == 200
-    assert actions.count('SetAuthorization') == 1
+        assert actions[actions_before_cast:] == ['SetAVTransportURI', 'Play']
+        assert app.state.tickets
+        assert client.put("/api/cast/trust", json=trust).status_code == 200
+        assert app.state.tickets
+        other = client.post("/api/cast/connect", json={"text": REMOTE.replace("192.168.1.23", "192.168.1.55")}).json()
+        assert client.put("/api/cast/trust", json={"device_id": other["id"], "address": other["address"]}).status_code == 200
+        assert not app.state.tickets
+        assert client.post("/api/cast/control", json={"device_id": device["id"], "action": "play"}).status_code == 403
+        assert client.delete("/api/cast/trust").status_code == 204
+        assert client.get("/api/cast/trust").json() is None
+    assert actions.count('SetAuthorization') == 2
 
 
 def test_empty_and_ambiguous_images_require_clear_room_code():

@@ -11,8 +11,8 @@ export function singerTimelineColor(cue: Cue, project?: Pick<Project, "singers" 
   const role = cue.role || "lead";
   const configured = (cue.singer_id ? project?.singers?.[cue.singer_id]?.color : undefined) || project?.role_colors?.[role];
   if (configured) return configured;
-  const palette = cue.role === "male" ? ["#78C8FF", "#69D5C5", "#9CAEFF", "#6CB7E6"]
-    : cue.role === "female" ? ["#FF91C3", "#F4AD83", "#DCA5F0", "#F1BE77"] : null;
+  const palette = cue.role === "male" ? ["#78C8FF", "#69D5C5", "#9CAEFF", "#6CB7E6", "#5EEAD4", "#818CF8", "#38BDF8", "#A5B4FC"]
+    : cue.role === "female" ? ["#FF91C3", "#F4AD83", "#DCA5F0", "#F1BE77", "#FB7185", "#C084FC", "#FDBA74", "#F472B6"] : null;
   if (!palette) return cue.role === "duet" ? "#C9A1FF" : "#B8CCD4";
   const number = Number(cue.singer_id?.split("-")[1] || 1);
   return palette[(number - 1) % palette.length];
@@ -24,11 +24,31 @@ export function lyricHighlightColor(cue: Cue, project: Pick<Project, "singers" |
     ? project.subtitle_style?.color || "#FFD54F" : singerTimelineColor(cue, project);
 }
 
-export function singerLabel(cue: Cue, project: Pick<Project, "singers">) {
+const voiceCache = new WeakMap<Cue[], { ids: string[]; solo: boolean }>();
+
+export function singingVoices(cues: Cue[]) {
+  const cached = voiceCache.get(cues);
+  if (cached) return cached;
+  const voices = cues.filter(cue => (cue.role === "male" || cue.role === "female") &&
+    (cue.role_source === "manual" || !isHarmonyCue(cue)));
+  const ids = [...new Set(voices.flatMap(cue => cue.singer_id ? [cue.singer_id] : []))];
+  const result = { ids, solo: ids.length <= 1 && new Set(voices.map(cue => cue.role)).size <= 1 };
+  voiceCache.set(cues, result);
+  return result;
+}
+
+export function singerName(id: string, singers: Project["singers"], ids = Object.keys(singers ?? {})) {
+  const [role, number] = id.split("-");
+  const label = roleLabels[role as LyricRole];
+  const name = singers?.[id]?.display_name;
+  if (name && name.trim() !== label && name.replace(/\s+/g, "") !== label + number) return name;
+  return ids.some(other => other !== id && other.startsWith(`${role}-`)) ? `${label} ${number}` : label;
+}
+
+export function singerLabel(cue: Cue, project: Partial<Pick<Project, "singers" | "cues">>) {
   if (isHarmonyCue(cue) && cue.role_source !== "manual") return "和声";
-  return cue.singer_id
-    ? project.singers?.[cue.singer_id]?.display_name || `${roleLabels[cue.role || "lead"]} ${cue.singer_id.split("-")[1]}`
-    : roleLabels[cue.role || "lead"];
+  if (!cue.singer_id) return roleLabels[cue.role || "lead"];
+  return singerName(cue.singer_id, project.singers, project.cues && singingVoices(project.cues).ids);
 }
 
 export function cueText(cue: Cue) {

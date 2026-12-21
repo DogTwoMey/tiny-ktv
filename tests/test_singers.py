@@ -43,6 +43,7 @@ def test_gender_labels_and_edited_names_survive_recognition(tmp_path):
     result = identify_singers(_project(3), male_path, female_path)
     assert [cue["role"] for cue in result["cues"]] == ["male", "female", "male"]
     assert [cue["singer_id"] for cue in result["cues"]] == ["male-1", "female-1", "male-1"]
+    assert {key: singer["display_name"] for key, singer in result["singers"].items()} == {"male-1": "男声", "female-1": "女声"}
     result["singers"]["male-1"]["display_name"] = "阿明"
     result["singers"]["male-1"]["color"] = "#12AB34"
     result["cues"][1]["role_source"] = "manual"
@@ -57,7 +58,50 @@ def test_gender_labels_and_edited_names_survive_recognition(tmp_path):
     write_ass(again, target)
     content = target.read_text(encoding="utf-8-sig")
     assert "阿明" in content
-    assert content.count("女声 1") >= 2  # active line and approaching-line label
+    assert sum(line.endswith("}女声") for line in content.splitlines()) >= 2
+
+
+def test_default_labels_follow_distinct_singers_per_gender(tmp_path):
+    from biliktv.media.singers import _display_names
+
+    project = _project(4)
+    for cue, singer_id in zip(project["cues"], ["male-1", "female-3", "male-2", "female-3"]):
+        cue.update(role=singer_id.split("-")[0], singer_id=singer_id)
+    project["singers"] = {
+        "male-1": {"display_name": "男声"},
+        "male-2": {"display_name": "男声 2"},
+        "female-3": {"display_name": "女声 3", "color": "#123456"},
+    }
+    names = _display_names(project, project["cues"], "voices")
+    assert names["male-1"]["display_name"] == "男声 1"
+    assert names["male-2"]["display_name"] == "男声 2"
+    assert names["female-3"] == {"display_name": "女声", "color": "#123456"}
+    target = tmp_path / "voices.ass"
+    write_ass(project, target)
+    lines = target.read_text(encoding="utf-8-sig").splitlines()
+    labels = [line.rsplit("}", 1)[1] for line in lines if line.startswith("Dialogue: 2,")]
+    assert labels == ["男声 1", "女声", "男声 2", "女声"]
+    project["singers"]["female-3"]["display_name"] = "女声 5"
+    assert _display_names(project, project["cues"], "voices")["female-3"]["display_name"] == "女声 5"
+
+
+def test_solo_captions_use_only_custom_names_and_keep_harmony(tmp_path):
+    project = _project(3)
+    project["subtitle_style"] = {"next_line": True}
+    project["singers"] = {"male-1": {"display_name": "男声 1"}, "male-2": {"display_name": "男声 2"}}
+    for cue in project["cues"][:2]:
+        cue.update(role="male", singer_id="male-1")
+    project["cues"][2]["tokens"][0]["text"] = "(啊)"
+    target = tmp_path / "solo.ass"
+    write_ass(project, target)
+    text = target.read_text(encoding="utf-8-sig")
+    assert "男声" not in text and "和声" in text
+    project["singers"]["male-1"]["display_name"] = "男声"
+    write_ass(project, target)
+    assert "男声" not in target.read_text(encoding="utf-8-sig")
+    project["singers"]["male-1"]["display_name"] = "阿明"
+    write_ass(project, target)
+    assert target.read_text(encoding="utf-8-sig").count("阿明") >= 3
 
 
 def test_experimental_voices_and_uncertain_lines(tmp_path):

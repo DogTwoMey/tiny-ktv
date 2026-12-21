@@ -2,7 +2,7 @@
 import hmac
 from shutil import which
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from ..core import config as runtime_config
@@ -41,12 +41,26 @@ def save_preferences(value: Preferences, ctx: AppContext = Depends(get_ctx)):
 
 
 @router.get("/api/network")
-def network(ctx: AppContext = Depends(get_ctx)):
+def network(request: Request, ctx: AppContext = Depends(get_ctx)):
     return {
         "lan": bool(ctx.public_url),
+        "lan_on_start": (ctx.studio.root / "lan.enabled").is_file(),
+        "local": request.client.host in ("127.0.0.1", "::1"),
         "public_url": ctx.public_url,
         "connect_url": ctx.public_url + "/#token=" + ctx.token if ctx.public_url else None,
     }
+
+
+@router.put("/api/network/startup")
+def set_startup(request: Request, enabled: bool = Body(strict=True), ctx: AppContext = Depends(get_ctx)):
+    if request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "请在本机调整启动模式")
+    flag = ctx.studio.root / "lan.enabled"
+    if enabled:
+        flag.touch()
+    else:
+        flag.unlink(missing_ok=True)
+    return {"lan_on_start": flag.is_file()}
 
 
 @router.post("/api/shutdown", status_code=202)

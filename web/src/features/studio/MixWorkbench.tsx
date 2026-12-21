@@ -26,6 +26,7 @@ import { api, mediaUrl, post, put, uploadBinary } from "../../api";
 import type { OperationRequest, Preflight } from "../../capabilities";
 import { formatTime } from "../../lyrics";
 import Player from "../../Player";
+import { singerTracksForProject } from "../../trackAudio";
 import type {
   Asset,
   Job,
@@ -33,6 +34,7 @@ import type {
   MixSettings,
   PlaybackClock,
   PracticeBookmark,
+  ProductionInfo,
   Project,
   Settings,
 } from "../../types";
@@ -40,14 +42,6 @@ import { rememberSong, songContext, type EditActions } from "../../workspace";
 import RecordingReview from "./RecordingReview";
 
 // #region Types
-interface ProductionInfo {
-  stems: { id: string; label: string; available: boolean }[];
-  mix_defaults: MixSettings;
-  quality: { rubberband: boolean };
-  can_separate: boolean;
-  inference?: { device: string; stages?: { model: string; backend: string }[] };
-}
-
 type PreparedPreset = { ids: string[]; label: string };
 
 interface Props {
@@ -56,6 +50,7 @@ interface Props {
   settings: Settings;
   jobs: Job[];
   onProjectChange: (project: Project) => void;
+  pauseAutoSave?: boolean;
   onSaveStatus: (status: "saved" | "saving" | "dirty" | "error") => void;
   onDirty: (dirty: boolean) => void;
   onActions?: (actions: EditActions) => void;
@@ -81,6 +76,7 @@ export default function MixWorkbench({
   jobs,
   onProjectChange,
   onSaveStatus,
+  pauseAutoSave,
   onDirty,
   onActions,
   onJob,
@@ -95,15 +91,11 @@ export default function MixWorkbench({
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [reviewPlaying, setReviewPlaying] = useState(false);
-  const [savingBookmarks, setSavingBookmarks] = useState(false);
 
   const hasTimedCues = project.cues.some((cue) => !cue.alignment?.estimated && cue.end > cue.start);
-  const defaultSplitGender =
-    Boolean(project.stems?.male || project.stems?.female) ||
-    project.singer_mode === "gender" ||
-    project.singer_mode === "voices" ||
-    settings.singer_mode === "voices";
-  const defaultSplitVoices = project.singer_mode === "voices" || settings.singer_mode === "voices";
+  const defaultSplitVoices = project.singer_mode === "voices" || (project.singer_mode !== "off" && settings.singer_mode === "voices");
+  const defaultSplitGender = project.singer_mode !== "off" &&
+    (Boolean(project.stems?.male || project.stems?.female) || project.singer_mode === "gender" || defaultSplitVoices);
 
   const [splitHarmony, setSplitHarmony] = useState(
     Boolean(project.stems?.harmony) ||
@@ -121,14 +113,17 @@ export default function MixWorkbench({
   const stemInput = useRef<HTMLInputElement>(null);
   const clock = useRef<PlaybackClock>({ time: 0, playing: false, rate: 1 });
   const dirtyRef = useRef(false);
-  const savingRef = useRef(false);
+  const savingRef = useRef<Promise<Project> | null>(null);
   const latestMixRef = useRef<MixSettings | undefined>(mix);
-  const latestRevisionRef = useRef(project.revision);
+  const latestProjectRef = useRef(project);
   const pendingPresetRef = useRef<(PreparedPreset & { jobId: string }) | undefined>(undefined);
   const seenStemJobRef = useRef<string | undefined>(undefined);
 
   latestMixRef.current = mix;
-  latestRevisionRef.current = project.revision;
+  useEffect(() => {
+    latestProjectRef.current = project;
+    if (!dirtyRef.current && project.mix_settings) setMix(project.mix_settings);
+  }, [project]);
 
   const activeJob = jobs.find(
     (job) =>
@@ -222,8 +217,7 @@ export default function MixWorkbench({
       } else {
         if (preset && preset.jobId === finished.id) setReadyPreset(preset);
         await loadProduction();
-        const hasVoiceRoles =
-          freshProject.singer_mode === "voices" && Object.keys(freshProject.singers || {}).length > 0;
+        const hasVoiceRoles = singerTracksForProject(freshProject).length > 0;
         setMessage(
           hasVoiceRoles
             ? "新分轨与多角色声线已就绪，展开男声/女声旁箭头即可单独调节各角色。"
@@ -267,78 +261,53 @@ export default function MixWorkbench({
     markDirty(true);
   };
 
-  const persistMix = async (): Promise<Project> => {
+  const persistMix = async (bookmarks?: PracticeBookmark[]): Promise<Project> => {
+    while (savingRef.current) await savingRef.current;
+    if (!dirtyRef.current && !bookmarks) return latestProjectRef.current;
     const snapshot = latestMixRef.current;
     if (!snapshot) throw new Error("混音配置尚未载入");
-    if (!dirtyRef.current) return project;
     if (activeJob) throw new Error("请等待当前后台处理完成后再保存");
-    if (savingRef.current) return project;
-    savingRef.current = true;
+    const markers = snapshot.markers
+      .map(marker => ({
+        time: Math.max(0, Math.round(Number(marker.time || 0) * 100) / 100),
+        label: marker.label.trim() || "段落",
+      }))
+      .sort((a, b) => a.time - b.time);
     onSaveStatus("saving");
+    const request = put<Project>(`/assets/${asset.id}/edits`, {
+      revision: latestProjectRef.current.revision,
+      ...(dirtyRef.current ? { mix_settings: { ...snapshot, markers } } : {}),
+      ...(bookmarks ? { practice_bookmarks: bookmarks } : {}),
+    });
+    savingRef.current = request;
     try {
-      const cleanedMarkers = snapshot.markers
-        .map((m) => ({
-          time: Math.max(0, Math.round(Number(m.time || 0) * 100) / 100),
-          label: m.label.trim() || "段落",
-        }))
-        .sort((a, b) => a.time - b.time);
-      const saved = await put<Project>(`/assets/${asset.id}/edits`, {
-        revision: latestRevisionRef.current,
-        mix_settings: { ...snapshot, markers: cleanedMarkers },
-      });
-      latestRevisionRef.current = saved.revision;
+      const saved = await request;
+      latestProjectRef.current = saved;
       onProjectChange(saved);
-      if (latestMixRef.current === snapshot) {
-        dirtyRef.current = false;
-        onDirty(false);
-        onSaveStatus("saved");
-      } else {
-        onSaveStatus("dirty");
-      }
+      if (latestMixRef.current === snapshot) markDirty(false);
+      else onSaveStatus("dirty");
       return saved;
     } catch (cause) {
-      onSaveStatus("error");
+      onSaveStatus(dirtyRef.current ? "error" : "saved");
       throw cause;
     } finally {
-      savingRef.current = false;
-      if (dirtyRef.current && !activeJob) {
-        setTimeout(() => void persistMix().catch((c) => setError((c as Error).message)), 400);
-      }
-    }
-  };
-
-  const saveBookmarks = async (bookmarks: PracticeBookmark[]) => {
-    if (savingBookmarks) return;
-    setSavingBookmarks(true);
-    setError("");
-    try {
-      if (dirtyRef.current) await persistMix();
-      const saved = await put<Project>(`/assets/${asset.id}/edits`, {
-        revision: latestRevisionRef.current,
-        practice_bookmarks: bookmarks,
-      });
-      latestRevisionRef.current = saved.revision;
-      onProjectChange(saved);
-      setMessage("循环练习书签已保存。");
-    } catch (cause) {
-      setError((cause as Error).message);
-    } finally {
-      setSavingBookmarks(false);
+      savingRef.current = null;
     }
   };
 
   // Debounced auto-save so adjustments persist without manual commit rituals.
   useEffect(() => {
-    if (!dirtyRef.current || activeJob || !mix) return;
+    if (pauseAutoSave || !dirtyRef.current || activeJob || !mix) return;
     const timer = setTimeout(() => {
       void persistMix().catch((cause) => setError((cause as Error).message));
     }, 900);
     return () => clearTimeout(timer);
-  }, [mix, activeJob]);
+  }, [mix, activeJob, pauseAutoSave]);
 
   useEffect(() => {
     onActions?.({
-      save: persistMix,
+      isSaving: () => Boolean(savingRef.current),
+      save: () => persistMix(),
       discard: () => {
         setMix(project.mix_settings || info?.mix_defaults);
         markDirty(false);
@@ -395,6 +364,11 @@ export default function MixWorkbench({
   };
 
   if (!info || !mix) {
+    if (error) return (
+      <Alert severity="error" action={<Button onClick={() => { setError(""); void loadProduction(); }}>重试</Button>}>
+        {error}
+      </Alert>
+    );
     return (
       <div className="loading">
         <CircularProgress size={22} />
@@ -471,12 +445,14 @@ export default function MixWorkbench({
             mixRecipe={mix}
             onTrackMixChange={(gains, singer_gains, singer_solo) => updateMix({ gains, singer_gains, singer_solo })}
             onRateChange={(nextRate) => updateMix({ tempo: Math.round(nextRate * 100) / 100 })}
-            onSavePractice={(bookmarks) => void saveBookmarks(bookmarks)}
-            practiceSaving={savingBookmarks}
+            onSavePractice={async (items) => {
+              await persistMix(items);
+              setMessage("练习书签已保存");
+            }}
           />
 
-          <section className="panel production-panel">
-            <Typography variant="h6">AI 伴奏与分轨提取</Typography>
+          <details className="panel production-panel" open={!info.stems.some(stem => stem.id === "instrumental" && stem.available)}>
+            <summary>提取伴奏与分轨 · 导入声部</summary>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
               从原片提取纯伴奏与人声分轨（不覆盖原视频），完成后自动挂载到上方混音台。
             </Typography>
@@ -646,7 +622,7 @@ export default function MixWorkbench({
                 </Stack>
               </Stack>
             </details>
-          </section>
+          </details>
         </Stack>
 
         <Stack spacing={2.5}>
@@ -687,11 +663,11 @@ export default function MixWorkbench({
 
             <Stack spacing={2.5}>
               <div>
-                <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center" }}>
+                <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
                   <Typography variant="subtitle2">
                     升降调：{mix.key === 0 ? "0（原调）" : `${mix.key > 0 ? "+" : ""}${mix.key} 半音`}
                   </Typography>
-                  <Stack direction="row" spacing={0.5}>
+                  <Stack direction="row" spacing={0.5} sx={{ "& button": { px: 1, minWidth: 0 } }}>
                     <Button size="small" onClick={() => updateMix({ key: Math.max(-12, mix.key - 1) })}>
                       降半音
                     </Button>
@@ -720,7 +696,7 @@ export default function MixWorkbench({
               </div>
 
               <div>
-                <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center" }}>
+                <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
                   <Typography variant="subtitle2">歌曲速度：{mix.tempo.toFixed(2)}×</Typography>
                   <Button size="small" disabled={mix.tempo === 1} onClick={() => updateMix({ tempo: 1 })}>
                     恢复原速 1.0×
@@ -764,7 +740,7 @@ export default function MixWorkbench({
                       const previewStart = time >= project.duration - 1 ? 0 : Math.max(0, time);
                       const job = await post<Job>(`/assets/${asset.id}/preview-mix`, {
                         revision: saved.revision,
-                        mix,
+                        mix: saved.mix_settings || mix,
                         start: previewStart,
                       });
                       setPreviewJobId(job.id);
@@ -823,7 +799,7 @@ export default function MixWorkbench({
                       type="number"
                       label="秒数"
                       value={marker.time}
-                      sx={{ width: 105 }}
+                      sx={{ width: 105, flexShrink: 0 }}
                       slotProps={{ htmlInput: { min: 0, max: project.duration, step: 0.1 } }}
                       onChange={(e) => updateMarker(index, { time: Number(e.target.value) })}
                     />

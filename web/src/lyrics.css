@@ -20,7 +20,9 @@
 .lyric-timeline-label-count { margin-left: auto; color: var(--muted); font-size: 10px; }
 .lyric-timeline-chevron { flex: 0 0 auto; }
 .lyric-timeline-scroll { overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; min-width: 0; }
-.lyric-timeline { position: relative; min-width: 100%; overflow: hidden; }
+.lyric-timeline { position: relative; min-width: 100%; overflow: hidden; user-select: none; cursor: crosshair; }
+.lyric-timeline-box { position: absolute; z-index: 4; pointer-events: none; border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.timeline-role-color { width: 10px; height: 10px; margin-right: 10px; border-radius: 50%; }
 .lyric-timeline-lane { position: absolute; left: 0; right: 0; height: 42px; border-top: 1px solid var(--line); }
 .lyric-timeline-lane:nth-child(even) { background: color-mix(in srgb, var(--panel) 45%, transparent); }
 .lyric-timeline-tick { position: absolute; top: 0; bottom: 0; border-left: 1px solid var(--line); pointer-events: none; }
@@ -35,6 +37,7 @@
 .lyric-timeline-segment.alignment-uncertain,
 .lyric-timeline-segment.alignment-uncertain.playing { box-shadow: inset 0 0 0 2px #b4832e, inset 0 -4px 0 #b4832e; }
 .lyric-timeline-segment[aria-pressed="true"], .lyric-timeline-segment:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; z-index: 2; }
+.lyric-timeline-segment[data-chosen] { background: var(--cue-color); color: #142a36; outline-offset: 0; }
 .lyric-timeline-cursor { position: absolute; top: 0; bottom: 0; width: 2px; background: #e87967; pointer-events: none; z-index: 3; }
 .lyric-timeline-cursor::before { content: ""; position: absolute; top: 0; left: -4px; width: 10px; height: 7px; border-radius: 0 0 4px 4px; background: inherit; }
 @media (max-width: 600px) {
@@ -126,5 +129,14 @@
   padding: .14em .55em;
   background: rgba(223, 210, 255, .14);
 }
-.lyric-overlay .lyric-countdown { display: inline-block; width: 3.25em; text-align: left; }
+.lyric-overlay .lyric-countdown {
+  display: block;
+  margin-inline: auto;
+  width: 3.75em;
+  text-align: left;
+  white-space: nowrap;
+  font: bold .8em/1.2 sans-serif;
+  letter-spacing: .1em;
+  text-shadow: 0 1px 4px #000;
+}
 .lyric-overlay .lyric-chord { display: inline-block; font-size: .42em; font-weight: 650; color: #ffe29b; margin-right: .55em; vertical-align: .3em; }

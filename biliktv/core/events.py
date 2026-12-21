@@ -10,6 +10,7 @@ class EventBus:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._closed = False
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
 
     def publish(self, topic: str, payload: dict | None = None) -> None:
@@ -28,6 +29,11 @@ class EventBus:
                 pass
         queue.put_nowait(event)
 
+    def close(self):
+        with self._lock:
+            self._closed = True
+        self.publish("shutdown")
+
     async def stream(self):
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
@@ -36,7 +42,7 @@ class EventBus:
             self._subscribers.add(entry)
         try:
             yield f"data: {json.dumps({'topic': 'connected', 'timestamp': time.time()})}\n\n"
-            while True:
+            while not self._closed:
                 try:
                     data = await asyncio.wait_for(queue.get(), timeout=20.0)
                     yield f"data: {data}\n\n"

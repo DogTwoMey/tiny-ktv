@@ -2,6 +2,7 @@ const TOKEN_KEY = "biliktv-access-token";
 
 // Extract token from initial hash fragment into sessionStorage and scrub URL history.
 export function readToken(): string {
+  if (typeof window === "undefined" || typeof sessionStorage === "undefined") return "";
   const rawHash = window.location.hash.slice(1);
   if (rawHash.includes("token=")) {
     const fragment = new URLSearchParams(rawHash);

@@ -18,19 +18,88 @@ it("places each approaching KTV line across from the current line", () => {
   };
   const first = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={1.5} />);
   expect(first).toContain('current-lyric singer-male lyric-side-left');
-  expect(first).toContain('next-lyric lyric-side-right');
-  expect(first).toContain('next-singer-label">男声乙</span>');
+  expect(first).not.toContain("第二句");
+  expect(first).not.toContain("男声乙");
   const gap = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={3.5} />);
   expect(gap).not.toContain("next-lyric");
+  const preview = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={5} />);
+  expect(preview).toContain('next-lyric lyric-side-right');
+  expect(preview).toContain('next-singer-label">男声乙</span>');
+  expect(preview).toContain("第二句");
   const second = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={8.5} />);
   expect(second).toContain('current-lyric singer-male lyric-side-right');
   expect(second).toContain('next-lyric lyric-side-left');
+  project.cues[0].end = 5;
+  const adjacent = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={1.5} />);
+  expect(adjacent).toContain("第二句");
   project.subtitle_style!.layout = "center";
   const centered = renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={1.5} />);
   expect(centered).not.toContain("next-lyric");
 });
 
-it("shows a three-dot cue only before a line after a long instrumental gap", () => {
+it("numbers only the voice part with multiple singers on current and upcoming lines", () => {
+  const project: Project = {
+    version: 1, title: "Duet", language: "zh", video: "video.mp4", audio: "audio.wav", duration: 8, key: 0,
+    subtitle_style: { mode: "static", font_size: 48, color: "#FFD54F", bottom: 110, next_line: true, countdown: false },
+    singers: { "male-1": { display_name: "男声 1" }, "female-3": { display_name: "女声 3" } },
+    cues: [
+      { start: 1, end: 3, role: "male", singer_id: "male-1", tokens: [{ text: "甲", ruby: "" }], reviewed: true },
+      { start: 4, end: 6, role: "female", singer_id: "female-3", tokens: [{ text: "乙", ruby: "" }], reviewed: true },
+    ],
+  };
+  const frame = () => renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={2} />);
+  const duet = frame();
+  expect(duet).toContain(">男声</span>");
+  expect(duet).toContain('next-singer-label">女声</span>');
+  project.singers!["male-1"].display_name = "男声";
+  project.singers!["male-2"] = { display_name: "阿明" };
+  project.cues = [...project.cues, { ...project.cues[0], start: 6, end: 8, singer_id: "male-2" }];
+  expect(frame()).toContain(">男声 1</span>");
+  expect(frame()).toContain('next-singer-label">女声</span>');
+});
+
+it("hides automatic solo names on both KTV lines but retains custom names", () => {
+  const project: Project = {
+    version: 1, title: "Solo", language: "zh", video: "video.mp4", audio: "audio.wav", duration: 8, key: 0,
+    subtitle_style: { mode: "static", font_size: 48, color: "#FFD54F", bottom: 110, next_line: true, countdown: false },
+    singers: { "male-3": { display_name: "男声 3" }, "male-2": { display_name: "男声 2" } },
+    cues: [1, 4].map(start => ({
+      start, end: start + 2, role: "male", singer_id: "male-3", tokens: [{ text: "唱", ruby: "" }], reviewed: true,
+    })),
+  };
+  const frame = () => renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={2} />);
+  expect(frame()).not.toContain("singer-label");
+  project.singers!["male-3"].display_name = "男声";
+  expect(frame()).not.toContain("singer-label");
+  project.singers!["male-3"].display_name = "阿明";
+  expect(frame().match(/阿明/g)).toHaveLength(2);
+});
+
+it("previews the opening line at singing size and starts the sweep only on cue", () => {
+  const project: Project = {
+    version: 1, title: "Intro", language: "zh", video: "v", audio: "a", duration: 10, key: 0,
+    subtitle_style: { mode: "sweep", font_size: 52, color: "#FFD54F", bottom: 110, next_line: true, countdown: true },
+    cues: [{ start: 6, end: 8, tokens: [{ text: "首句", ruby: "读音" }], reviewed: true }],
+  };
+  const frame = (time: number) => renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={time} />);
+  expect(frame(0)).toContain("current-lyric singer-lead lyric-side-left");
+  expect(frame(0)).toContain("首句");
+  expect(frame(0)).not.toContain("lyric-countdown");
+  expect(frame(3)).toContain("● ● ●");
+  expect(frame(4)).toContain("● ●</span>");
+  expect(frame(5)).toContain("●</span>");
+  expect(frame(5)).toContain("<rt>读音</rt>");
+  expect(frame(5)).not.toContain("timed-word");
+  expect(frame(6)).toContain("timed-word");
+  expect(frame(6)).not.toContain("lyric-countdown");
+  project.subtitle_style!.countdown = false;
+  expect(frame(4)).not.toContain("lyric-countdown");
+  project.subtitle_style!.countdown = true;
+  project.cues[0].start = 0.1;
+  expect(frame(0).match(/●/g)).toHaveLength(3);
+});
+
+it("repeats the three-dot cue after a long instrumental gap", () => {
   const project: Project = {
     version: 1, title: "Interlude", language: "zh", video: "video.mp4", audio: "audio.wav",
     duration: 50, key: 0,
@@ -43,6 +112,9 @@ it("shows a three-dot cue only before a line after a long instrumental gap", () 
   };
   const frame = (time: number) => renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={time} />);
   expect(frame(1.5)).toContain("ktv-split");
+  expect(frame(1.5)).not.toContain("第二句");
+  expect(frame(20.99)).not.toContain("第二句");
+  expect(frame(21)).toContain("第二句");
   expect(frame(20)).not.toContain("lyric-countdown");
   expect(frame(21.2)).toContain("● ● ●");
   expect(frame(22.2)).toContain("● ●");
@@ -53,7 +125,7 @@ it("shows a three-dot cue only before a line after a long instrumental gap", () 
   project.cues[0].start = 30;
   project.cues[0].end = 32;
   project.cues.splice(1);
-  expect(frame(28)).not.toContain("lyric-countdown");
+  expect(frame(28)).toContain("● ●</span>");
 });
 
 it("uses the configured singer and duet colors across playback lines", () => {

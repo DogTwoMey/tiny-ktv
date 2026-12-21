@@ -16,8 +16,10 @@ router = APIRouter()
 
 @router.get("/api/assets/{identifier}/production")
 def production(identifier: str, ctx: AppContext = Depends(get_ctx)):
-    ctx.studio.project(identifier)
-    return describe(Path(ctx.studio.get("asset", identifier)["path"]))
+    project = ctx.studio.project(identifier)
+    info = describe(Path(ctx.studio.get("asset", identifier)["path"]), project)
+    singers = sorted({cue["singer_id"] for cue in project["cues"] if cue.get("singer_id")})
+    return {**info, "revision": project["revision"], "cue_count": len(project["cues"]), "singer_ids": singers}
 
 
 @router.api_route("/api/assets/{identifier}/tracks/{track_id}/audio", methods=["GET", "HEAD"])

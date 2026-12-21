@@ -76,7 +76,9 @@ def test_editable_ruby_exports_current_timeline(tmp_path):
     write_ass(data, tmp_path / "test.ass")
     text = (tmp_path / "test.ass").read_text(encoding="utf-8-sig")
     assert "あした" in text and "未来" in text
-    assert text.count("Dialogue:") == 3
+    events = [line for line in text.splitlines() if line.startswith("Dialogue:") and "●" not in line]
+    assert len([line for line in events if ",0:00:00.50,0:00:02.50," in line]) == 3
+    assert len([line for line in events if ",0:00:00.00,0:00:00.50," in line]) == 3
 
 
 def test_japanese_readings_follow_lyric_text_in_mixed_language_project():
@@ -128,7 +130,8 @@ def test_real_ruby_video_export(tmp_path):
         frames = [frame.to_ndarray(format="rgb24") for frame in media.decode(video=0)]
     assert len(frames) == 75
     assert frames[25].shape == (360, 640, 3)
-    assert np.max(frames[0]) < 10
+    assert np.count_nonzero(frames[0][275:310] > 100) > 50
+    assert np.count_nonzero(frames[0][305:340] > 100) > 50
     assert np.count_nonzero(frames[25][275:310] > 100) > 50
     assert np.count_nonzero(frames[25][305:340] > 100) > 50
     assert np.max(frames[70]) < 10
