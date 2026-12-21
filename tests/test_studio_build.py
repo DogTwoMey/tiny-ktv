@@ -123,16 +123,18 @@ def test_bundle_builds_cleanly_without_downkyi(tmp_path):
     assert (destination / "web/dist/index.html").is_file()
 
 
-def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile,extension", [("source", "zip"), ("core", "zip"), ("runtime", "exe")])
+def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypatch, profile, extension):
+    monkeypatch.setattr("scripts.build_studio.native_rid", lambda: "win-x64")
     source = tmp_path / "source"
     write(source, "pyproject.toml", '[project]\nversion = "0.9.1"\n')
-    archive = write(tmp_path, "tiny-ktv-Studio-0.9.1-win-x64-source-worker.zip", "existing")
+    archive = write(tmp_path, f"tiny-ktv-Studio-0.9.1-win-x64-{profile}-worker.{extension}", "existing")
     monkeypatch.setattr(
         "scripts.build_studio.subprocess.run",
         lambda *_a, **_k: pytest.fail("Must refuse existing outputs before building"),
     )
     with pytest.raises(FileExistsError):
-        build("win-x64", tmp_path, source, profile="source")
+        build("win-x64", tmp_path, source, profile=profile)
     assert archive.read_text(encoding="utf-8") == "existing"
 
 

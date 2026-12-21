@@ -77,7 +77,7 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then PY=".venv/Scripts/python.exe"; fi
           uv pip install --python "$PY" -r requirements-core.lock pytest "httpx>=0.28,<1" "pefile==2024.8.26"
           "$PY" -m compileall -q biliktv
-          "$PY" -m pytest tests -q
+          "$PY" -m pytest tests -q -rs
 
   package-smoke:
     name: Source Bundle Smoke (${{ matrix.rid }})

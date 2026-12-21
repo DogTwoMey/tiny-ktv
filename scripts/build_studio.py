@@ -403,6 +403,25 @@ def add_mac_samplerate(bundle: Path) -> None:
 
 
 # #region Build Pipeline
+def pack_windows_runtime(bundle: Path, archive: Path) -> None:
+    tools = Path(os.environ["ProgramFiles"]) / "7-Zip"
+    if not (tools / "7z.exe").is_file() or not (tools / "7z.sfx").is_file():
+        raise FileNotFoundError("Install 7-Zip x64 in Program Files to build the Windows runtime")
+    for notice in ("License.txt", "readme.txt"):
+        copy_file(tools / notice, bundle / "licenses/7-Zip" / notice)
+    subprocess.run(
+        [
+            str(tools / "7z.exe"), "a", "-t7z", f"-sfx{tools / '7z.sfx'}",
+            "-mx=9", "-md=128m", "-mmt=8", "-ms=on", "-mqs=on", "-mf=BCJ",
+            str(archive), bundle.name,
+        ],
+        cwd=bundle.parent,
+        check=True,
+    )
+    if archive.stat().st_size >= 2**31:
+        raise ValueError("Windows runtime exceeds the single-asset limit (must be under 2 GiB)")
+
+
 def build(
     rid: str,
     output_dir: Path,
@@ -428,8 +447,10 @@ def build(
         raise ValueError("Build the complete AI runtime on its native platform")
 
     name = f"tiny-ktv-Studio-{version}-{rid}-{profile}-worker"
-    target = output / f"{name}.zip"
-    checksum = target.with_suffix(".zip.sha256")
+    windows_runtime = full_runtime and rid == "win-x64"
+    suffix = ".exe" if windows_runtime else ".zip"
+    target = output / f"{name}{suffix}"
+    checksum = target.with_suffix(f"{suffix}.sha256")
     if target.exists() or checksum.exists():
         raise FileExistsError("Bundle already exists; choose another output directory")
 
@@ -576,30 +597,33 @@ def build(
                 )
                 (bundle / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-        archive = work / "bundle.zip"
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as handle:
-            for path in sorted(bundle.rglob("*")):
-                if path.is_file():
-                    arcname = (Path(name) / path.relative_to(bundle)).as_posix()
-                    if bundled and rid == "osx-arm64":
-                        info = zipfile.ZipInfo.from_file(path, arcname)
-                        info.create_system = 3
-                        info.compress_type = zipfile.ZIP_DEFLATED
-                        is_exec = (
-                            arcname.endswith(("/start.sh", "/bin/python3.12", "/runtime/python/bin/deno", "/.build/BiliKtv.Bridge"))
-                            or "/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-" in arcname
-                        )
-                        info.external_attr = (0o100755 if is_exec else 0o100644) << 16
-                        with path.open("rb") as source, handle.open(info, "w") as target_file:
-                            shutil.copyfileobj(source, target_file)
-                    else:
-                        handle.write(path, arcname)
+        archive = work / target.name
+        if windows_runtime:
+            pack_windows_runtime(bundle, archive)
+        else:
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as handle:
+                for path in sorted(bundle.rglob("*")):
+                    if path.is_file():
+                        arcname = (Path(name) / path.relative_to(bundle)).as_posix()
+                        if bundled and rid == "osx-arm64":
+                            info = zipfile.ZipInfo.from_file(path, arcname)
+                            info.create_system = 3
+                            info.compress_type = zipfile.ZIP_DEFLATED
+                            is_exec = (
+                                arcname.endswith(("/start.sh", "/bin/python3.12", "/runtime/python/bin/deno", "/.build/BiliKtv.Bridge"))
+                                or "/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-" in arcname
+                            )
+                            info.external_attr = (0o100755 if is_exec else 0o100644) << 16
+                            with path.open("rb") as source, handle.open(info, "w") as target_file:
+                                shutil.copyfileobj(source, target_file)
+                        else:
+                            handle.write(path, arcname)
         shutil.move(str(archive), str(target))
 
     digest = file_sha256(target)
     checksum.write_text(f"{digest}  {target.name}\n", encoding="ascii")
 
-    if target.stat().st_size > DEFAULT_PART_BYTES:
+    if not windows_runtime and target.stat().st_size > DEFAULT_PART_BYTES:
         parts = split_archive(target, part_bytes=DEFAULT_PART_BYTES)
         for part in parts:
             part_digest = file_sha256(part)

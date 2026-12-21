@@ -18,7 +18,12 @@ tiny-ktv 是一款本地优先的卡拉 OK 制作与欢唱工具。上传本地�
 
 ### 方式一：免安装完整运行包（Windows 10/11 x64 · macOS 14+ Apple Silicon）
 
-从 GitHub Releases 下载对应平台的 `tiny-ktv-Studio-<版本>-<平台>-runtime-worker.zip`。Windows 若为 `.zip.001` 分卷，将所有分卷、`Extract-tiny-ktv.cmd` 和 `Extract-tiny-ktv.ps1` 放入同一空文件夹，双击 `Extract-tiny-ktv.cmd` 自动校验解压。
+从 GitHub Releases 选择对应平台的运行包：
+
+- **Windows**：下载 `tiny-ktv-Studio-<版本>-win-x64-runtime-worker.exe` 即可。建议先对照同版本的 `SHA256SUMS.txt` 核对 SHA-256，再双击自解压包，选择新目录解压。
+- **macOS**：下载并解压 `tiny-ktv-Studio-<版本>-osx-arm64-runtime-worker.zip`。
+
+解压完成后，进入程序目录，按使用方式启动工作室：
 
 - **本机单人使用**：双击 `start.cmd`（macOS 运行 `sh start.sh`），默认仅监听 `127.0.0.1:8930`，离线可用。
 - **开启手机扫码点歌 / 局域网多设备**：运行 `start.cmd --lan`（macOS 运行 `sh start.sh --lan`），服务会自动探测本机局域网 IP 并生成点歌二维码。

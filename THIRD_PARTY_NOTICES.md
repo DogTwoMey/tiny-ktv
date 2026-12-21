@@ -19,6 +19,8 @@
 - Windows runtime bundles include Intel oneTBB/TCM native runtimes for Numba (`tbb` and `tcmlib` pinned in `requirements-win.lock`); original license notices are retained under `licenses/Intel-runtime`, and debug runtime DLLs are excluded.
 - CUDA-enabled PyTorch and ONNX Runtime retain their wheel license files. Bundled NVIDIA CUDA 13 and cuDNN 9 runtime components are subject to the NVIDIA CUDA Toolkit EULA (https://docs.nvidia.com/cuda/eula/index.html) and cuDNN license (https://docs.nvidia.com/deeplearning/cudnn/backend/latest/reference/eula.html). The NVIDIA display driver remains a system prerequisite.
 
+- The Windows runtime download uses the unmodified 7-Zip extraction module (7z.sfx), Igor Pavlov, GNU LGPL 2.1 or later. See `licenses/7-Zip/` for the release version and license. The corresponding source is available from the 7-Zip project.
+
 ## Studio interface and service
 
 Exact resolved versions are recorded in `web/package-lock.json`, `requirements-core.lock`, `requirements-win.lock`, `requirements-macos.lock`, and `requirements-linux.lock`. Retain installed package license files and required notices when redistributing built clients or service environments.

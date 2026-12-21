@@ -103,36 +103,61 @@ jobs:
           dotnet-version: "10.0.x"
       - name: Build release bundle
         run: python scripts/build_studio.py --rid ${{ matrix.rid }} --profile ${{ matrix.profile }} --clean-unsplit --output-dir dist/release
-      - name: Smoke-test Windows extracted runtime in spaced Unicode path
-        if: matrix.rid == 'win-x64'
+      - name: Verify Windows self-extracting runtime in spaced Unicode path
+        if: matrix.rid == 'win-x64' && matrix.profile == 'runtime'
         shell: pwsh
+        timeout-minutes: 15
+        env:
+          RELEASE_VERSION: ${{ needs.gate.outputs.version }}
         run: |
-          $smokeRoot = Join-Path $env:RUNNER_TEMP "tiny-ktv 验收 dir"
-          New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
-          Copy-Item dist/release/* -Destination $smokeRoot
-          if (Test-Path "$smokeRoot/Extract-tiny-ktv.ps1") {
-            & "$smokeRoot/Extract-tiny-ktv.ps1"
-          } else {
-            $zip = Get-ChildItem "$smokeRoot/*.zip" | Select-Object -First 1
-            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $smokeRoot
+          $ErrorActionPreference = "Stop"
+          $name = "tiny-ktv-Studio-$env:RELEASE_VERSION-win-x64-runtime-worker"
+          if (@(Get-ChildItem -LiteralPath dist/release -Force).Count -ne 2) {
+            throw "Expected only $name.exe and its SHA256 file"
           }
-          $bundle = Get-ChildItem $smokeRoot -Directory | Select-Object -First 1
-          $dataDir = Join-Path $smokeRoot "data"
-          $env:BILIKTV_DATA_DIR = $dataDir
+          $exe = Get-Item -LiteralPath "dist/release/$name.exe"
+          if ($exe.Length -le 0 -or $exe.Length -ge 2GB) {
+            throw "Windows runtime must be smaller than 2 GiB, got $($exe.Length) bytes"
+          }
+          $digest = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -LiteralPath "$($exe.FullName).sha256" -Raw).Trim() -cne "$digest  $($exe.Name)") {
+            throw "SHA256 mismatch for $($exe.Name)"
+          }
+
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "tiny-ktv 验收 dir"
+          New-Item -ItemType Directory -Path $smokeRoot | Out-Null
+          $extract = Start-Process -FilePath $exe.FullName -ArgumentList "-y", "-o`"$smokeRoot`"" `
+            -WindowStyle Hidden -Wait -PassThru
+          if ($extract.ExitCode -ne 0) { throw "Windows extraction failed: $($extract.ExitCode)" }
+          $items = @(Get-ChildItem -LiteralPath $smokeRoot -Force)
+          if ($items.Count -ne 1 -or -not $items[0].PSIsContainer -or $items[0].Name -cne $name) {
+            throw "Expected exactly one extracted directory: $name"
+          }
+
+          $bundle = $items[0].FullName
+          Set-Location -LiteralPath $bundle
+          $env:BILIKTV_BUNDLE_ROOT = $bundle
+          $env:BILIKTV_DATA_DIR = Join-Path $smokeRoot "data"
           $env:PYTHONNOUSERSITE = "1"
-          $proc = Start-Process -FilePath (Join-Path $bundle.FullName "runtime/python/python.exe") `
+          $python = Join-Path $bundle "runtime/python/python.exe"
+          & $python -s -B -X utf8 scripts/verify_studio_runtime.py
+          if ($LASTEXITCODE -ne 0) { throw "Runtime verification failed: $LASTEXITCODE" }
+
+          $proc = Start-Process -FilePath $python `
             -ArgumentList "-s","-B","-X","utf8","-m","biliktv.server","--no-browser","--port","18930" `
-            -WorkingDirectory $bundle.FullName -PassThru
+            -WorkingDirectory $bundle -WindowStyle Hidden -PassThru
           try {
-            $ok = $false
+            $launch = Join-Path $env:BILIKTV_DATA_DIR ".local/studio/launch.json"
             for ($i = 0; $i -lt 30; $i++) {
               Start-Sleep -Seconds 1
+              if ($proc.HasExited) { throw "Bundled server exited early: $($proc.ExitCode)" }
+              if (-not (Test-Path -LiteralPath $launch)) { continue }
               try {
                 $resp = Invoke-RestMethod -Uri "http://127.0.0.1:18930/api/health" -TimeoutSec 2
-                if ($resp.status -eq "ok") { $ok = $true; break }
-              } catch {}
+              } catch { continue }
+              if ($resp.status -eq "ok" -and -not $proc.HasExited) { return }
             }
-            if (-not $ok) { throw "Bundled Windows runtime failed /api/health probe" }
+            throw "Bundled Windows runtime failed /api/health probe"
           } finally {
             if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
           }
