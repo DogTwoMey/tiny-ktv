@@ -104,5 +104,5 @@ python scripts/build_studio.py --rid win-x64 --profile runtime --clean-unsplit -
 
 ### 5.3 CI 与 Tag 发布工作流 (`.github/workflows/`)
 - **`ci.yml`（Push / PR）**：校验三段版本号及清单一致性 -> 运行前端 Vitest 与生产构建 -> 运行 .NET 安全测试 -> 在 Windows / Linux / macOS 矩阵运行全量 `pytest tests` -> 构建三平台轻量 `--profile source` 包验证打包链路。
-- **`release.yml`（推送 `v*` Tag 或手动触发）**：全量测试门禁且校验 Tag 与版本号严格匹配 -> 原生构建 `win-x64` (`runtime`)、`osx-arm64` (`runtime`)、`linux-x64` (`source`) -> 在含空格与中文的 Windows 路径下测试安装、离线升级、`start.cmd` 常驻、服务健康、停服与卸载 -> 汇总 `SHA256SUMS.txt` 并自动发布到 GitHub Releases。
+- **`release.yml`（推送 `v*` Tag 或手动触发）**：全量测试门禁且校验 Tag 与版本号严格匹配 -> 原生构建 `win-x64` (`runtime`)、`osx-arm64` (`runtime`)、`linux-x64` (`source`) -> 在含空格与中文的 Windows 路径下测试安装、离线升级、`start.cmd` 常驻与服务健康 -> 用 Playwright 驱动 Chromium 打开安装版，验证曲库首屏、旧脚本缓存下的刷新及设置页版本 -> 验证停服与卸载。仅在 `v*` 标签下，所有平台验收通过后才汇总 `SHA256SUMS.txt` 并发布到 GitHub Releases。
 

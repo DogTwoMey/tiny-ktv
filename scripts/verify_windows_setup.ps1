@@ -96,6 +96,9 @@ try {
     Get-StudioAsset $Matches[1] 'text/css' | Out-Null
     Get-StudioAsset '/sw.js' 'text/javascript' | Out-Null
 
+    & node "$PSScriptRoot\..\web\scripts\verify-installed.mjs" $studio $Version
+    $browserExitCode = $LASTEXITCODE
+
     $token = (Get-Content -LiteralPath "$studio\access.token" -Raw).Trim()
     $shutdown = Invoke-RestMethod "$api/shutdown" -Method Post -NoProxy -MaximumRedirection 0 -TimeoutSec 5 `
         -Headers @{ Authorization = "Bearer $token" } -ContentType 'application/json' -Body '{}' -StatusCodeVariable status
@@ -116,4 +119,5 @@ if ($p.ExitCode -or (Test-Path "$install\start.cmd") -or (Test-Path $python) -or
     (Get-Content -LiteralPath $sentinel -Raw) -cne 'keep' -or -not (Test-Path "$root\data\.local\studio\studio.sqlite3")) {
     throw 'Uninstall or user data preservation failed.'
 }
-Write-Output 'Windows install, offline upgrade, runtime, launcher, frontend, health, shutdown and uninstall verified.'
+if ($browserExitCode -ne 0) { throw "Studio browser rendering failed: $browserExitCode" }
+Write-Output 'Windows install, offline upgrade, runtime, launcher, Chromium rendering, health, shutdown and uninstall verified.'
