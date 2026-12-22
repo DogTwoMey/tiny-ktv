@@ -162,26 +162,12 @@ jobs:
           make_latest: ${{ needs.gate.outputs.prerelease != 'true' }}
           fail_on_unmatched_files: true
           files: release-assets/*
-      - name: Verify replacement assets and unpublish superseded Studio release
-        if: github.repository == 'DogTwoMey/tiny-ktv' && github.ref == 'refs/tags/v1.1.0'
+      - name: Verify published asset digests
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: release-assets
         run: |
           set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/releases"
-          test "$(wc -l < SHA256SUMS.txt)" -eq 4
-          sha256sum --check SHA256SUMS.txt
-          for attempt in {1..6}; do
-            gh api "$api/latest" > ../latest.json
-            if jq -e '.tag_name == "v1.1.0" and .draft == false and .prerelease == false and (.assets | length) == 5' ../latest.json; then
-              break
-            fi
-            sleep 5
-          done
-          jq -e '.tag_name == "v1.1.0" and .draft == false and .prerelease == false and (.assets | length) == 5' ../latest.json
-          jq -r '.assets[] | select(.state == "uploaded") | "\(.digest | ltrimstr("sha256:"))  \(.name)"' ../latest.json | sort > ../uploaded.sha256
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > ../release.json
+          jq -r '.assets[] | select(.state == "uploaded") | "\(.digest | ltrimstr("sha256:"))  \(.name)"' ../release.json | sort > ../uploaded.sha256
           sha256sum * | sort | diff -u - ../uploaded.sha256
-          old="$api/490871898"
-          gh api "$old" | jq -e '.tag_name == "v1.1.1" and .immutable != true'
-          gh api --method PATCH "$old" -F draft=true | jq -e '.draft == true'

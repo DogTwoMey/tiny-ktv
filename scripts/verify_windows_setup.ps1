@@ -13,6 +13,15 @@ $cache = New-Item -ItemType Directory -Path "$root\data\.models"
 $sentinel = Join-Path $cache 'preserve.txt'
 Set-Content -LiteralPath $sentinel -Value 'keep' -NoNewline
 
+function Get-StudioAsset([string]$Path, [string]$MediaType) {
+    $response = Invoke-WebRequest "http://127.0.0.1:18930$Path" -NoProxy -MaximumRedirection 0 -TimeoutSec 10
+    $actual = ([string]$response.Headers['Content-Type']).Split(';')[0]
+    if ($response.StatusCode -ne 200 -or !$response.RawContentLength -or $actual -ne $MediaType) {
+        throw "Invalid Studio asset $Path ($actual, expected $MediaType)"
+    }
+    return $response.Content
+}
+
 function Invoke-Setup([string]$File, [string]$Log) {
     $p = Start-Process -FilePath $File -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
         '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', ('/DIR="{0}"' -f $install), ('/LOG="{0}"' -f $Log)
@@ -80,6 +89,13 @@ try {
     $health = Invoke-RestMethod "$api/health" -NoProxy -MaximumRedirection 0 -TimeoutSec 5
     if ($proc.HasExited -or $health.status -ne 'ok') { throw 'Studio did not stay ready.' }
 
+    $html = Get-StudioAsset '/' 'text/html'
+    if ($html -notmatch '<script\b[^>]*\bsrc="(/assets/[^"]+\.js)"') { throw 'Missing Studio entry module.' }
+    Get-StudioAsset $Matches[1] 'text/javascript' | Out-Null
+    if ($html -notmatch '<link\b[^>]*\bhref="(/assets/[^"]+\.css)"') { throw 'Missing Studio stylesheet.' }
+    Get-StudioAsset $Matches[1] 'text/css' | Out-Null
+    Get-StudioAsset '/sw.js' 'text/javascript' | Out-Null
+
     $token = (Get-Content -LiteralPath "$studio\access.token" -Raw).Trim()
     $shutdown = Invoke-RestMethod "$api/shutdown" -Method Post -NoProxy -MaximumRedirection 0 -TimeoutSec 5 `
         -Headers @{ Authorization = "Bearer $token" } -ContentType 'application/json' -Body '{}' -StatusCodeVariable status
@@ -100,4 +116,4 @@ if ($p.ExitCode -or (Test-Path "$install\start.cmd") -or (Test-Path $python) -or
     (Get-Content -LiteralPath $sentinel -Raw) -cne 'keep' -or -not (Test-Path "$root\data\.local\studio\studio.sqlite3")) {
     throw 'Uninstall or user data preservation failed.'
 }
-Write-Output 'Windows install, offline upgrade, runtime, launcher, health, shutdown and uninstall verified.'
+Write-Output 'Windows install, offline upgrade, runtime, launcher, frontend, health, shutdown and uninstall verified.'

@@ -22,6 +22,35 @@ def client(tmp_path):
         yield client
 
 
+def test_studio_static_types_ignore_system_file_associations(tmp_path, monkeypatch):
+    import mimetypes
+
+    mimetypes.init()
+    web = tmp_path / "dist"
+    (web / "assets").mkdir(parents=True)
+    for name in ("index.html", "assets/entry.js", "assets/theme.css", "sw.js", "pitch-worklet.js", "manifest.webmanifest"):
+        (web / name).write_text("fixture", encoding="utf-8")
+        monkeypatch.setitem(mimetypes.types_map, "." + name.split(".")[-1], "text/plain")
+
+    app = create_app(tmp_path / "studio", token=TOKEN, static_dir=web)
+    with TestClient(app, base_url="http://127.0.0.1") as browser:
+        for path, media in {
+            "/": "text/html",
+            "/assets/entry.js": "text/javascript",
+            "/assets/theme.css": "text/css",
+            "/sw.js": "text/javascript",
+            "/pitch-worklet.js": "text/javascript",
+            "/manifest.webmanifest": "application/manifest+json",
+        }.items():
+            response = browser.get(path)
+            assert response.status_code == 200
+            assert response.headers["content-type"].split(";")[0] == media
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert browser.get(path, headers={"If-None-Match": response.headers["etag"]}).status_code == 304
+        missing = browser.get("/assets/missing.js")
+        assert missing.status_code == 404 and missing.headers["content-type"].startswith("application/json")
+
+
 def test_lan_start_is_opt_in_and_local(client):
     assert client.get("/api/network").json()["lan_on_start"] is False
     remote = TestClient(client.app, base_url="http://127.0.0.1", client=("192.168.1.12", 50001),

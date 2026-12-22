@@ -521,6 +521,12 @@ main {
   flex-direction: column;
   gap: 25px;
 }
+#root > .loading[role="status"] span {
+  animation: boot-help 0s 5s backwards;
+}
+@keyframes boot-help {
+  from { visibility: hidden; }
+}
 .library-page > .section-heading,
 .stage-page > .section-heading,
 .settings-page > .section-heading {

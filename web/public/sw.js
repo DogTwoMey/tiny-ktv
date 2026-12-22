@@ -1,4 +1,4 @@
-const CACHE = 'tiny-ktv-shell-v5';
+const CACHE = 'tiny-ktv-shell-v6';
 const SHELL = ['/', '/icon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 self.addEventListener('install', event => {
   self.skipWaiting();

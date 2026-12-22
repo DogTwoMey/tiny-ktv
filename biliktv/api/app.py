@@ -100,6 +100,23 @@ def detect_lan_ipv4() -> str | None:
 
 
 # region App factory & security middleware
+class StudioStaticFiles(StaticFiles):
+    # NOTE: Windows file associations can otherwise make browsers reject scripts and styles.
+    media_types = {
+        ".html": "text/html; charset=utf-8",
+        ".js": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".webmanifest": "application/manifest+json",
+    }
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        media_type = self.media_types.get(Path(full_path).suffix.lower())
+        if media_type and response.status_code == 200:
+            response.headers["content-type"] = media_type
+        return response
+
+
 def create_app(directory=None, token=None, public_url=None, static_dir=None, cast_url=None, sources: SourceRegistry | None = None) -> FastAPI:
     root = Path(directory or (DATA_ROOT / ".local" / "studio")).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -252,7 +269,7 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
 
     static = Path(static_dir) if static_dir else ROOT / "web" / "dist"
     if static.is_dir():
-        app.mount("/", StaticFiles(directory=static, html=True), name="studio")
+        app.mount("/", StudioStaticFiles(directory=static, html=True), name="studio")
     else:
         @app.get("/")
         def build_needed():
