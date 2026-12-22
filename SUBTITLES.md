@@ -94,18 +94,23 @@
 
 联网检索与来源链接导入的进度、结果和错误均显示在字幕工作台，可在“歌词母本”页取消检索。关闭字幕窗口会取消尚未完成的检索；检索期间重复操作会禁用。
 
-中文歌名先尝试萌娘百科同名词条，仅提取“歌词”段落中的歌词块；词条标题不匹配、没有歌词或页面不可读取时再调用配置的模型。百科请求只发送词条地址，不携带 API key。也可点击“从萌娘百科链接导入歌词”输入具体词条地址。百科内容仍是待人工核对的候选，需确认演唱版本，不能因同名便直接认定与视频一致。
+未指定版本的中文歌名先尝试萌娘百科同名词条，仅提取“歌词”段落中的歌词块；词条标题不匹配、没有歌词或页面不可读取时继续查询 LRCLIB。公开词库未命中时才调用配置的模型。百科请求只发送词条地址，不携带 API key。也可点击“从萌娘百科链接导入歌词”输入具体词条地址。百科内容仍是待人工核对的候选，需确认演唱版本，不能因同名便直接认定与视频一致。
 
 Qwen 的检索条件与整理指令分别发送，并开启强制搜索。返回结果区分取得歌词、仅找到页面、未找到以及未确认格式；缺失说明和未确认的模型回复不能直接采用为字幕。来源网站无法读取时，可在浏览器中核对后通过 TXT 导入。
 
-| 配置 | 请求协议 | 来源证明 |
-| --- | --- | --- |
-| Qwen | DashScope 原生 Generation / MultiModalConversation，`parameters.enable_search=true`、`search_options.enable_source=true` | `output.search_info.search_results` |
-| OpenAI | Responses，`tools=[{"type":"web_search"}]`，`store=false` | 搜索工具返回的 sources 和 URL citations |
-| Gemini | `generateContent`，`tools=[{"google_search":{}}]` | `groundingMetadata.groundingChunks`，并保留 grounding 与搜索建议 |
-| DeepSeek | 先调用上述所选搜索服务，再用 DeepSeek Chat Completions 整理检索正文 | 保留原搜索服务、正文及来源，同时记录整理模型 |
+在「设置 → 账号与搜词 → 管理搜词服务」中选择供应商。模型名称支持下拉选择和直接输入，每家供应商单独保存。下表首项为推荐模型。
 
-依据：[Qwen 联网搜索](https://www.alibabacloud.com/help/en/model-studio/web-search)、[OpenAI Web search](https://developers.openai.com/api/docs/guides/tools-web-search)、[Gemini Generate Content grounding](https://ai.google.dev/gemini-api/docs/generate-content/google-search)、[DeepSeek Responses 支持范围](https://api-docs.deepseek.com/guides/responses_api/)。DeepSeek 当前官方 Responses 文档将内置 `web_search` 标为 ignored，故需要配置另一搜索服务的 key。提供商支持的模型、地域、额度可能改变，界面允许编辑模型和完整 API 地址。
+| 服务与接口说明 | 模型 ID | 地址与联网方式 |
+| --- | --- | --- |
+| [Qwen](https://help.aliyun.com/zh/model-studio/web-search) | `qwen3.8-flash`、`qwen3.7-plus`、`qwen4-max` | DashScope 多模态接口，开启 `enable_search` 和 `enable_source`，从流式事件提取来源。支持粘贴[百炼业务空间域名](https://help.aliyun.com/zh/model-studio/regions)的 HTTPS 根地址。 |
+| [OpenAI](https://developers.openai.com/api/docs/guides/tools-web-search) | `gpt-6-luna`、`gpt-6.2-sol`、`gpt-6.3-astra` | Responses 完整地址；`web_search` 返回来源和引用。 |
+| [Gemini](https://ai.google.dev/gemini-api/docs/generate-content/google-search) | `gemini-helium`、`gemini-4-neon`、`gemini-4-carbon` | 填写版本根地址，工作室自动拼接模型与 `:generateContent`，保留 Google 搜索的 groundingMetadata。 |
+| [DeepSeek](https://api-docs.deepseek.com/guides/responses_api/) | `deepseek-flash`、`deepseek-v4-pro` | Responses 完整地址；[Flash](https://api-docs.deepseek.com/guides/web_tools/) 使用 `deepseek_web_search`，V4 Pro 使用 `web_search`。 |
+| [Grok](https://docs.grok.com/developers/tools/web-search) | `grok-4.7` | Responses 完整地址；开启 `web_search`，提取来源列表和引用。 |
+
+DeepSeek 可直接检索，也可选择另一家已配置的服务联网、由 DeepSeek 整理正文。双服务模式会把检索正文发给 DeepSeek，需要分别配置两家的密钥。已有的 Chat Completions 地址可用于 Flash 直接检索和双服务整理，V4 Pro 直接检索请使用 Responses 地址。
+
+升级时只有旧版默认模型与地址同时匹配才加载新版推荐值。自定义模型与地址原样保留；切换到其他主机后请重新填写密钥。模型可用性、联网权限和费用取决于账号和地域。
 
 没有提供商来源元数据的回复会被拒绝作为检索母本。来源存在不代表全文正确、完整或版本一致；审核人员仍需核对歌手、翻唱/现场版本、重复段落和字幕时间。服务返回的缺失说明或拒绝说明会显示在正文中，不自动变成字幕。采用母本的一行时只替换当前行文字与注音，保留原时间并撤销审核。
 

@@ -214,8 +214,11 @@ def logout(provider: str | None = None, ctx: AppContext = Depends(get_ctx)):
 
 
 @router.get("/api/lyrics/config")
-def get_lyrics_config():
-    return lyrics_api.redacted_config()
+def get_lyrics_config(include_presets: bool = False):
+    config = lyrics_api.redacted_config()
+    if include_presets:
+        config["presets"] = lyrics_api.PROVIDERS
+    return config
 
 
 @router.put("/api/lyrics/config")

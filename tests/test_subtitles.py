@@ -181,32 +181,52 @@ def test_project_config_migration(tmp_path, monkeypatch):
     previous_bytes = previous.read_bytes()
     assert load_config() == config
     assert load_config(tmp_path / "missing.dat") == default_config()
-    config["providers"]["Qwen"]["model"] = "qwen3.8-flash"
+    config["providers"]["Qwen"]["model"] = "custom-qwen"
     save_config(config)
     assert load_config() == config
     assert b"test-secret" not in local.read_bytes()
     assert previous.read_bytes() == previous_bytes
     monkeypatch.setattr(api, "PACKAGED", True)
     monkeypatch.setattr(api, "CONFIG_PATH", previous)
-    assert load_config()["providers"]["Qwen"]["model"] == "qwen-plus"
+    assert load_config()["providers"]["Qwen"]["model"] == "qwen3.8-flash"
 
 
-@pytest.mark.parametrize("provider", ["Qwen", "OpenAI", "Gemini", "DeepSeek"])
-def test_grounded_provider_contracts(monkeypatch, provider):
+@pytest.mark.parametrize("provider,search", [
+    ("Qwen", "Qwen"), ("OpenAI", "OpenAI"), ("Grok", "Grok"), ("Gemini", "Gemini"),
+    ("DeepSeek", "DeepSeek"), ("DeepSeek", "Qwen"),
+])
+def test_grounded_provider_contracts(monkeypatch, provider, search):
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.lrclib_reference", lambda *a, **kw: None)
     config = default_config()
-    config["provider"] = provider
+    config.update(provider=provider, search_provider=search)
     for settings in config["providers"].values():
         settings["api-token"] = "fake-key"
     calls = []
     source = {"title": "Publisher", "url": "https://example.org/song"}
 
-    def fake_post(endpoint, token, payload, gemini=False):
+    def fake_post(endpoint, token, payload, gemini=False, qwen_stream=False):
         calls.append(payload)
         assert token == "fake-key"
-        if "api.deepseek.com" in endpoint:
-            return {"choices": [{"message": {"content": "整理后的测试歌词"}}]}
-        if provider == "OpenAI":
+        if endpoint == "https://api.deepseek.com/responses":
+            assert payload["model"] == "deepseek-flash"
+            if search == "DeepSeek":
+                assert payload["tools"] == [{"type": "deepseek_web_search"}]
+                assert payload["reasoning"] == {"effort": "none"}
+                return {"output": [
+                    {"type": "web_search_call", "action": {"sources": [source]}},
+                    {"type": "message", "content": [{"type": "output_text", "text": "测试歌词"}]},
+                ]}
+            assert "tools" not in payload and payload["input"][1]["content"] == "测试歌词"
+            return {"output": [{"type": "message", "content": [{"type": "output_text", "text": "整理后的测试歌词"}]}]}
+        if provider in ("OpenAI", "Grok"):
             assert payload["tools"] == [{"type": "web_search"}] and payload["store"] is False
+            if provider == "Grok":
+                assert endpoint == "https://api.grok.com/v1/responses" and payload["model"] == "grok-4.7"
+                assert payload["include"] == ["no_inline_citations"]
+                return {"output": [{"type": "message", "content": [{"type": "output_text", "text": "测试歌词",
+                        "annotations": [{"type": "url_citation", **source}]}]}]}
+            assert endpoint == "https://api.openai.com/v1/responses" and payload["model"] == "gpt-6-luna"
+            assert payload["include"] == ["web_search_call.action.sources"]
             return {
                 "output": [
                     {"type": "web_search_call", "action": {"sources": [source]}},
@@ -214,6 +234,7 @@ def test_grounded_provider_contracts(monkeypatch, provider):
                 ]
             }
         if provider == "Gemini":
+            assert endpoint == "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent"
             assert gemini and payload["tools"] == [{"google_search": {}}]
             return {
                 "candidates": [
@@ -223,6 +244,8 @@ def test_grounded_provider_contracts(monkeypatch, provider):
                     }
                 ]
             }
+        assert endpoint == "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+        assert qwen_stream and payload["model"] == "qwen3.8-flash"
         assert payload["parameters"]["enable_search"] is True
         return {"output": {"choices": [{"message": {"content": "测试歌词"}}], "search_info": {"search_results": [source]}}}
 
@@ -231,10 +254,43 @@ def test_grounded_provider_contracts(monkeypatch, provider):
     assert result["sources"] == [source]
     assert result["reviewed"] is False
     assert "fake-key" not in json.dumps(result)
-    assert len(calls) == (2 if provider == "DeepSeek" else 1)
+    assert result["provider"] == search
+    assert len(calls) == (2 if search != provider else 1)
+
+
+@pytest.mark.parametrize("model", ["deepseek-v4-pro", "deepseek-flash"])
+def test_deepseek_pro_and_custom_chat_search(monkeypatch, model):
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.lrclib_reference", lambda *a, **kw: None)
+    config = default_config()
+    config.update(provider="DeepSeek", search_provider="DeepSeek")
+    ds = config["providers"]["DeepSeek"]
+    ds.update({"api-token": "synthetic", "model": model})
+    if model == "deepseek-flash":
+        ds["endpoint"] = "https://example.org/chat/completions"
+    source = {"title": "Publisher", "url": "https://example.org/song"}
+
+    def fake_post(endpoint, token, payload):
+        assert endpoint == ds["endpoint"] and payload["model"] == model
+        if model == "deepseek-v4-pro":
+            assert payload["tools"] == [{"type": "web_search"}] and "include" not in payload
+            return {"output": [
+                {"type": "web_search_call", "action": {"sources": [source]}},
+                {"type": "message", "content": [{"type": "output_text", "text": "测试歌词"}]},
+            ]}
+        assert payload["tools"] == [{"type": "deepseek_web_search"}]
+        assert payload["thinking"] == {"type": "disabled"}
+        return {"choices": [{"message": {
+            "content": "测试歌词",
+            "server_tool_calls": [{"calls": [{"type": "deepseek_web_search", "status": "completed", "sources": [source]}]}],
+            "annotations": [{"type": "url_citation", "url_citation": source}],
+        }}]}
+
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.post", fake_post)
+    assert search_reference(config, "demo", "")["sources"] == [source]
 
 
 def test_unsourced_results_are_rejected(monkeypatch):
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.lrclib_reference", lambda *a, **kw: None)
     monkeypatch.setattr(
         "biliktv.lyrics.lyrics_api.post",
         lambda *a, **kw: {"output": {"choices": [{"message": {"content": "memorized"}}]}},
@@ -246,6 +302,7 @@ def test_unsourced_results_are_rejected(monkeypatch):
 
 
 def test_qwen_multimodal_search(monkeypatch):
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.lrclib_reference", lambda *a, **kw: None)
     source = {"url": "https://example.org/song", "title": "Publisher"}
 
     def event(text, finish="null", with_source=False):

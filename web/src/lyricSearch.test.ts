@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { lyricCandidates, normalizeLyricSongTitle, referenceLyrics, selectSearchProvider, visibleLyricLength, wrapLyrics } from "./lyricSearch";
+import { lyricCandidates, normalizeLyricSongTitle, referenceLyrics, needsSearchPartner, visibleLyricLength, wrapLyrics } from "./lyricSearch";
 
 describe("lyric search provider contract", () => {
   it("searches the song rather than leading video labels", () => {
@@ -7,11 +7,11 @@ describe("lyric search provider contract", () => {
     expect(normalizeLyricSongTitle(" [Live]【演唱会】 春风 ")).toBe("春风");
     expect(normalizeLyricSongTitle("【唯一的歌名】")).toBe("【唯一的歌名】");
   });
-  it("keeps a usable search partner when switching to the DeepSeek organizer", () => {
-    expect(selectSearchProvider("DeepSeek", "OpenAI")).toBe("OpenAI");
-    expect(selectSearchProvider("DeepSeek", "Gemini")).toBe("Gemini");
-    expect(selectSearchProvider("DeepSeek", "DeepSeek")).toBe("Qwen");
-    expect(selectSearchProvider("Gemini", "Qwen")).toBe("Gemini");
+  it("supports native search for both DeepSeek presets on Responses", () => {
+    expect(needsSearchPartner("deepseek-flash", "https://api.deepseek.com/responses")).toBe(false);
+    expect(needsSearchPartner("deepseek-v4-pro", "https://api.deepseek.com/responses/")).toBe(false);
+    expect(needsSearchPartner("deepseek-v4-pro", "https://example.org/chat/completions")).toBe(true);
+    expect(needsSearchPartner("deepseek-flash", "https://example.org/chat/completions")).toBe(false);
   });
   it("makes only a retrieved lyric result available for application", () => {
     const result = { text: "Search found a page but no lyrics", sources: [] };

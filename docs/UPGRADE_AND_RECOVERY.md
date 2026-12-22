@@ -13,7 +13,7 @@ Windows 安装版按当前用户安装到 `%LOCALAPPDATA%\Programs\tiny-ktv`。�
 升级前请先停止工作室服务。若浏览器白屏无法停服，可重启电脑，在打开工作室之前运行新版安装器。使用自解压版的用户请在新版本中确认曲库正常后再清理旧目录。在下载目录打开 PowerShell 查看安装器摘要：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\tiny-ktv-Studio-1.1.2-win-x64-setup.exe | Select-Object -ExpandProperty Hash
+Get-FileHash -Algorithm SHA256 -LiteralPath .\tiny-ktv-Studio-1.1.3-win-x64-setup.exe | Select-Object -ExpandProperty Hash
 ```
 
 使用 1.0 等旧版 Windows 分卷包时，将同一次发布的全部分卷（`.zip.001`、`.zip.002` 等）及 `Extract-tiny-ktv.cmd`、`Extract-tiny-ktv.ps1` 放入同一空目录，双击 `Extract-tiny-ktv.cmd` 校验并解压。

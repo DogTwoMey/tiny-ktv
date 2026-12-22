@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Alert,
+  Autocomplete,
   Button,
   Checkbox,
   Chip,
@@ -29,7 +30,7 @@ import {
   VpnKeyOutlined,
 } from "@mui/icons-material";
 import { api, del, post, put, saveBlob } from "../../api";
-import { searchProviders, selectSearchProvider } from "../../lyricSearch";
+import { needsSearchPartner } from "../../lyricSearch";
 import {
   LANGUAGE_OPTIONS,
   type LanguageCode,
@@ -53,6 +54,7 @@ interface LyricsConfig {
   provider: string;
   search_provider: string;
   providers: Record<string, ProviderConfig>;
+  presets: Record<string, { models: string[]; endpoint: string; protocol: string }>;
 }
 
 interface ProviderAccountState {
@@ -401,34 +403,34 @@ function ProviderAuthSection({
 
 export function LyricsSettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
   const [lyrics, setLyrics] = useState<LyricsConfig>();
+  const [edits, setEdits] = useState<Record<string, ProviderConfig>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    api<LyricsConfig>("/lyrics/config").then(setLyrics).catch((cause) => setError((cause as Error).message));
+    api<LyricsConfig>("/lyrics/config?include_presets=true").then(setLyrics).catch((cause) => setError((cause as Error).message));
   }, []);
 
-  const selectedProvider = lyrics?.providers[lyrics.provider] || {};
-  const providerField = (key: keyof ProviderConfig, value: string | boolean) => {
+  const providers = { ...lyrics?.providers, ...edits };
+  const selectedProvider = lyrics ? providers[lyrics.provider] : {};
+  const preset = lyrics?.presets[lyrics.provider];
+  const needsPartner = lyrics?.provider === "DeepSeek" && needsSearchPartner(selectedProvider.model, selectedProvider.endpoint);
+  const invalidSearch = needsPartner && lyrics.search_provider === "DeepSeek";
+  const updateProvider = (patch: ProviderConfig) => {
     if (!lyrics) return;
-    setLyrics({
-      ...lyrics,
-      providers: {
-        ...lyrics.providers,
-        [lyrics.provider]: { ...selectedProvider, [key]: value },
-      },
-    });
+    setEdits({ ...edits, [lyrics.provider]: { ...selectedProvider, ...patch } });
   };
 
-  const removals = Object.keys(lyrics?.providers || {}).filter(name => lyrics?.providers[name].clear_token);
+  const removals = Object.keys(edits).filter(name => edits[name].clear_token);
   const save = async () => {
     if (!lyrics || busy) return;
     setBusy(true);
     setError("");
     try {
       await put("/lyrics/config", {
-        ...lyrics,
-        search_provider: selectSearchProvider(lyrics.provider, lyrics.search_provider),
+        provider: lyrics.provider,
+        search_provider: lyrics.search_provider,
+        providers: edits,
       });
       onSaved();
     } catch (cause) {
@@ -443,8 +445,8 @@ export function LyricsSettingsDialog({ onClose, onSaved }: { onClose: () => void
       <DialogContent dividers>
         {error && <Alert severity="error">{error}</Alert>}
         {!lyrics && !error && <CircularProgress size={22} />}
-        {lyrics && (
-          <fieldset disabled={busy} className="settings-panel" style={{ padding: 0 }}>
+        {lyrics && preset && (
+          <fieldset disabled={busy} className="settings-panel" style={{ padding: 0, minWidth: 0 }}>
             <Typography variant="body2" color="text.secondary">
               先查公开词库，未找到时再使用所选服务。切换服务可分别管理配置。
             </Typography>
@@ -458,28 +460,41 @@ export function LyricsSettingsDialog({ onClose, onSaved }: { onClose: () => void
                   setLyrics({
                     ...lyrics,
                     provider: event.target.value,
-                    search_provider: selectSearchProvider(event.target.value, lyrics.search_provider),
+                    search_provider: event.target.value,
                   })
                 }
               >
-                {Object.keys(lyrics.providers).map((name) => (
+                {Object.keys(providers).map((name) => (
                   <MenuItem key={name} value={name}>
-                    {name}{lyrics.providers[name]?.clear_token ? " · 待移除" : lyrics.providers[name]?.configured ? " · 已配置" : ""}
+                    {name}{providers[name]?.clear_token ? " · 待移除" : providers[name]?.configured ? " · 已配置" : ""}
                   </MenuItem>
                 ))}
               </TextField>
-              <TextField
+              <Autocomplete
+                key={lyrics.provider}
+                freeSolo
+                openOnFocus
+                selectOnFocus
+                forcePopupIcon
+                openText="展开推荐模型"
+                closeText="收起推荐模型"
+                clearText="清空模型"
                 size="small"
-                label="模型名称"
-                value={selectedProvider.model || ""}
-                onChange={(event) => providerField("model", event.target.value)}
+                disabled={busy}
+                options={preset.models}
+                filterOptions={(models) => models}
+                value={selectedProvider.model || null}
+                inputValue={selectedProvider.model || ""}
+                onInputChange={(_, model) => updateProvider({ model })}
+                renderInput={(params) => <TextField {...params} label="模型名称" helperText="选择推荐模型，或直接输入自定义模型 ID" />}
               />
               <TextField
                 size="small"
+                sx={{ gridColumn: "1 / -1" }}
                 label="服务地址（HTTPS）"
-                helperText="更换主机后需重新填写密钥"
+                helperText={preset.protocol + "。更换主机后需重新填写密钥。"}
                 value={selectedProvider.endpoint || ""}
-                onChange={(event) => providerField("endpoint", event.target.value)}
+                onChange={(event) => updateProvider({ endpoint: event.target.value })}
               />
               <TextField
                 size="small"
@@ -488,8 +503,18 @@ export function LyricsSettingsDialog({ onClose, onSaved }: { onClose: () => void
                 label={selectedProvider.configured ? "新密钥（留空保留原值）" : "API Key"}
                 disabled={!!selectedProvider.clear_token || busy}
                 value={selectedProvider["api-token"] || ""}
-                onChange={(event) => providerField("api-token", event.target.value)}
+                onChange={(event) => updateProvider({ "api-token": event.target.value })}
               />
+              <Button
+                disabled={busy || (selectedProvider.model === preset.models[0] && selectedProvider.endpoint === preset.endpoint)}
+                onClick={() => updateProvider({
+                  model: preset.models[0],
+                  endpoint: preset.endpoint,
+                  "api-token": selectedProvider.endpoint === preset.endpoint ? selectedProvider["api-token"] : "",
+                })}
+              >
+                恢复推荐模型和地址
+              </Button>
             </div>
 
             {selectedProvider.configured && (
@@ -497,7 +522,7 @@ export function LyricsSettingsDialog({ onClose, onSaved }: { onClose: () => void
                 control={<Checkbox
                   checked={!!selectedProvider.clear_token}
                   disabled={busy || !!selectedProvider["api-token"]}
-                  onChange={(_, checked) => providerField("clear_token", checked)}
+                  onChange={(_, checked) => updateProvider({ clear_token: checked })}
                 />}
                 label={`保存时移除 ${lyrics.provider} 的已存密钥`}
               />
@@ -507,15 +532,17 @@ export function LyricsSettingsDialog({ onClose, onSaved }: { onClose: () => void
               <TextField
                 select
                 size="small"
-                label="DeepSeek 联网检索搭档"
-                value={selectSearchProvider("DeepSeek", lyrics.search_provider)}
+                label="联网检索服务"
+                value={lyrics.search_provider}
+                error={invalidSearch}
                 onChange={(event) => setLyrics({ ...lyrics, search_provider: event.target.value })}
-                helperText="DeepSeek 负责规整歌词格式，需配合具备联网搜索能力的服务商使用"
-                sx={{ mt: 2, minWidth: 240 }}
+                helperText={needsPartner ? "V4 Pro 直接联网请使用 Responses 地址，或选择其他检索服务。" : "选择其他服务时，由 DeepSeek 整理歌词，两个服务都需要密钥。"}
+                fullWidth
+                sx={{ mt: 2 }}
               >
-                {searchProviders.map((name) => (
-                  <MenuItem key={name} value={name}>
-                    {name}{lyrics.providers[name]?.clear_token ? " · 待移除" : lyrics.providers[name]?.configured ? " · 已配置" : ""}
+                {Object.keys(providers).map((name) => (
+                  <MenuItem key={name} value={name} disabled={needsPartner && name === "DeepSeek"}>
+                    {name === "DeepSeek" ? "DeepSeek · 直接联网" : name}{providers[name]?.clear_token ? " · 待移除" : providers[name]?.configured ? " · 已配置" : ""}
                   </MenuItem>
                 ))}
               </TextField>
@@ -526,7 +553,7 @@ export function LyricsSettingsDialog({ onClose, onSaved }: { onClose: () => void
       </DialogContent>
       <DialogActions>
         <Button disabled={busy} onClick={onClose}>取消</Button>
-        <Button variant="contained" color={removals.length ? "error" : "primary"} disabled={!lyrics || busy} onClick={save}>
+        <Button variant="contained" color={removals.length ? "error" : "primary"} disabled={!lyrics || busy || invalidSearch || !selectedProvider.model?.trim() || !selectedProvider.endpoint?.trim()} onClick={save}>
           {busy ? "正在保存…" : removals.length ? "保存并移除密钥" : "保存搜词配置"}
         </Button>
       </DialogActions>

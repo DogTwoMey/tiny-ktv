@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 HarmonyModelName = Literal["spectral", "chordmini-btc", "chordmini-chordnet", "chordformer", "crema", "structured"]
-LyricProviderName = Literal["Qwen", "OpenAI", "Gemini", "DeepSeek"]
+LyricProviderName = Literal["Qwen", "OpenAI", "Gemini", "DeepSeek", "Grok"]
 
 
 class StrictInput(BaseModel):
@@ -141,15 +141,15 @@ class ProviderPatchInput(BaseModel):
     def no_control_chars(cls, value: str) -> str:
         if any(ord(ch) < 32 for ch in value):
             raise ValueError("歌词服务配置格式无效")
-        return value
+        return value.strip()
 
     @field_validator("endpoint")
     @classmethod
     def https_endpoint(cls, value: str) -> str:
         if value:
             parts = urlsplit(value)
-            if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
-                raise ValueError("歌词服务地址需要使用 HTTPS")
+            if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+                raise ValueError("歌词服务地址须为不含凭据、查询参数和片段的 HTTPS 地址")
         return value
 
 

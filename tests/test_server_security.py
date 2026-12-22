@@ -43,6 +43,31 @@ def test_saved_key_is_redacted_and_cleared_when_endpoint_origin_changes(client, 
     assert 'synthetic-private-token' not in response.text
 
 
+def test_lyrics_presets_and_workspace_endpoint(client, monkeypatch):
+    saved = lyrics_api.default_config()
+    monkeypatch.setattr(lyrics_api, 'load_config', lambda: copy.deepcopy(saved))
+    monkeypatch.setattr(lyrics_api, 'save_config', lambda value: saved.update(copy.deepcopy(value)))
+    config = client.get('/api/lyrics/config?include_presets=true').json()
+    presets = config.pop('presets')
+    assert set(presets) == set(config["providers"])
+    for name, settings in config["providers"].items():
+        assert settings["model"] == presets[name]["models"][0]
+        assert settings["endpoint"] == presets[name]["endpoint"]
+    host = "https://llm-example.cn-beijing.maas.aliyuncs.com"
+    config["providers"]["Qwen"]["endpoint"] = host + "/api/v1/"
+    config.update(provider="DeepSeek", search_provider="DeepSeek")
+    config["providers"]["DeepSeek"]["api-token"] = "synthetic"
+    response = client.put('/api/lyrics/config', json=config)
+    assert response.status_code == 200 and 'synthetic' not in response.text
+    assert response.json()["providers"]["Qwen"]["endpoint"] == host + lyrics_api.QWEN_PATH
+    assert lyrics_api.is_configured(saved)
+    config["providers"]["DeepSeek"]["model"] = "deepseek-v4-pro"
+    assert client.put('/api/lyrics/config', json=config).status_code == 200
+    config["providers"]["DeepSeek"]["endpoint"] = "https://example.org/chat/completions"
+    assert client.put('/api/lyrics/config', json=config).status_code == 400
+    assert saved["providers"]["DeepSeek"]["endpoint"] == "https://api.deepseek.com/responses"
+
+
 def test_upload_registration_failure_removes_complete_and_partial_files(client, monkeypatch):
     studio = client.app.state.studio
 

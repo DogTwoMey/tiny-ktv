@@ -1,3 +1,4 @@
+import json
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,6 +74,36 @@ def test_lyrics_config_uses_native_store_on_non_windows(tmp_path, monkeypatch):
     assert lyrics_api.load_config(path) == config
     assert not path.exists()
     assert lyrics_api.load_config(tmp_path / 'other.dat') == lyrics_api.default_config()
+
+
+def test_lyrics_upgrades_only_original_presets_before_first_save(tmp_path, monkeypatch):
+    backend = MemoryKeyring()
+    monkeypatch.setattr(credentials, '_backend', lambda: backend)
+    monkeypatch.setattr(lyrics_api, '_WINDOWS', False)
+    path = tmp_path / 'lyrics-api.dat'
+    config = lyrics_api.default_config()
+    config.update(provider="DeepSeek", search_provider="Gemini")
+    settings = config["providers"]
+    del settings["Grok"]
+    for name, (model, endpoint) in lyrics_api.LEGACY_DEFAULTS.items():
+        settings[name].update({"model": model, "endpoint": endpoint, "api-token": name})
+    original = json.dumps(config)
+    credentials.secret('set', 'lyrics-api', path, original)
+    upgraded = lyrics_api.load_config(path)
+    assert credentials.secret('get', 'lyrics-api', path) == original
+    assert (upgraded["provider"], upgraded["search_provider"]) == ("DeepSeek", "Gemini")
+    for name, expected in lyrics_api.default_config()["providers"].items():
+        assert upgraded["providers"][name] == {**expected, "api-token": "" if name == "Grok" else name}
+
+    settings["OpenAI"]["endpoint"] = "https://example.org/v1/responses"
+    settings["Qwen"]["model"] = "custom"
+    credentials.secret('set', 'lyrics-api', path, json.dumps(config))
+    upgraded = lyrics_api.load_config(path)
+    for name in ("OpenAI", "Qwen"):
+        assert upgraded["providers"][name] == settings[name]
+    upgraded["providers"]["Gemini"] = settings["Gemini"]
+    lyrics_api.save_config(upgraded, path)
+    assert lyrics_api.load_config(path) == upgraded
 
 
 def test_helper_uses_private_pipes_and_sanitizes_errors(tmp_path, monkeypatch):

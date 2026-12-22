@@ -1,5 +1,3 @@
-export const searchProviders = ["Qwen", "OpenAI", "Gemini"] as const;
-
 // Drop leading video labels before searching for the song itself.
 export function normalizeLyricSongTitle(title: string): string {
   const trimmed = title.trim();
@@ -45,13 +43,8 @@ export function lyricCandidates(result: LyricSearchResult): LyricCandidate[] {
     : [];
 }
 
-// DeepSeek organizes a result from a separately configured search provider.
-export function selectSearchProvider(
-  provider: string,
-  current: string,
-): string {
-  if (provider !== "DeepSeek") return provider;
-  return searchProviders.some((name) => name === current) ? current : "Qwen";
+export function needsSearchPartner(model?: string, endpoint?: string): boolean {
+  return model?.trim() === "deepseek-v4-pro" && !endpoint?.trim().match(/\/responses\/*$/);
 }
 
 // Missing-result explanations must never become an editable lyric candidate.
