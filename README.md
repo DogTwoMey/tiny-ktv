@@ -20,15 +20,15 @@ tiny-ktv 是一款本地优先的卡拉 OK 制作与欢唱工具。上传本地�
 
 从 GitHub Releases 选择对应平台的运行包：
 
-- **Windows**：下载 `tiny-ktv-Studio-<版本>-win-x64-runtime-worker.exe` 即可。建议先对照同版本的 `SHA256SUMS.txt` 核对 SHA-256，再双击自解压包，选择新目录解压。
+- **Windows x64**：选择 `tiny-ktv-Studio-<版本>-win-x64-setup.exe`，核对同一发布的 `SHA256SUMS.txt` 后安装。安装器会下载并校验必需的 CUDA 运行库；离线安装时把同一版本的 `tiny-ktv-runtime-cuda-win-x64-*.7z` 放在安装器旁。旧版自解压包仍可解压到新目录使用。
 - **macOS**：下载并解压 `tiny-ktv-Studio-<版本>-osx-arm64-runtime-worker.zip`。
 
-解压完成后，进入程序目录，按使用方式启动工作室：
+安装完成后可从 Windows 开始菜单打开工作室。也可在程序目录按使用方式启动：
 
 - **本机单人使用**：双击 `start.cmd`（macOS 运行 `sh start.sh`），默认仅监听 `127.0.0.1:8930`，离线可用。
 - **开启手机扫码点歌 / 局域网多设备**：运行 `start.cmd --lan`（macOS 运行 `sh start.sh --lan`），服务会自动探测本机局域网 IP 并生成点歌二维码。
 
-AI 模型权重（伴奏分离、男女声拆分、Whisper 识别）在「设置 → 本地模型」中按需一键下载。
+需要模型时，工作室会先列出缺少的权重。点击「下载并继续」即可在校验后继续原操作，也可以在「设置 → 本地模型」提前下载。
 
 ### 方式二：从源码安装与运行
 

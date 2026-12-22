@@ -25,11 +25,13 @@ jobs:
       - name: Verify single version across manifests
         run: |
           python -c "
-          import json, pathlib, re, tomllib
-          py_ver = tomllib.loads(pathlib.Path('pyproject.toml').read_text('utf-8'))['project']['version']
+          import json, pathlib, re
+          from scripts.build_studio import project_version
+          py_ver = project_version()
           mod_ver = re.search(r'__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('biliktv/_version.py').read_text('utf-8')).group(1)
           web_ver = json.loads(pathlib.Path('web/package.json').read_text('utf-8'))['version']
-          assert py_ver == mod_ver == web_ver, f'Version mismatch: pyproject={py_ver}, _version={mod_ver}, web={web_ver}'
+          lock = json.loads(pathlib.Path('web/package-lock.json').read_text('utf-8'))
+          assert py_ver == mod_ver == web_ver == lock['version'] == lock['packages']['']['version'], 'Project versions must match'
           print(f'Verified unified version: {py_ver}')
           "
       - uses: actions/setup-node@v4

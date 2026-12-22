@@ -1,5 +1,6 @@
 """Exercise startup, hidden workers, authenticated reuse and shutdown."""
 import json
+import hmac
 import http.client
 import os
 from pathlib import Path
@@ -222,7 +223,7 @@ def test_proof_route_is_loopback_only_and_does_not_reveal_token(tmp_path):
     app = server.create_app(tmp_path, token=token)
     with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 51000)) as client:
         response = client.get('/worker-proof', params={'challenge': challenge})
-        expected = server.hmac.digest(token.encode(), ('BiliKTV-worker:' + challenge).encode(), 'sha256').hex()
+        expected = hmac.digest(token.encode(), ('BiliKTV-worker:' + challenge).encode(), 'sha256').hex()
         assert response.status_code == 200
         assert response.json() == {'proof': expected}
         assert token not in response.text
@@ -244,7 +245,7 @@ def test_loopback_probe_verifies_hmac_without_sending_token(monkeypatch, matchin
         def read(self, length):
             challenge = requested[0].partition('challenge=')[2]
             key = token if matching else 'wrong-token'
-            proof = server.hmac.digest(key.encode(), ('BiliKTV-worker:' + challenge).encode(), 'sha256').hex()
+            proof = hmac.digest(key.encode(), ('BiliKTV-worker:' + challenge).encode(), 'sha256').hex()
             return json.dumps({'proof': proof}).encode()
         def close(self): pass
     class Connection:
@@ -257,7 +258,7 @@ def test_loopback_probe_verifies_hmac_without_sending_token(monkeypatch, matchin
             requested.append(path)
         def getresponse(self): return Response()
         def close(self): pass
-    monkeypatch.setattr(server.http.client, 'HTTPConnection', Connection)
+    monkeypatch.setattr(http.client, 'HTTPConnection', Connection)
     assert server._running_worker(9134, token) is matching
 
 
@@ -277,3 +278,18 @@ def test_shutdown_requires_token_and_explicit_server_callback(tmp_path):
         assert response.status_code == 202
         assert response.json() == {'status': 'shutting_down'}
         assert calls == [True]
+
+
+def test_browser_waits_for_authenticated_readiness_and_honors_shutdown(monkeypatch):
+    import threading
+
+    probes = iter([False, False, True])
+    opened = []
+    monkeypatch.setattr(server, "_running_worker", lambda *_: next(probes))
+    monkeypatch.setattr(server.webbrowser, "open", opened.append)
+    server._open_when_ready(8930, "synthetic", threading.Event())
+    assert opened == ["http://127.0.0.1:8930/#token=synthetic"]
+    cancelled = threading.Event()
+    cancelled.set()
+    server._open_when_ready(8930, "synthetic", cancelled)
+    assert len(opened) == 1

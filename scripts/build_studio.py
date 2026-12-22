@@ -62,6 +62,15 @@ CORE_PYTHONS = {
 
 
 # #region Helpers
+def project_version(root: Path = ROOT) -> str:
+    version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    number = r"(?:0|[1-9][0-9]*)"
+    identifier = rf"(?:{number}|[0-9]*[A-Za-z-][A-Za-z0-9-]*)"
+    if not re.fullmatch(rf"{number}\.{number}\.{number}(?:-{identifier}(?:\.{identifier})*)?", version):
+        raise ValueError(f"Expected MAJOR.MINOR.PATCH with an optional prerelease: {version}")
+    return version
+
+
 def native_rid() -> str | None:
     return {
         ("Windows", "amd64"): "win-x64",
@@ -144,7 +153,7 @@ def assemble(root: Path, bridge: Path | None, destination: Path, rid: str) -> No
     copy_file(root / "scripts/build_studio.py", destination / "scripts/build_studio.py")
     copy_file(root / "scripts/archive_utils.py", destination / "scripts/archive_utils.py")
     copy_file(root / "scripts/audit_native.py", destination / "scripts/audit_native.py")
-    copy_types(root / "packaging", destination / "packaging", {".ps1"})
+    copy_types(root / "packaging", destination / "packaging", {".ps1", ".iss"})
 
     # Collect third-party npm and NuGet license notices.
     packages = json.loads((root / "web/package-lock.json").read_text(encoding="utf-8")).get("packages", {})
@@ -232,6 +241,29 @@ def assemble(root: Path, bridge: Path | None, destination: Path, rid: str) -> No
     )
 
 
+def write_windows_launcher(bundle: Path) -> None:
+    (bundle / "start.cmd").write_text(
+        '@echo off\n'
+        'setlocal DisableDelayedExpansion\n'
+        'title tiny-ktv Studio\n'
+        'cd /d "%~dp0" || goto failed\n'
+        'set "PYTHONNOUSERSITE=1"\n'
+        'set "PYTHONHOME="\n'
+        'set "PYTHONPATH="\n'
+        'set "BILIKTV_BUNDLE_ROOT=%~dp0"\n'
+        'if not exist "runtime\\python\\python.exe" goto missing\n'
+        '"runtime\\python\\python.exe" -E -s -B -X utf8 -m biliktv.launcher %*\n'
+        'if "%errorlevel%"=="0" exit /b 0\n'
+        'goto failed\n'
+        ':missing\n'
+        'echo Missing runtime\\python\\python.exe. Reinstall or extract the complete package.\n'
+        ':failed\n'
+        'if "%~1"=="" pause\n'
+        'exit /b 1\n',
+        encoding="ascii", newline="\r\n",
+    )
+
+
 def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_runtime: bool = False) -> None:
     bundle, python, site = Path(bundle), Path(python), Path(site)
     windows = rid == "win-x64"
@@ -285,20 +317,7 @@ def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_r
         (bundle / f"{name}.{extension}").unlink(missing_ok=True)
 
     if windows:
-        (bundle / "start.cmd").write_text(
-            "@echo off\r\n"
-            "setlocal\r\n"
-            'cd /d "%~dp0" || exit /b 1\r\n'
-            'set "PYTHONNOUSERSITE=1"\r\n'
-            'set "BILIKTV_BUNDLE_ROOT=%~dp0"\r\n'
-            'if exist "runtime\\python\\pythonw.exe" (\r\n'
-            '  start "" "runtime\\python\\pythonw.exe" -s -B -X utf8 -m biliktv.server %*\r\n'
-            ") else (\r\n"
-            '  "runtime\\python\\python.exe" -s -B -X utf8 -m biliktv.server %*\r\n'
-            ")\r\n",
-            encoding="utf-8",
-            newline="",
-        )
+        write_windows_launcher(bundle)
     else:
         (bundle / "start.sh").write_text(
             "#!/usr/bin/env sh\n"
@@ -321,9 +340,13 @@ def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_r
 
     manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
     profile = "runtime" if full_runtime else "core"
+    launch = (
+        "Use the Start menu shortcut or start.cmd after installing the required CUDA runtime."
+        if windows and full_runtime
+        else f"Extract the archive and run `start.{extension}` (or `start.{extension} --lan` for mobile QR jukebox)."
+    )
     (bundle / "BUNDLE.md").write_text(
-        f"# tiny-ktv Studio ({rid} · {profile} profile)\n\n"
-        f"Extract the archive and run `start.{extension}` (or `start.{extension} --lan` for mobile QR jukebox).\n"
+        f"# tiny-ktv Studio ({rid} · {profile} profile)\n\n{launch}\n"
         "Python 3.12, FFmpeg, yt-dlp, yt-dlp-ejs, Deno, and the browser Studio UI are bundled.\n"
         + ("The .NET Bilibili bridge is included.\n" if manifest["downkyi_included"] else "")
         + (
@@ -403,23 +426,59 @@ def add_mac_samplerate(bundle: Path) -> None:
 
 
 # #region Build Pipeline
-def pack_windows_runtime(bundle: Path, archive: Path) -> None:
-    tools = Path(os.environ["ProgramFiles"]) / "7-Zip"
-    if not (tools / "7z.exe").is_file() or not (tools / "7z.sfx").is_file():
-        raise FileNotFoundError("Install 7-Zip x64 in Program Files to build the Windows runtime")
-    for notice in ("License.txt", "readme.txt"):
-        copy_file(tools / notice, bundle / "licenses/7-Zip" / notice)
+def compile_windows_setup(bundle: Path, archive: Path, target: Path, version: str, *, signed: bool) -> Path:
+    compiler = os.environ.get("ISCC") or shutil.which("ISCC.exe")
+    if not compiler:
+        raise FileNotFoundError("Set ISCC to the Inno Setup 7 compiler (ISCC.exe)")
+    manifest = target.parent / "runtime.sha256"
+    paths = sorted(p for p in (bundle / "runtime").rglob("*") if p.is_file())
+    if not paths or not 0 < archive.stat().st_size < 2**31:
+        raise ValueError("Expected a complete Windows runtime archive under 2 GiB")
+    with manifest.open("w", encoding="utf-8-sig", newline="\n") as stream:
+        for path in paths:
+            stream.write(f"{file_sha256(path)}  {path.relative_to(bundle)}\n")
+    runtime_id = file_sha256(manifest)[:16]
+    runtime = archive.with_name(f"tiny-ktv-runtime-cuda-win-x64-{runtime_id}.7z")
+    archive.rename(runtime)
+    digest = file_sha256(runtime)
+    runtime.with_suffix(".7z.sha256").write_text(f"{digest}  {runtime.name}\n", encoding="ascii")
+    (target.parent / "start.cmd").write_text(
+        f'@echo off\n"%~dp0Studio-{runtime_id}\\start.cmd" %*\n', encoding="ascii", newline="\r\n"
+    )
+    sign = []
+    if signed:
+        signer = ROOT / "packaging/sign_studio.ps1"
+        sign = ["/DSigned", f'/Sstudio=pwsh.exe -NoProfile -File $q{signer}$q $f']
     subprocess.run(
         [
-            str(tools / "7z.exe"), "a", "-t7z", f"-sfx{tools / '7z.sfx'}",
-            "-mx=9", "-md=128m", "-mmt=8", "-ms=on", "-mqs=on", "-mf=BCJ",
-            str(archive), bundle.name,
+            compiler, "/Q", f"/O{target.parent}", f"/DBuildDir={target.parent}", f"/DBundle={bundle}",
+            f"/DStudioVersion={version}", f"/DVersionNumber={version.split('-')[0]}.0",
+            f"/DRuntimeId={runtime_id}", f"/DRuntimeName={runtime.name}", f"/DRuntimeHash={digest}",
+            f"/DRuntimeBytes={sum(p.stat().st_size for p in paths)}",
+            f"/DDownloadMiB={round(runtime.stat().st_size / 2**20)}",
+            *sign, str(ROOT / "packaging/studio.iss"),
         ],
-        cwd=bundle.parent,
         check=True,
     )
-    if archive.stat().st_size >= 2**31:
-        raise ValueError("Windows runtime exceeds the single-asset limit (must be under 2 GiB)")
+    if not 0 < target.stat().st_size < 2**31:
+        raise ValueError("Expected a Windows installer under 2 GiB")
+    return runtime
+
+
+def pack_windows_runtime(bundle: Path, target: Path, version: str, *, signed: bool) -> Path:
+    for notice in ("License.txt", "readme.txt"):
+        copy_file(Path(os.environ["ProgramFiles"]) / "7-Zip" / notice, bundle / "licenses/7-Zip" / notice)
+    archive = target.parent / "runtime.7z"
+    subprocess.run(
+        [
+            str(Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"), "a", "-t7z",
+            "-mx=9", "-md=128m", "-mmt=8", "-ms=off", "-mf=BCJ",
+            "-mtm=off", "-mtc=off", "-mta=off", str(archive), "runtime",
+        ],
+        cwd=bundle,
+        check=True,
+    )
+    return compile_windows_setup(bundle, archive, target, version, signed=signed)
 
 
 def build(
@@ -431,11 +490,12 @@ def build(
     clean_unsplit: bool = False,
     skip_npm_ci: bool = False,
     with_downkyi: bool = True,
+    sign_windows: bool = False,
 ) -> Path:
     root, output = Path(root).resolve(), Path(output_dir).resolve()
-    version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    if rid not in LOCKS or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
-        raise ValueError("Unsupported worker target or project version")
+    version = project_version(root)
+    if rid not in LOCKS:
+        raise ValueError("Unsupported worker target")
     if profile not in ("source", "core", "runtime"):
         raise ValueError(f"Unsupported profile: {profile}")
 
@@ -448,10 +508,14 @@ def build(
 
     name = f"tiny-ktv-Studio-{version}-{rid}-{profile}-worker"
     windows_runtime = full_runtime and rid == "win-x64"
+    if windows_runtime:
+        name = f"tiny-ktv-Studio-{version}-win-x64-setup"
     suffix = ".exe" if windows_runtime else ".zip"
     target = output / f"{name}{suffix}"
     checksum = target.with_suffix(f"{suffix}.sha256")
-    if target.exists() or checksum.exists():
+    if target.exists() or checksum.exists() or (
+        windows_runtime and any(output.glob("tiny-ktv-runtime-cuda-win-x64-*.7z*"))
+    ):
         raise FileExistsError("Bundle already exists; choose another output directory")
 
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
@@ -490,6 +554,12 @@ def build(
             )
 
         bundle = work / name
+        if windows_runtime and sign_windows and bridge_dir:
+            subprocess.run(
+                ["pwsh.exe", "-NoProfile", "-File", str(root / "packaging/sign_studio.ps1"),
+                 str(bridge_dir / "BiliKtv.Bridge.exe")],
+                check=True,
+            )
         assemble(root, bridge_dir, bundle, rid)
         manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
         manifest["source_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
@@ -599,7 +669,9 @@ def build(
 
         archive = work / target.name
         if windows_runtime:
-            pack_windows_runtime(bundle, archive)
+            runtime_asset = pack_windows_runtime(bundle, archive, version, signed=sign_windows)
+            for asset in (runtime_asset, runtime_asset.with_suffix(".7z.sha256")):
+                shutil.move(str(asset), str(output / asset.name))
         else:
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as handle:
                 for path in sorted(bundle.rglob("*")):
@@ -647,6 +719,7 @@ def main() -> None:
         default=None,
         help="Bundle profile: source (default), core, or runtime",
     )
+    parser.add_argument("--sign-windows", action="store_true", help="Sign Windows setup, uninstaller and bridge")
     parser.add_argument("--clean-unsplit", action="store_true", help="Remove unsplit >2 GiB archive after splitting")
     parser.add_argument("--skip-npm-ci", action="store_true", help="Reuse existing web/node_modules without running npm ci")
     parser.add_argument("--without-downkyi", action="store_true", help="Build bundle without Downkyi .NET bridge provider")
@@ -670,6 +743,7 @@ def main() -> None:
             clean_unsplit=args.clean_unsplit,
             skip_npm_ci=args.skip_npm_ci,
             with_downkyi=not args.without_downkyi,
+            sign_windows=args.sign_windows,
         )
     )
 

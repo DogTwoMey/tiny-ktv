@@ -398,6 +398,68 @@ def harmony_entries() -> list[dict]:
     return entries
 
 
+def requested_models(studio, check: str, target: str) -> list[dict]:
+    requirements = []
+    recipe = {}
+    if check == "retry":
+        recipe = studio.get("recipe", target)
+        operation = recipe["operation"]
+        if operation == "generate":
+            from .preferences import JobRequest
+
+            request = JobRequest.model_validate(recipe["request"])
+            if request.mode != "none" or request.lyrics_source == "transcribe":
+                roles = request.mode in ("male", "female") or (request.singer_mode != "off" and request.lyrics_source != "none")
+                requirements.append({"id": "separate", "model_id": request.separation_model or ("gender" if roles else "vocal")})
+                if request.lyrics_source == "transcribe":
+                    requirements.append({"id": "transcribe", "model_id": request.model})
+                if roles and request.singer_mode == "voices":
+                    requirements.append({"id": "singers", "model_id": "3dspeaker-timbre"})
+            return requirements
+        if operation == "separate":
+            from ..media.separate import separation_model
+
+            model = separation_model(recipe["mode"], recipe.get("model_id"))
+            requirements.append({"id": "separate", "model_id": model})
+            if model != "karaoke" and (recipe.get("split_harmony") or recipe["mode"] == "harmony"):
+                requirements.append({"id": "separate", "model_id": "karaoke"})
+            if recipe.get("split_voices"):
+                requirements.append({"id": "singers", "model_id": "3dspeaker-timbre"})
+            return requirements
+        if operation not in ("align", "singers"):
+            return []
+        target = recipe["asset_id"]
+        check = "align" if operation == "align" else recipe.get("mode", "gender")
+
+    project = studio.project(target)
+    folder = Path(studio.get("asset", target)["path"]).parent.resolve()
+    if check == "align":
+        from ..lyrics.alignment import alignment_source
+
+        generator = project.get("generator")
+        model = project.get("transcription_model") or (generator.get("model", "turbo") if isinstance(generator, dict) else "turbo")
+        requirements.append({"id": "align", "model_id": model})
+        if not recipe.get("options", {}).get("cached_only") and alignment_source(project, folder, "lead")[1] == "source":
+            requirements.append({"id": "separate", "model_id": "vocal"})
+    elif check == "references":
+        from ..media.singer_identity import load_library
+
+        if not os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT"):
+            manifest = folder / "singer-references" / "library.json"
+            if not manifest.is_file():
+                raise ValueError("请先在工程中准备已确认的身份参考库")
+            encoder = load_library(manifest, folder)["settings"]["encoder"]
+            requirements.append({"id": "singers", "model_id": "sony-singer-identity" if encoder == "sony-byol" else "3dspeaker-timbre"})
+    elif check in ("voices", "gender"):
+        from ..media.production import stem_paths
+
+        if not {"male", "female"}.issubset(stem_paths(project, folder)):
+            requirements.append({"id": "separate", "model_id": "gender"})
+        if check == "voices":
+            requirements.append({"id": "singers", "model_id": "3dspeaker-timbre"})
+    return requirements
+
+
 def operation_status(models: list[dict], dependencies: dict[str, bool], media_ready: bool) -> list[dict]:
     operations = [
         {"id": "export", "available": True, "blockers": []},
@@ -423,7 +485,7 @@ def operation_status(models: list[dict], dependencies: dict[str, bool], media_re
                 blockers.append({"code": "missing_weights", "model_id": identifier})
             elif model.get("installed") is True and model.get("verified") is False and downloadable:
                 blockers.append({"code": "unverified_weights", "model_id": identifier})
-            if model.get("runtime_ready") is False and model.get("installed") is not False:
+            if model.get("runtime_ready") is False and (not downloadable or model.get("installed") is not False):
                 blockers.append({"code": "missing_model_runtime", "model_id": identifier})
             known = model.get("installed") is not None or model.get("runtime_ready") is True
             operations.append(

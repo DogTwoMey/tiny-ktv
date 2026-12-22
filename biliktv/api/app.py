@@ -1,8 +1,6 @@
 """FastAPI application factory, security middleware, and local/LAN CLI entrypoint."""
 import argparse
 from contextlib import asynccontextmanager
-import hmac
-import http.client
 import ipaddress
 import json
 import os
@@ -24,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from ..core.config import CREATE_NO_WINDOW, DATA_ROOT, ROOT
 from ..core.events import EventBus
 from ..core.models import ModelDownloads
+from ..launcher import _running_worker
 from ..core.studio import Conflict, Studio, StudioBusy
 from ..media.sources import SourceProviderError, SourceRegistry
 from ..room.casting import CastController
@@ -263,39 +262,16 @@ def create_app(directory=None, token=None, public_url=None, static_dir=None, cas
 
 
 # region Loopback verification & CLI launch
-def _running_worker(port: int, token: str) -> bool:
-    challenge = secrets.token_urlsafe(24)
-    expected = hmac.digest(token.encode("utf-8"), ("BiliKTV-worker:" + challenge).encode("ascii"), "sha256").hex()
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.3)
-    timer, response = None, None
-    try:
-        connection.connect()
-        transport = connection.sock
-
-        def expire():
-            try:
-                transport.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-        timer = threading.Timer(0.6, expire)
-        timer.daemon = True
-        timer.start()
-        connection.request("GET", "/worker-proof?challenge=" + challenge, headers={"Connection": "close"})
-        response = connection.getresponse()
-        payload = response.read(1025)
-        if response.status != 200 or len(payload) > 1024:
-            return False
-        proof = json.loads(payload).get("proof")
-        return isinstance(proof, str) and proof.isascii() and secrets.compare_digest(proof, expected)
-    except (OSError, ValueError, AttributeError, http.client.HTTPException):
-        return False
-    finally:
-        if timer is not None:
-            timer.cancel()
-        if response is not None:
-            response.close()
-        connection.close()
+def _open_when_ready(port: int, token: str, cancelled: threading.Event) -> None:
+    for _ in range(40):
+        if cancelled.is_set():
+            return
+        if _running_worker(port, token):
+            if not cancelled.is_set():
+                webbrowser.open(f"http://127.0.0.1:{port}/#token={token}")
+            return
+        if cancelled.wait(0.25):
+            return
 
 
 def main() -> None:
@@ -380,12 +356,7 @@ def main() -> None:
             temporary.replace(launch_path)
             if not args.no_browser:
                 browser_timer = threading.Timer(
-                    1.2,
-                    lambda: (
-                        webbrowser.open(f"http://127.0.0.1:{args.port}/#token={app.state.token}")
-                        if _running_worker(args.port, app.state.token) and not browser_cancelled.is_set()
-                        else None
-                    ),
+                    0.2, lambda: _open_when_ready(args.port, app.state.token, browser_cancelled),
                 )
                 browser_timer.daemon = True
                 browser_timer.start()

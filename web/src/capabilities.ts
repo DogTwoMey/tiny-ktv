@@ -1,3 +1,4 @@
+import { api, post } from "./api";
 import type { SourceProviderInfo } from "./types";
 
 export interface OperationRequest {
@@ -24,7 +25,8 @@ export interface OperationContext {
   isCurrent?: () => boolean;
 }
 
-export type Preflight = (requests: OperationRequest[], context?: OperationContext) => Promise<boolean>;
+type ModelLookup = { check: "retry" | "align" | "gender" | "voices" | "references"; target: string };
+export type Preflight = (input: OperationRequest[] | ModelLookup, context?: OperationContext) => Promise<boolean>;
 
 export interface ModelItem {
   id: string;
@@ -51,6 +53,7 @@ export interface CapabilitiesSnapshot {
   active: string | null;
   dependencies: Record<string, boolean>;
   operations?: Operation[];
+  requested_operations?: OperationRequest[];
   sources?: SourceProviderInfo[];
 }
 
@@ -58,7 +61,8 @@ export function operationBlockers(operations: Operation[] | undefined, requests:
   return requests
     .flatMap((request) => {
       const operation = operations?.find((item) => item.id === request.id && item.model_id === request.model_id);
-      if (!operation || operation.available === null || operation.available === true) return [];
+      if (!operation) return request.model_id ? [{ code: "unavailable", model_id: request.model_id }] : [];
+      if (operation.available === null || operation.available === true) return [];
       return operation.blockers.length ? operation.blockers : [{ code: "unavailable", model_id: request.model_id }];
     })
     .filter(
@@ -79,3 +83,48 @@ export const blockerLabels: Record<string, string> = {
   missing_media_runtime: "主机的 FFmpeg 媒体组件需要修复。",
   unavailable: "此功能暂不可用，请检查运行环境。",
 };
+
+export function modelPlan(snapshot: CapabilitiesSnapshot, requests: OperationRequest[]) {
+  const blockers = operationBlockers(snapshot.operations, requests).filter((item) => item.code !== "unverified_weights");
+  const models = snapshot.models.filter((model) =>
+    model.download_available && blockers.some((item) => item.code === "missing_weights" && item.model_id === model.id),
+  );
+  const active = snapshot.models.find((model) => model.id === snapshot.active);
+  return { blockers, models, active, canDownload: models.length > 0 && models.length === blockers.length };
+}
+
+export type ModelPlan = ReturnType<typeof modelPlan>;
+
+export async function prepareModels(
+  requests: OperationRequest[],
+  approved: ModelItem[],
+  isCurrent: () => boolean,
+  update: (plan: ModelPlan) => void,
+) {
+  const remaining = new Set(approved.map((model) => model.id));
+  let waitingFor: string | undefined;
+  while (isCurrent()) {
+    const snapshot = await api<CapabilitiesSnapshot>("/capabilities");
+    if (!isCurrent()) return false;
+    const plan = modelPlan(snapshot, requests);
+    if (plan.blockers.length || plan.active) update(plan);
+    if (waitingFor && snapshot.active !== waitingFor) {
+      const model = snapshot.models.find((item) => item.id === waitingFor);
+      if (!model?.verified) {
+        throw new Error(model?.error || (model?.status === "cancelled" ? "下载已暂停，可继续下载。" : "模型校验未完成，请重试。"));
+      }
+      waitingFor = undefined;
+    }
+    if (!plan.blockers.length && !waitingFor) return true;
+    if (snapshot.active) {
+      if (remaining.delete(snapshot.active)) waitingFor = snapshot.active;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      continue;
+    }
+    if (!plan.canDownload || plan.models.some((item) => !remaining.has(item.id))) return false;
+    waitingFor = plan.models[0].id;
+    remaining.delete(waitingFor);
+    await post(`/models/${encodeURIComponent(waitingFor)}/download`);
+  }
+  return false;
+}

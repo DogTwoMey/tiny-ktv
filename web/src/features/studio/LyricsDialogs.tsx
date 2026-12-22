@@ -18,7 +18,7 @@ import {
 } from "@mui/material";
 import { FileUploadOutlined, SearchRounded } from "@mui/icons-material";
 import { api, post, put } from "../../api";
-import type { OperationRequest, Preflight } from "../../capabilities";
+import type { Preflight } from "../../capabilities";
 import { isHarmonyCue, parseLrc, reflowCues, roleLabels, singerTimelineColor, timingWarning } from "../../lyrics";
 import {
   lyricCandidates,
@@ -69,9 +69,9 @@ export function needsTimingReview(cue: Cue) {
 }
 
 export async function submitLyrics(
-  { asset, project, settings, selected, preflight, persistEdits, onReplaceServerProject, onJob, activeJob }: Pick<
+  { asset, project, selected, preflight, persistEdits, onReplaceServerProject, onJob, activeJob }: Pick<
     Props,
-    "asset" | "project" | "settings" | "selected" | "preflight" | "persistEdits" | "onReplaceServerProject" | "onJob" | "activeJob"
+    "asset" | "project" | "selected" | "preflight" | "persistEdits" | "onReplaceServerProject" | "onJob" | "activeJob"
   >,
   { reference, scope, trusted }: { reference?: LyricReference; scope?: AlignScope; trusted: boolean },
 ) {
@@ -80,8 +80,7 @@ export async function submitLyrics(
   if (reference && !text) throw new Error("请先填写歌词。");
   const lrc = text && /\[\d+:\d/.test(text) ? parseLrc(text, project.duration) : null;
   if (scope) {
-    const model = project.transcription_model || project.generator?.model || settings.model || "turbo";
-    if (!(await preflight([{ id: "align", model_id: model }], {
+    if (!(await preflight({ check: "align", target: asset.id }, {
       label: "AI 自动打轴", assetId: asset.id, revision: project.revision,
     }))) return;
   }
@@ -690,16 +689,8 @@ export default function LyricsDialogs(props: Props) {
                         setMessage("已切换为单人演唱，可用 Ctrl+Z 撤销。");
                         return;
                       }
-                      const reqs: OperationRequest[] = [];
-                      if (singerMode !== "references" && (!project.stems?.male || !project.stems?.female)) {
-                        reqs.push({ id: "separate", model_id: "gender" });
-                      }
-                      if (singerMode === "voices" || singerMode === "references") {
-                        reqs.push({ id: "singers", model_id: "3dspeaker-timbre" });
-                      }
                       if (
-                        reqs.length > 0 &&
-                        !(await preflight(reqs, {
+                        !(await preflight({ check: singerMode, target: asset.id }, {
                           label: singerMode === "gender" ? "识别男女声角色" : "区分多名演唱者音色",
                           assetId: asset.id,
                           revision: project.revision,

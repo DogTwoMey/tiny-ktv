@@ -4,14 +4,16 @@
 
 ## 选择运行包
 
-Windows x64 和 macOS 14+ Apple Silicon 用户选择对应的 `runtime-worker` 完整运行包，包含 Python、核心及 AI 运行依赖、FFmpeg、界面和桥接。模型权重在「设置 → 本地模型」按需下载。Linux x64 使用 `source-worker`，准备 uv 和 Python 3.12 后运行 `sh install.sh`。来宾手机用浏览器扫码点歌，详见[工作室手册](../STUDIO.md)。
+Windows x64 用户选择 `win-x64-setup.exe`，macOS 14+ Apple Silicon 用户选择 `runtime-worker` 完整运行包，包含 Python、核心及 AI 运行依赖、FFmpeg、界面和桥接。模型权重在「设置 → 本地模型」按需下载。Linux x64 使用 `source-worker`，准备 uv 和 Python 3.12 后运行 `sh install.sh`。来宾手机用浏览器扫码点歌，详见[工作室手册](../STUDIO.md)。
 
 下载前核对版本、目标架构、稳定 / 预览标识和对应验证记录。建议从可信渠道下载，运行前对照同版本 `SHA256SUMS.txt` 中对应文件名的 SHA-256 校验完整性。若不一致，请重新下载。
 
-Windows 10/11 x64 从 1.1 起使用单文件自解压包。在下载目录打开 PowerShell，以下列命令查看摘要（以 1.1.1 为例）：
+Windows 安装版按当前用户安装到 `%LOCALAPPDATA%\Programs\tiny-ktv`。安装器自动取得匹配的 CUDA 运行库，包含 Python、PyTorch、ONNX Runtime 和音视频依赖；无可用 GPU 时仍可使用 CPU。准备离线安装时，将同一发布的 `tiny-ktv-runtime-cuda-win-x64-*.7z` 与安装器放在一起，保留原文件名。校验失败时重新下载对应文件。请对照发布页的 SHA-256 校验安装器；若版本带有数字签名，也请核对发布者。
+
+从 1.1.1 自解压版迁移时，请先停止原服务，手动安装 1.1.0，确认原有曲库正常后再清理旧目录。在下载目录打开 PowerShell 查看安装器摘要：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\tiny-ktv-Studio-1.1.1-win-x64-runtime-worker.exe | Select-Object -ExpandProperty Hash
+Get-FileHash -Algorithm SHA256 -LiteralPath .\tiny-ktv-Studio-1.1.0-win-x64-setup.exe | Select-Object -ExpandProperty Hash
 ```
 
 使用 1.0 等旧版 Windows 分卷包时，将同一次发布的全部分卷（`.zip.001`、`.zip.002` 等）及 `Extract-tiny-ktv.cmd`、`Extract-tiny-ktv.ps1` 放入同一空目录，双击 `Extract-tiny-ktv.cmd` 校验并解压。
@@ -20,7 +22,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\tiny-ktv-Studio-1.1.1-win-x64-runt
 
 ## 首次使用
 
-1. Windows 用户使用 1.1 及以上版本时，双击 `.exe` 选择新目录解压。完成后进入程序目录双击 `start.cmd` 启动工作室。macOS 解压到新目录后运行 `sh start.sh`。
+1. Windows 从开始菜单或安装目录的 `start.cmd` 打开。就绪窗口关闭后服务仍会运行。双击启动失败时先看窗口提示，默认日志在 `%LOCALAPPDATA%\BiliKTV\.local\studio\server.log`。macOS 解压到新目录后运行 `sh start.sh`。
 2. 在“我的曲库”展开“添加歌曲”，点击“一键生成 16 秒离线示例曲”。每次创建独立副本；16 秒合成音视频和原创中文歌词采用 CC0-1.0，包含和弦和练习书签，不需账号、联网或模型。
 3. 播放、编辑歌词、逐句循环或导出工程 ZIP。再按用途从设置准备分离、识别 / 对齐或和声模型；下载需主动触发。
 4. 设置中的运行环境、存储与依赖维护、脱敏诊断分别检查能力、磁盘和错误摘要。文件 / 运行库存在只说明条件具备，代表性推理由用户另行启动。
@@ -33,9 +35,13 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\tiny-ktv-Studio-1.1.1-win-x64-runt
 - 整体迁移 Studio 数据目录后，首次启动会按原相对位置更新曲库、上传文件和练习录音的路径。旧版数据库没有目录记录时，只修复旧文件已不存在且新目录有对应文件的 `.local/studio` 路径。
 - `library`、`uploads`、`recordings`、`recovery` 应随数据备份。路径导入的外部工程和媒体仍在原位置，需另外复制整个工程目录及引用媒体。
 - `access.token` 是控制凭据；系统登录和歌词 API 密钥由系统凭据服务管理。工程 ZIP 和模型包用于跨机迁移；控制凭据与系统密钥默认不向其他设备导出，换机重新登录。
-- 打包模型默认位于程序目录 `models`；源码模型位于 `.models`。研究和声模型可使用已有 `BILIKTV_<FAMILY>_ROOT` 指向各自环境。独立 Python 环境可能不能整体搬迁，应保留模型并按对应平台重建环境，见[模型分发](MODEL_DISTRIBUTION.md)。
+- Windows 安装版下载的模型位于用户数据根目录 `.models`（默认 `%LOCALAPPDATA%\BiliKTV\.models`）；旧版内置模型可位于程序目录 `models`。源码模型位于 `.models`。研究和声模型可使用已有 `BILIKTV_<FAMILY>_ROOT` 指向各自环境。独立 Python 环境可能不能整体搬迁，应保留模型并按对应平台重建环境，见[模型分发](MODEL_DISTRIBUTION.md)。
 
 备份前结束或取消任务并停止服务，避免复制正在写入的数据库。保留至少两个带日期和版本的备份目录，记录目录清单、文件数和大小；重要媒体可附 SHA-256。每代备份用隔离数据目录恢复并打开、试听和编辑一个工程，验证媒体引用及录音 / 队列关系。备份存在不等于恢复可用。
+
+## Windows 安装版升级
+
+本机打开「设置 → 网络与维护 → 工作室更新」，检查 GitHub 正式版，查看说明或下载对应安装器。结束任务、停止服务、备份数据后运行安装器。安装器会逐文件校验已装运行库；内容一致时直接复用，缺失或损坏时需要同版离线包或联网修复。运行库不同的版本使用独立目录，会占用额外空间，卸载时一并清理。卸载保留用户数据、下载的模型和外部工程。
 
 ## 并排升级与回退
 
@@ -51,15 +57,25 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\tiny-ktv-Studio-1.1.1-win-x64-runt
 5. 新旧程序不得同时写同一数据目录。副本验收通过后停止测试服务，空闲时切换正式入口。
 6. 回退使用旧安装及升级前数据副本，验证代表性工程后再启用。新格式数据能否直接回退需单独测试；发生问题保留失败副本用于诊断。
 
-当前提供操作指引和环境 / 模型版本信息；稳定 / 预览通道检查、自动下载应用更新、引导式全量迁移和签名验证还需独立实现及验收。
-
 ## 自助检查与恢复
 
 先确认主机服务仍在运行。关闭网页不会停止后台任务；从设置查看任务，再使用停止服务入口或前台 Ctrl+C，避免终止无关 Python 进程。端口被占用时核对已有实例或选择另一端口，不强制结束占用进程。
 
 存储清理先预览，在没有活动任务时只选择列出的未引用结果；操作移入恢复区。错误清理可从同一面板恢复，原位置已有文件时先保留该文件再重试。恢复区继续占用空间；永久释放前先验证备份。
 
-诊断面板先预览脱敏内容再下载，用户自行选择发送方式。缺模型时只准备对应能力，不删除工程、登录凭据或已有权重。Windows 完整运行包可在根目录查看 `runtime-verification.json`，其中记录的是构建时的运行环境检查结果；目标机仍需实际启动和验证推理。核心便携包的检查入口以该包说明为准，不能套用其他包命令。
+诊断面板先预览脱敏内容再下载，用户自行选择发送方式。缺模型时只准备对应能力，不删除工程、登录凭据或已有权重。Windows 安装版可在安装目录的 `Studio-<运行库标识>` 中查看 `runtime-verification.json`，其中记录的是构建时的运行环境检查结果；目标机仍需实际启动和验证推理。核心便携包的检查入口以该包说明为准，不能套用其他包命令。
+
+## Windows 安装包构建
+
+在 x64 Windows 上安装 7-Zip 和 Inno Setup 7，将 `ISCC` 指向 `ISCC.exe`，用 Python 3.12 运行：
+
+```powershell
+python scripts/build_studio.py --rid win-x64 --profile runtime --output-dir dist/release
+```
+
+同一 Release 包含安装器和匹配的运行库。运行库标识取自文件清单的 SHA-256；安装器内另存压缩包的完整 SHA-256。首次安装可联网获取或使用同目录文件。升级时检查已安装文件的内容，不依据时间戳判断。
+
+标签构建默认无需签名证书。若本机具备 Windows SDK、PowerShell 7 和代码签名证书，可设置 `STUDIO_CERT_THUMBPRINT` 与 `STUDIO_SIGNER_SUBJECT`（证书的完整 Subject），在上述命令末尾加 `--sign-windows`。此模式对桥接程序、卸载器和安装器签名并验证时间戳，完成后才生成校验和。校验和用于检查文件完整性，不证明发布者身份。
 
 ## 每次发布要留下的记录
 

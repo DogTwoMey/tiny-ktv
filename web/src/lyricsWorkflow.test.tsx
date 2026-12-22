@@ -37,7 +37,7 @@ it("imports the edited version before starting whole-song timing with the same r
   const fetcher = vi.fn().mockResolvedValueOnce(Response.json(imported)).mockResolvedValueOnce(Response.json(job));
   vi.stubGlobal("fetch", fetcher);
   await submitLyrics(ctx, { reference, scope: "all", trusted: true });
-  expect(ctx.preflight).toHaveBeenCalledWith([{ id: "align", model_id: "small" }], expect.objectContaining({ assetId: asset.id }));
+  expect(ctx.preflight).toHaveBeenCalledWith({ check: "align", target: asset.id }, expect.objectContaining({ assetId: asset.id }));
   expect(ctx.preflight).toHaveBeenCalledBefore(ctx.persistEdits);
   expect(ctx.persistEdits).toHaveBeenCalledBefore(fetcher);
   expect(fetcher.mock.calls.map(([url, opts]) => [url, JSON.parse(opts.body)])).toEqual([

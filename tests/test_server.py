@@ -1,8 +1,11 @@
 """Exercise authentication, media delivery and real pipeline work through HTTP."""
+from io import BytesIO
+import json
 import time
 from urllib.parse import quote
 
 import pytest
+import requests
 from fastapi.testclient import TestClient
 
 from biliktv.core.config import Runner
@@ -28,6 +31,58 @@ def test_lan_start_is_opt_in_and_local(client):
     for enabled in (True, False):
         assert client.put("/api/network/startup", json=enabled).status_code == 200
         assert client.get("/api/network").json()["lan_on_start"] is enabled
+
+
+def test_windows_update_is_local_and_uses_the_stable_release_installer(client, monkeypatch):
+    path = "/api/maintenance/check-update"
+    monkeypatch.setattr("biliktv.api.routes_system.WINDOWS_VERSION", "1.9.0")
+    name = "tiny-ktv-Studio-1.10.0-win-x64-setup.exe"
+    base = "https://github.com/DogTwoMey/tiny-ktv/releases"
+    installer = f"{base}/download/v1.10.0/{name}"
+    asset = {"name": name, "state": "uploaded", "browser_download_url": installer}
+    release = {"draft": False, "prerelease": False, "tag_name": "v1.10.0", "assets": [asset]}
+    calls = []
+
+    def github(url, **kwargs):
+        calls.append(url)
+        assert kwargs["allow_redirects"] is False
+        assert "Authorization" not in kwargs["headers"]
+        response = requests.Response()
+        response.status_code = 200
+        response.raw = BytesIO(json.dumps(release).encode())
+        return response
+
+    monkeypatch.setattr(requests, "get", github)
+    assert client.get("/api/network").json()["windows_version"] == "1.9.0"
+    assert client.post(path, headers={"Authorization": ""}).status_code == 401
+    remote = TestClient(client.app, base_url="http://127.0.0.1", client=("192.168.1.12", 50001),
+                        headers={"Authorization": "Bearer " + TOKEN})
+    assert remote.get("/api/network").json()["windows_version"] is None
+    assert remote.post(path).status_code == 403
+    remote.close()
+    assert not calls
+    assert client.post(path).json() == {
+        "newer": True, "latest": "1.10.0", "release_url": f"{base}/tag/v1.10.0", "installer_url": installer,
+    }
+    assert calls == ["https://api.github.com/repos/DogTwoMey/tiny-ktv/releases/latest"]
+    asset["browser_download_url"] = "https://example.org/unverified.exe"
+    assert client.post(path).json()["installer_url"] is None
+    asset["browser_download_url"] = installer
+    monkeypatch.setattr("biliktv.api.routes_system.WINDOWS_VERSION", "1.10.0")
+    status = client.post(path).json()
+    assert status["newer"] is False and status["installer_url"] is None
+    release["prerelease"] = True
+    assert client.post(path).status_code == 502
+    release.update(prerelease=False, tag_name="v1.11.0/other")
+    assert client.post(path).status_code == 502
+    release["tag_name"] = "v1.1"
+    assert client.post(path).status_code == 502
+    release["tag_name"] = "v1.1.0"
+    asset["name"] = "tiny-ktv-Studio-1.1.0-win-x64-setup.exe"
+    asset["browser_download_url"] = f"{base}/download/v1.1.0/{asset['name']}"
+    monkeypatch.setattr("biliktv.api.routes_system.WINDOWS_VERSION", "1.1.1")
+    status = client.post(path).json()
+    assert status["latest"] == "1.1.0" and not status["newer"] and status["installer_url"] is None
 
 
 def test_auth_origin_host_and_settings_roundtrip(client):

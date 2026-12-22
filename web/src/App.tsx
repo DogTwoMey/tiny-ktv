@@ -29,9 +29,9 @@ import {
 } from "@mui/icons-material";
 import { api, ApiError, post, readToken, setToken, subscribeEvents } from "./api";
 import {
-  blockerLabels,
-  operationBlockers,
-  type Blocker,
+  modelPlan,
+  prepareModels,
+  type ModelPlan,
   type CapabilitiesSnapshot,
   type OperationContext,
   type OperationRequest,
@@ -40,7 +40,7 @@ import {
 import GettingStarted, { shouldStartGuide, rememberGuide } from "./features/library/GettingStarted";
 import LibraryView, { JobListPanel } from "./features/library/LibraryView";
 import PartyRoom from "./features/room/PartyRoom";
-import RuntimePanel from "./features/settings/RuntimePanel";
+import { ModelPreparationPanel } from "./features/settings/RuntimePanel";
 import { jobDestination, jobTitle, processingJobs, projectAsset } from "./jobs";
 import { newRequestId, type SingingQueue } from "./party";
 import { rememberLibraryView, restoreLibraryView } from "./preferences";
@@ -92,9 +92,8 @@ export default function App() {
   const [autoPlayEntry, setAutoPlayEntry] = useState("");
   const [preparation, setPreparation] = useState<{
     requests: OperationRequest[];
-    blockers: Blocker[];
+    plan: ModelPlan;
     context?: OperationContext;
-    snapshot?: CapabilitiesSnapshot;
   }>();
   const [preparationBusy, setPreparationBusy] = useState(false);
   const [preparationError, setPreparationError] = useState("");
@@ -257,19 +256,25 @@ export default function App() {
     setPreparationError("");
   };
 
-  useEffect(() => () => prepResolveRef.current?.(false), []);
-
-  const preflight: Preflight = async (requests, context) => {
-    if (!requests.length) return true;
-    const originRoute = routeRef.current;
-    const caps = await api<CapabilitiesSnapshot>("/capabilities");
-    if (originRoute !== routeRef.current || (context?.isCurrent && !context.isCurrent())) return false;
-    // Cached weights on disk are verified by the worker subprocess on launch without blocking UI.
-    const blockers = operationBlockers(caps.operations, requests).filter((b) => b.code !== "unverified_weights");
-    if (!blockers.length) return true;
+  useEffect(() => () => {
     prepResolveRef.current?.(false);
+    prepResolveRef.current = undefined;
+  }, []);
+
+  const preflight: Preflight = async (input, context) => {
+    if (Array.isArray(input) && !input.length) return true;
+    const originRoute = routeRef.current;
+    const query = Array.isArray(input) ? "" : "?" + new URLSearchParams(input);
+    const caps = await api<CapabilitiesSnapshot>("/capabilities" + query);
+    const requests = Array.isArray(input) ? input : caps.requested_operations;
+    if (!requests) throw new Error("无法确认所需模型，请刷新工作室后重试。");
+    if (originRoute !== routeRef.current || (context?.isCurrent && !context.isCurrent())) return false;
+    const plan = modelPlan(caps, requests);
+    if (!plan.blockers.length) return true;
+    prepResolveRef.current?.(false);
+    setPreparationBusy(false);
     setPreparationError("");
-    setPreparation({ requests, blockers, context, snapshot: caps });
+    setPreparation({ requests, plan, context });
     return new Promise<boolean>((resolve) => {
       prepResolveRef.current = resolve;
     });
@@ -277,25 +282,33 @@ export default function App() {
 
   const continuePreparation = async () => {
     if (!preparation || preparationBusy) return;
-    const pending = preparation;
+    const { requests, plan, context } = preparation;
     const resolver = prepResolveRef.current;
+    if (!resolver) return;
+    const isCurrent = () => resolver === prepResolveRef.current && (context?.isCurrent?.() ?? true);
     setPreparationBusy(true);
     setPreparationError("");
     try {
-      const caps = await api<CapabilitiesSnapshot>("/capabilities");
-      if (resolver !== prepResolveRef.current) return;
-      const blockers = operationBlockers(caps.operations, pending.requests).filter((b) => b.code !== "unverified_weights");
-      if (blockers.length) {
-        setPreparation({ ...pending, blockers, snapshot: caps });
-        return;
+      const approved = plan.canDownload ? plan.models : [];
+      const ready = await prepareModels(requests, approved, isCurrent, (progress) =>
+        setPreparation({ requests, plan: progress, context }),
+      );
+      if (!ready || !isCurrent()) return;
+      if (context?.assetId && context.revision) {
+        const current = await api<{ revision: string }>(`/assets/${context.assetId}/${context.revisionPath || "project"}`);
+        if (!isCurrent()) return;
+        if (current.revision !== context.revision) throw new Error("工程已更新，请关闭此窗口，核对工程后重新操作。");
       }
       prepResolveRef.current = undefined;
       setPreparation(undefined);
-      resolver?.(true);
+      resolver(true);
     } catch (cause) {
       if (resolver === prepResolveRef.current) setPreparationError((cause as Error).message);
     } finally {
-      setPreparationBusy(false);
+      if (resolver === prepResolveRef.current) {
+        if (!isCurrent()) cancelPreparation();
+        setPreparationBusy(false);
+      }
     }
   };
   // #endregion
@@ -683,8 +696,9 @@ export default function App() {
                       size="small"
                       onClick={async () => {
                         const targetId = failure.id;
-                        setFailure(undefined);
                         try {
+                          if (!(await preflight({ check: "retry", target: targetId }, { label: "重试任务" }))) return;
+                          setFailure(undefined);
                           handleNewJob(await post<Job>(`/jobs/${targetId}/retry`));
                         } catch (cause) {
                           setError((cause as Error).message);
@@ -782,7 +796,7 @@ export default function App() {
                       jobs={state.jobs}
                       tab={currentRoute.tab || "lyrics"}
                       initialTask={currentRoute.task}
-                      pauseAutoSave={Boolean(pendingNav)}
+                      pauseAutoSave={Boolean(pendingNav || preparation)}
                       onTabChange={(nextTab) =>
                         guardedNavigate(() =>
                           applyRoute({ page: "studio", assetId: studioAsset.id, tab: nextTab }, nextTab === currentRoute.tab),
@@ -892,38 +906,22 @@ export default function App() {
           </Suspense>
         )}
 
-        {/* AI Model Preflight Dialog */}
-        <Dialog open={Boolean(preparation)} onClose={cancelPreparation} fullWidth maxWidth="lg">
-          <DialogTitle>开始「{preparation?.context?.label || "处理"}」前需要准备本地 AI 模型</DialogTitle>
+        <Dialog open={Boolean(preparation)} onClose={cancelPreparation} fullWidth maxWidth="sm">
+          <DialogTitle>
+            {preparation?.plan.canDownload ? "准备本地模型" : "检查运行环境"} · {preparation?.context?.label || "处理"}
+          </DialogTitle>
           <DialogContent>
             {preparationError && (
               <Alert severity="error" sx={{ mb: 2 }}>
                 {preparationError}
               </Alert>
             )}
-            <Alert severity="info" sx={{ mb: 2 }}>
-              {preparation?.blockers.map((b, idx) => (
-                <div key={idx}>{blockerLabels[b.code] || blockerLabels.unavailable}</div>
-              ))}
-            </Alert>
-            {preparation && (
-              <RuntimePanel
-                initialSnapshot={preparation.snapshot}
-                preferredModel={
-                  preparation.requests.find((r) => ["transcribe", "align"].includes(r.id))?.model_id ||
-                  state.settings.model
-                }
-                focusModel={
-                  preparation.blockers.find((b) => b.model_id)?.model_id ||
-                  preparation.requests.find((r) => r.model_id)?.model_id
-                }
-              />
-            )}
+            {preparation && <ModelPreparationPanel plan={preparation.plan} busy={preparationBusy} />}
           </DialogContent>
           <DialogActions>
-            <Button onClick={cancelPreparation}>稍后再说</Button>
+            <Button onClick={cancelPreparation}>{preparationBusy ? "取消操作" : "稍后再说"}</Button>
             <Button variant="contained" disabled={preparationBusy} onClick={() => void continuePreparation()}>
-              {preparationBusy ? "正在检查…" : "模型已就绪，继续执行"}
+              {preparationBusy ? "正在准备…" : preparation?.plan.canDownload ? "下载并继续" : "重新检查并继续"}
             </Button>
           </DialogActions>
         </Dialog>
@@ -993,6 +991,7 @@ export default function App() {
           <DialogContent>
             <Stack sx={{ pt: 1 }}>
               <JobListPanel
+                preflight={preflight}
                 history
                 jobs={state.jobs}
                 assets={state.library}

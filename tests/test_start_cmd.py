@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 import venv
@@ -55,3 +56,34 @@ def test_start_cmd_runs_offline_forwards_args_and_isolates_usersite(tmp_path):
     assert payload["argv"] == ["--lan", "--port", "18930"]
     assert payload["no_user_site"] == 1
     assert payload["env_no_user_site"] == "1"
+
+
+def test_packaged_start_waits_for_the_worker_and_reports_early_failure(tmp_path):
+    from scripts.build_studio import write_windows_launcher
+
+    folder = tmp_path / "工作室 Windows"
+    venv.EnvBuilder(with_pip=False).create(folder / "runtime")
+    (folder / "runtime/python").mkdir()
+    for name in ("python.exe", "pythonw.exe"):
+        shutil.copy2(folder / "runtime/Scripts" / name, folder / "runtime/python" / name)
+    pkg = folder / "biliktv"
+    pkg.mkdir()
+    (pkg / "__init__.py").touch()
+    shutil.copy2(ROOT / "biliktv/launcher.py", pkg)
+    (pkg / "core").mkdir()
+    shutil.copy2(ROOT / "biliktv/core/config.py", pkg / "core")
+    (pkg / "server.py").write_text(
+        STUB_SERVER + '\nraise OSError("[WinError 10048] Port in use")\n', encoding="utf-8"
+    )
+    write_windows_launcher(folder)
+    data = tmp_path / "我的数据"
+    result = subprocess.run(
+        ["cmd.exe", "/d", "/c", "start.cmd", "--port", "18931", "--no-browser"],
+        cwd=folder, env={**os.environ, "BILIKTV_DATA_DIR": str(data), "PYTHONHOME": str(tmp_path / "invalid")},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert result.returncode != 0
+    assert b"server.log" in result.stdout + result.stderr
+    assert b"18931" in result.stdout + result.stderr
+    assert "10048" in (data / ".local/studio/server.log").read_text(encoding="utf-8")
+    assert json.loads((folder / "launch.json").read_text(encoding="utf-8"))["argv"] == ["--port", "18931", "--no-browser"]

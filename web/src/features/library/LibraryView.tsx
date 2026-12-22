@@ -166,12 +166,14 @@ export function JobListPanel({
   jobs,
   assets,
   history = false,
+  preflight,
   onOpenJob,
   onRefresh,
 }: {
   jobs: Job[];
   assets: Asset[];
   history?: boolean;
+  preflight: Preflight;
   onOpenJob: (job: Job) => void;
   onRefresh: () => Promise<void>;
 }) {
@@ -191,6 +193,7 @@ export function JobListPanel({
     setPendingId(job.id);
     setError("");
     try {
+      if (action === "retry" && !(await preflight({ check: "retry", target: job.id }, { label: "重试任务" }))) return;
       await post(`/jobs/${job.id}/${action}`);
       await onRefresh();
     } catch (cause) {
@@ -524,7 +527,7 @@ export default function LibraryView({
       </div>
 
       {projects.length === 0 ? (
-        <JobListPanel jobs={jobs} assets={assets} onOpenJob={onOpenJob} onRefresh={refresh} />
+        <JobListPanel preflight={preflight} jobs={jobs} assets={assets} onOpenJob={onOpenJob} onRefresh={refresh} />
       ) : (
         <div className="library-filters">
           <TextField

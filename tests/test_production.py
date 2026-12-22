@@ -116,8 +116,8 @@ def test_separator_preserves_float_writing_and_records_quality_configuration(tmp
     assert captured["mdxc_params"]["overlap"] == 4
 
 
-@pytest.mark.parametrize("options", [None, {"source": "import", "language": "en", "model": "small"}])
-def test_keep_project_retains_source_and_can_reopen_without_lyrics(tmp_path, monkeypatch, options):
+@pytest.mark.parametrize("source", [None, "import", "online", "video"])
+def test_keep_project_retains_source_and_can_reopen_without_lyrics(tmp_path, monkeypatch, source):
     from biliktv.media.pipeline import make_ktv
     from biliktv.lyrics.subtitles import load_project
     project = fixture_project(tmp_path)
@@ -127,6 +127,8 @@ def test_keep_project_retains_source_and_can_reopen_without_lyrics(tmp_path, mon
                   "-i", tmp_path / "audio.wav", "-c:v", "libx264", "-c:a", "aac", video)
     monkeypatch.setattr("biliktv.media.pipeline.DATA_ROOT", tmp_path)
     monkeypatch.setattr("biliktv.media.pipeline.separator_command", lambda *_: pytest.fail("Manual projects do not need inference"))
+    monkeypatch.setattr("biliktv.media.pipeline.transcription_command", lambda *_: pytest.fail("Only transcription needs Whisper"))
+    options = {"source": source, "language": "en", "model": "small"} if source else None
     path = make_ktv(1, "none", 0, tmp_path / "projects", lambda _: None,
                     local_video=video, keep_project=True, subtitle_options=options)
     saved = load_project(path)

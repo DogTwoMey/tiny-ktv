@@ -1,20 +1,24 @@
 """Settings, model preparation, media source provider auth, online lyrics config, and maintenance endpoints."""
 import hmac
+import sys
 from shutil import which
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from .. import __version__
 from ..core import config as runtime_config
-from ..core.models import DownloadBusy, operation_status
+from ..core.models import DownloadBusy, operation_status, requested_models
 from ..core.preferences import Preferences
-from ..core.system import clean_files, diagnostic_report, restore_files, storage_snapshot
+from ..core.system import check_windows_update, clean_files, diagnostic_report, restore_files, storage_snapshot
 from ..lyrics import lyrics_api
 from ..lyrics.subtitles import font_catalog
 from .context import AppContext, get_ctx
 from .schemas import CleanupInput, LyricsConfigInput, SearchInput
 
 router = APIRouter()
+WINDOWS_VERSION = __version__ if sys.platform == "win32" and runtime_config.PACKAGED else None
 
 
 # region Worker & runtime system
@@ -42,10 +46,12 @@ def save_preferences(value: Preferences, ctx: AppContext = Depends(get_ctx)):
 
 @router.get("/api/network")
 def network(request: Request, ctx: AppContext = Depends(get_ctx)):
+    local = request.client.host in ("127.0.0.1", "::1")
     return {
         "lan": bool(ctx.public_url),
         "lan_on_start": (ctx.studio.root / "lan.enabled").is_file(),
-        "local": request.client.host in ("127.0.0.1", "::1"),
+        "local": local,
+        "windows_version": WINDOWS_VERSION if local else None,
         "public_url": ctx.public_url,
         "connect_url": ctx.public_url + "/#token=" + ctx.token if ctx.public_url else None,
     }
@@ -77,6 +83,16 @@ def diagnostics(ctx: AppContext = Depends(get_ctx)):
     return diagnostic_report(ctx.studio, ctx.outputs)
 
 
+@router.post("/api/maintenance/check-update")
+def check_update(request: Request):
+    if request.client.host not in ("127.0.0.1", "::1") or not WINDOWS_VERSION:
+        raise HTTPException(403, "请在 Windows 主机的工作室内检查更新")
+    try:
+        return check_windows_update(WINDOWS_VERSION)
+    except (OSError, ValueError):
+        raise HTTPException(502, "暂时无法读取 GitHub 正式版信息，请检查网络或稍后再试。") from None
+
+
 @router.get("/api/maintenance/storage")
 def storage(ctx: AppContext = Depends(get_ctx)):
     with ctx.studio.lock:
@@ -96,9 +112,17 @@ def restore_cleanup(identifier: str, ctx: AppContext = Depends(get_ctx)):
 
 # region Models & capabilities
 @router.get("/api/capabilities")
-def capabilities(ctx: AppContext = Depends(get_ctx)):
+def capabilities(
+    ctx: AppContext = Depends(get_ctx),
+    check: Literal["align", "gender", "voices", "references", "retry"] | None = None,
+    target: str = "",
+):
     dependencies = ctx.studio.ai_dependencies()
     snapshot = ctx.model_downloads.snapshot()
+    if check:
+        if not target:
+            raise ValueError("缺少工程或任务标识")
+        snapshot["requested_operations"] = requested_models(ctx.studio, check, target)
     try:
         media_ready = which(runtime_config.ffmpeg_path()) is not None
     except (ImportError, OSError, RuntimeError):

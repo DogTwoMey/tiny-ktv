@@ -354,3 +354,25 @@ def test_separate_with_split_voices_chains_multi_singer_identification_in_single
         assert updated["singers"]["female-1"]["display_name"] == "女声 1"
     finally:
         studio.close()
+
+
+def test_project_and_retry_model_requirements_are_read_only(studio_client):
+    client, studio, asset_id, folder = studio_client
+
+    def required(check, target=asset_id):
+        result = client.get("/api/capabilities", params={"check": check, "target": target})
+        assert result.status_code == 200, result.text
+        return result.json()["requested_operations"]
+
+    align = {"id": "align", "model_id": "turbo"}
+    gender = {"id": "separate", "model_id": "gender"}
+    timbre = {"id": "singers", "model_id": "3dspeaker-timbre"}
+    assert required("align") == [align, {"id": "separate", "model_id": "vocal"}]
+    shutil.copyfile(folder / "audio.wav", folder / "vocals.wav")
+    assert required("align") == [align]
+    assert required("voices") == [gender, timbre]
+    studio.put("recipe", {"id": "create", "operation": "generate", "request": {"singer_mode": "voices", "model": "small"}})
+    assert required("retry", "create") == [gender, {"id": "transcribe", "model_id": "small"}, timbre]
+    studio.put("recipe", {"id": "mix", "operation": "separate", "mode": "all", "model_id": "gender", "split_harmony": True})
+    assert required("retry", "mix") == [gender, {"id": "separate", "model_id": "karaoke"}]
+    assert not studio.records("job") and client.app.state.ctx.model_downloads.active is None

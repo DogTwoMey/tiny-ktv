@@ -237,7 +237,7 @@ def make_ktv(
             import av
             from ..lyrics.subtitles import save_project
 
-            if not subtitle_options or subtitle_options.get("source") in ("import", "online"):
+            if not subtitle_options or subtitle_options.get("source") in ("import", "online", "video"):
                 result = {"language": (subtitle_options or {}).get("language") or "zh", "cues": []}
             else:
                 from ..core.models import CATALOG, model_path

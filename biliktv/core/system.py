@@ -6,17 +6,61 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import time
 import uuid
 from pathlib import Path
 
-from .._version import __version__
+import requests
+
+from .. import USER_AGENT, __version__
 from . import config
 from .store import Conflict
 
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+
+
+def check_windows_update(current: str) -> dict:
+    repo = "DogTwoMey/tiny-ktv"
+    with requests.get(
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+        auth=lambda req: req,  # NOTE: Keep proxy settings without sending credentials from .netrc.
+        allow_redirects=False, timeout=(4, 8), stream=True,
+    ) as response:
+        if response.status_code != 200:
+            raise ValueError("无法读取 GitHub 正式版")
+        body = bytearray()
+        for chunk in response.iter_content(65536):
+            body.extend(chunk)
+            if len(body) > 1024 * 1024:
+                raise ValueError("发布信息过大")
+    release = json.loads(body)
+    if not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False:
+        raise ValueError("不是正式版")
+    tag = release.get("tag_name")
+    part = r"(?:0|[1-9][0-9]{0,8})"
+    if not isinstance(tag, str) or not re.fullmatch(rf"v{part}\.{part}\.{part}", tag):
+        raise ValueError("版本号无效")
+    latest = tag[1:]
+    base = current.split("-", 1)[0]
+    newer = tuple(map(int, latest.split("."))) > tuple(map(int, base.split("."))) or (latest == base and "-" in current)
+    name = f"tiny-ktv-Studio-{latest}-win-x64-setup.exe"
+    releases = f"https://github.com/{repo}/releases"
+    installer = f"{releases}/download/{tag}/{name}"
+    assets = release.get("assets")
+    available = isinstance(assets, list) and any(
+        isinstance(asset, dict) and asset.get("name") == name and asset.get("state") == "uploaded"
+        and asset.get("browser_download_url") == installer for asset in assets
+    )
+    return {
+        "latest": latest,
+        "newer": newer,
+        "release_url": f"{releases}/tag/{tag}",
+        "installer_url": installer if newer and available else None,
+    }
 
 
 # region Diagnostics
@@ -162,7 +206,7 @@ def storage_snapshot(studio) -> dict:
         "uploads": studio.uploads,
         "recordings": studio.root / "recordings",
         "recovery": studio.root / "recovery",
-        "models": config.MODEL_ROOT,
+        "models": config.DATA_ROOT / ".models" if config.PACKAGED else config.MODEL_ROOT,
     }
     sizes, unreadable = {}, {}
     for name, directory in paths.items():

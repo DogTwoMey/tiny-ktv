@@ -84,7 +84,7 @@ flowchart TB
 ## 5. 依赖管理与自动化发布流水线
 
 ### 5.1 单一事实源与平台锁文件
-- `pyproject.toml` 为唯一版本与直接依赖声明源（同步校验 `biliktv/_version.py` 与 `web/package.json`）。安装项目后，命令行入口 `tiny-ktv` 与 `python -m biliktv.server` 调用同一个 `main()`。
+- `pyproject.toml` 为版本与直接依赖声明源。使用三段 SemVer（如 `1.1.0`，预发布可用 `1.2.0-rc.1`），同步 `biliktv/_version.py`、`web/package.json` 和 `web/package-lock.json` 的项目版本。发布标签必须为 `v` 加完整版本号。安装项目后，命令行入口 `tiny-ktv` 与 `python -m biliktv.server` 调用同一个 `main()`。
 - 仓库维护 4 份纯净生产锁文件：`requirements-core.lock`、`requirements-win.lock`、`requirements-linux.lock`、`requirements-macos.lock`。
 
 ### 5.2 统一打包入口 (`scripts/build_studio.py`)
@@ -98,11 +98,11 @@ python scripts/build_studio.py --rid win-x64 --profile source --without-downkyi 
 # 核心免安装便携包（内置独立 Python 3.12 + FFmpeg + 核心依赖）
 python scripts/build_studio.py --rid win-x64 --profile core --output-dir dist/core
 
-# 完整 AI 免安装运行包（内置 Python 3.12 + PyTorch/Whisper/UVR 运行库 + PE 原生 DLL 审计 + 自动 <2 GiB 分卷）
+# Windows 安装器与独立 CUDA 运行库（需 Inno Setup 7 和 7-Zip；每个附件小于 2 GiB）
 python scripts/build_studio.py --rid win-x64 --profile runtime --clean-unsplit --output-dir dist/release
 ```
 
 ### 5.3 CI 与 Tag 发布工作流 (`.github/workflows/`)
-- **`ci.yml`（Push / PR）**：校验三处版本号一致 -> 运行前端 Vitest 与生产构建 -> 运行 .NET 安全测试 -> 在 Windows / Linux / macOS 矩阵运行全量 `pytest tests` -> 构建三平台轻量 `--profile source` 包验证打包链路。
-- **`release.yml`（推送 `v*` Tag 或手动触发）**：全量测试门禁且校验 Tag 与版本号严格匹配 -> 原生构建 `win-x64` (`runtime`)、`osx-arm64` (`runtime`)、`linux-x64` (`source`) -> 在含空格与中文路径下执行解压及 `/api/health` 真机启动冒烟测试 -> 汇总 `SHA256SUMS.txt` 并自动发布到 GitHub Releases。
+- **`ci.yml`（Push / PR）**：校验三段版本号及清单一致性 -> 运行前端 Vitest 与生产构建 -> 运行 .NET 安全测试 -> 在 Windows / Linux / macOS 矩阵运行全量 `pytest tests` -> 构建三平台轻量 `--profile source` 包验证打包链路。
+- **`release.yml`（推送 `v*` Tag 或手动触发）**：全量测试门禁且校验 Tag 与版本号严格匹配 -> 原生构建 `win-x64` (`runtime`)、`osx-arm64` (`runtime`)、`linux-x64` (`source`) -> 在含空格与中文的 Windows 路径下测试安装、离线升级、`start.cmd` 常驻、服务健康、停服与卸载 -> 汇总 `SHA256SUMS.txt` 并自动发布到 GitHub Releases。
 

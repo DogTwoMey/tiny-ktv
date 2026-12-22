@@ -7,7 +7,9 @@ from packaging.markers import default_environment
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
-from scripts.build_studio import DOCS, LOCKS, add_core_runtime, add_mac_samplerate, assemble, build, native_rid
+from scripts.build_studio import (
+    DOCS, LOCKS, add_core_runtime, add_mac_samplerate, assemble, build, compile_windows_setup, native_rid,
+)
 
 
 def write(root: Path, name: str, text: str = "fixture") -> Path:
@@ -128,7 +130,8 @@ def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypat
     monkeypatch.setattr("scripts.build_studio.native_rid", lambda: "win-x64")
     source = tmp_path / "source"
     write(source, "pyproject.toml", '[project]\nversion = "0.9.1"\n')
-    archive = write(tmp_path, f"tiny-ktv-Studio-0.9.1-win-x64-{profile}-worker.{extension}", "existing")
+    suffix = "setup" if profile == "runtime" else f"{profile}-worker"
+    archive = write(tmp_path, f"tiny-ktv-Studio-0.9.1-win-x64-{suffix}.{extension}", "existing")
     monkeypatch.setattr(
         "scripts.build_studio.subprocess.run",
         lambda *_a, **_k: pytest.fail("Must refuse existing outputs before building"),
@@ -136,6 +139,35 @@ def test_existing_archive_is_rejected_before_build_tools_run(tmp_path, monkeypat
     with pytest.raises(FileExistsError):
         build("win-x64", tmp_path, source, profile=profile)
     assert archive.read_text(encoding="utf-8") == "existing"
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_windows_installer_signing_is_explicit_even_on_tags(tmp_path, monkeypatch, signed):
+    monkeypatch.setenv("GITHUB_REF", "refs/tags/v1.2.3")
+    monkeypatch.setenv("ISCC", "ISCC.exe")
+    bundle = tmp_path / "bundle"
+    write(bundle, "runtime/python/python.exe", "runtime")
+    archive = write(tmp_path, "runtime.7z", "compressed payload")
+    installer = tmp_path / "tiny-ktv-Studio-1.2.3-win-x64-setup.exe"
+
+    def compile_setup(args, *, check):
+        assert check and ("/DSigned" in args) is signed
+        assert any(arg.startswith("/Sstudio=") for arg in args) is signed
+        assert any(arg.startswith("/DRuntimeHash=") for arg in args)
+        installer.write_bytes(b"setup")
+
+    monkeypatch.setattr("scripts.build_studio.subprocess.run", compile_setup)
+    runtime = compile_windows_setup(bundle, archive, installer, "1.2.3", signed=signed)
+    checksum = runtime.with_suffix(".7z.sha256").read_text(encoding="ascii")
+    assert checksum.endswith(f"  {runtime.name}\n")
+    assert runtime.stem.split("-")[-1] in (tmp_path / "start.cmd").read_text(encoding="ascii")
+
+
+@pytest.mark.parametrize("version", ["1.1", "01.1.0", "1.1.0.0", "1.1.0-rc.01"])
+def test_build_rejects_invalid_release_versions(tmp_path, version):
+    write(tmp_path, "pyproject.toml", f'[project]\nversion = "{version}"\n')
+    with pytest.raises(ValueError, match="MAJOR.MINOR.PATCH"):
+        build("win-x64", tmp_path, tmp_path)
 
 
 def test_mac_samplerate_rejects_unverified_library(tmp_path, monkeypatch):
@@ -202,7 +234,8 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid, full_runti
         assert [path.name for path in scripts.iterdir()] == ["deno.exe"]
         assert (scripts / "deno.exe").read_text(encoding="utf-8") == "DENO"
         start_text = (bundle / "start.cmd").read_text(encoding="utf-8")
-        assert "runtime\\python\\pythonw.exe" in start_text
+        assert "runtime\\python\\python.exe" in start_text
+        assert "-m biliktv.launcher %*" in start_text
         assert "PYTHONNOUSERSITE=1" in start_text
         assert ".venv" not in start_text
     else:

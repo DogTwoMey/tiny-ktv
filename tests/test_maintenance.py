@@ -12,6 +12,21 @@ def local_model_cache(tmp_path, monkeypatch):
     monkeypatch.setattr('biliktv.core.config.MODEL_ROOT', tmp_path / 'models')
 
 
+def test_installer_counts_downloads_in_user_model_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr("biliktv.core.config.PACKAGED", True)
+    monkeypatch.setattr("biliktv.core.config.DATA_ROOT", tmp_path)
+    cache = tmp_path / ".models"
+    cache.mkdir()
+    (cache / "model.pt").write_bytes(b"model")
+    studio = Studio(tmp_path / "studio")
+    try:
+        snapshot = storage_snapshot(studio)
+        assert snapshot["directories"]["models"] == str(cache.resolve())
+        assert snapshot["bytes"]["models"] == 5
+    finally:
+        studio.close()
+
+
 def test_cleanup_protects_shared_media_and_preserves_unknown_project_files(tmp_path):
     studio = Studio(tmp_path)
     try:

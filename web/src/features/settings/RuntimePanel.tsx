@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Alert, Button, Chip, LinearProgress, Stack, Typography } from "@mui/material";
 import { CheckCircleOutlineRounded, CloudDownloadOutlined, PauseCircleOutlineRounded } from "@mui/icons-material";
 import { api, del, post } from "../../api";
-import type { CapabilitiesSnapshot, ModelItem } from "../../capabilities";
+import { blockerLabels, type CapabilitiesSnapshot, type ModelItem, type ModelPlan } from "../../capabilities";
 
 const stageLabels: Record<string, string> = {
   waiting: "等待连接",
@@ -23,16 +23,56 @@ function formatBytes(bytes: number) {
   return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GB` : `${(bytes / 1024 ** 2).toFixed(0)} MB`;
 }
 
-export default function RuntimePanel({
-  preferredModel = "turbo",
-  focusModel,
-  initialSnapshot,
-}: {
-  preferredModel?: string;
-  focusModel?: string;
-  initialSnapshot?: CapabilitiesSnapshot;
-}) {
-  const [data, setData] = useState<CapabilitiesSnapshot | undefined>(initialSnapshot);
+function ModelProgress({ model }: { model: ModelItem }) {
+  const percent = model.expected_bytes > 0 ? Math.min(100, (100 * model.completed_bytes) / model.expected_bytes) : 0;
+  return (
+    <div className="model-download-progress" aria-live="polite">
+      <LinearProgress variant={model.stage === "downloading" ? "determinate" : "indeterminate"} value={percent} />
+      <Typography variant="caption" color="text.secondary">
+        {model.completed_bytes ? formatBytes(model.completed_bytes) : "0 B"} / {formatBytes(model.expected_bytes)} · {stageLabels[model.stage] || model.stage}
+      </Typography>
+    </div>
+  );
+}
+
+export function ModelPreparationPanel({ plan, busy }: { plan: ModelPlan; busy: boolean }) {
+  return (
+    <Stack spacing={1.5}>
+      {plan.canDownload ? (
+        <Typography variant="body2" color="text.secondary">
+          只需准备以下模型，已有文件会复用。下载并校验完成后将自动继续。
+        </Typography>
+      ) : plan.blockers.length > 0 && (
+        <Alert severity="warning">
+          {[...new Set(plan.blockers.map((item) => blockerLabels[item.code] || blockerLabels.unavailable))]
+            .map((message) => <div key={message}>{message}</div>)}
+          请在「设置 → 本地模型」检查运行环境。
+        </Alert>
+      )}
+      {plan.models.map((model) => (
+        <div key={model.id}>
+          <Typography variant="subtitle1">{model.label}</Typography>
+          <Typography variant="body2" color="text.secondary">
+            {model.source} · 完整大小 {formatBytes(model.expected_bytes)}
+            {model.partial_bytes > 0 && !busy ? ` · 可续传 ${formatBytes(model.partial_bytes)}` : ""}
+          </Typography>
+        </div>
+      ))}
+      {busy && plan.active && (
+        <div>
+          <Typography variant="body2">正在准备：{plan.active.label}</Typography>
+          <ModelProgress model={plan.active} />
+          <Typography variant="caption" color="text.secondary">
+            取消操作后，当前下载会继续，可在「设置 → 本地模型」暂停。
+          </Typography>
+        </div>
+      )}
+    </Stack>
+  );
+}
+
+export default function RuntimePanel({ preferredModel = "turbo" }: { preferredModel?: string }) {
+  const [data, setData] = useState<CapabilitiesSnapshot>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [showExtensions, setShowExtensions] = useState(false);
@@ -48,12 +88,8 @@ export default function RuntimePanel({
   };
 
   useEffect(() => {
-    if (initialSnapshot) {
-      setData(initialSnapshot);
-      return;
-    }
     void load();
-  }, [focusModel, initialSnapshot]);
+  }, []);
 
   useEffect(() => {
     if (!data?.active) return;
@@ -79,13 +115,11 @@ export default function RuntimePanel({
   const primaryIds = new Set(["vocal", "gender", "3dspeaker-timbre", "turbo", "small", "large-v3"]);
   const primaryModels = (data?.models || []).filter((item) => primaryIds.has(item.id));
   const extensionModels = (data?.models || []).filter((item) => !primaryIds.has(item.id));
-  const focusIsExtension = !!focusModel && extensionModels.some((item) => item.id === focusModel);
 
   const renderModelCard = (model: ModelItem) => {
     const running = model.status === "running" || data?.active === model.id;
     const ready = model.installed === true || model.status === "builtin" || model.runtime_ready === true;
-    const highlighted = model.id === focusModel || (model.id === preferredModel && !focusModel);
-    const progress = model.expected_bytes > 0 ? Math.min(100, (100 * model.completed_bytes) / model.expected_bytes) : 0;
+    const highlighted = model.id === preferredModel;
 
     return (
       <div key={model.id} className={`model-card ${highlighted ? "focused" : ""}`}>
@@ -133,14 +167,7 @@ export default function RuntimePanel({
             ) : null}
           </div>
         </div>
-        {running && (
-          <div className="model-download-progress" aria-live="polite">
-            <LinearProgress variant={model.stage === "downloading" ? "determinate" : "indeterminate"} value={progress} />
-            <Typography variant="caption" color="text.secondary">
-              {formatBytes(model.completed_bytes)} / {formatBytes(model.expected_bytes)} · {stageLabels[model.stage] || model.stage}
-            </Typography>
-          </div>
-        )}
+        {running && <ModelProgress model={model} />}
         {model.error && model.status === "failed" && (
           <Alert severity="warning" sx={{ mt: 1 }}>
             {model.error}
@@ -186,9 +213,9 @@ export default function RuntimePanel({
           {extensionModels.length > 0 && (
             <div style={{ marginTop: 16 }}>
               <Button size="small" onClick={() => setShowExtensions((v) => !v)}>
-                {showExtensions || focusIsExtension ? "收起可选扩展与和声模型" : `展开可选扩展与和声模型（${extensionModels.length}）`}
+                {showExtensions ? "收起可选扩展与和声模型" : `展开可选扩展与和声模型（${extensionModels.length}）`}
               </Button>
-              {(showExtensions || focusIsExtension) && (
+              {showExtensions && (
                 <Stack spacing={1.5} sx={{ mt: 1.5 }}>
                   {extensionModels.map(renderModelCard)}
                 </Stack>

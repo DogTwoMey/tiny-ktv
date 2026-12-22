@@ -171,6 +171,57 @@ function StorageSection() {
   );
 }
 
+function UpdateSection({ version, stopped }: { version: string; stopped: boolean }) {
+  const [result, setResult] = useState<{ latest: string; newer: boolean; release_url: string; installer_url: string | null }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const check = async () => {
+    setBusy(true);
+    setError("");
+    setResult(undefined);
+    try {
+      setResult(await post<NonNullable<typeof result>>("/maintenance/check-update"));
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="panel settings-panel">
+      <Typography variant="h6">工作室更新</Typography>
+      <Typography variant="body2" color="text.secondary" sx={{ my: 1 }}>
+        当前版本 v{version} · 点击检查时从 GitHub 获取最新正式版。
+      </Typography>
+      <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
+        <Button size="small" variant="outlined" disabled={busy || stopped} onClick={() => void check()}>
+          {busy ? "正在检查…" : "检查更新"}
+        </Button>
+        {result?.installer_url && (
+          <Button size="small" variant="contained" href={result.installer_url} target="_blank" rel="noopener noreferrer">
+            下载 v{result.latest} 安装包
+          </Button>
+        )}
+        {result && (
+          <Button size="small" href={result.release_url} target="_blank" rel="noopener noreferrer">查看更新说明</Button>
+        )}
+      </Stack>
+      {error && <Alert severity="warning" sx={{ mt: 1 }}>{error}</Alert>}
+      {result && (
+        <Alert role="status" severity={result.newer ? "info" : "success"} sx={{ mt: 1 }}>
+          {result.installer_url
+            ? "等任务完成后，点击下方「停止 tiny-ktv 服务」。核对发布页的校验和后，打开安装包升级。"
+            : result.newer
+              ? `发现 v${result.latest}，暂未找到对应的 Windows 安装包。请查看更新说明。`
+              : "当前没有更新的正式版。"}
+        </Alert>
+      )}
+    </section>
+  );
+}
+
 function DiagnosticsSection() {
   const [report, setReport] = useState("");
   const [error, setError] = useState("");
@@ -508,7 +559,14 @@ export default function SettingsView({
   const [message, setMessage] = useState("");
   const [shutdownOpen, setShutdownOpen] = useState(false);
   const [stopped, setStopped] = useState(false);
-  const [network, setNetwork] = useState<{ lan: boolean; lan_on_start: boolean; local: boolean; public_url: string | null; connect_url?: string }>();
+  const [network, setNetwork] = useState<{
+    lan: boolean;
+    lan_on_start: boolean;
+    local: boolean;
+    windows_version?: string | null;
+    public_url: string | null;
+    connect_url?: string;
+  }>();
   const [showConnection, setShowConnection] = useState(false);
 
   const authProviders = (capabilities?.sources || []).filter((item) => item.auth?.kind === "qr");
@@ -833,11 +891,12 @@ export default function SettingsView({
 
           <StorageSection />
           <DiagnosticsSection />
+          {network?.local && network.windows_version && <UpdateSection version={network.windows_version} stopped={stopped} />}
 
           <section className="panel settings-panel">
             <Typography variant="h6">关闭后台服务</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-              安全停止本机正在运行的 tiny-ktv 服务进程。下次双击启动脚本即可恢复。
+              安全停止本机正在运行的 tiny-ktv 服务进程。下次打开工作室即可恢复。
             </Typography>
             <Button
               variant="outlined"
