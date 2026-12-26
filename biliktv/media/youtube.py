@@ -64,6 +64,18 @@ def _deno_path() -> str | None:
         return None
 
 
+def _song_metadata(info: dict) -> dict[str, str]:
+    query = lyric_query(info["title"], info.get("description") or "")
+    artists = info.get("artists")
+    if isinstance(artists, list):
+        query["artist"] = " / ".join(item.strip() for item in artists if isinstance(item, str) and item.strip())[:100] or query["artist"]
+    for key, field, limit in (("track", "song", 200), ("artist", "artist", 100)):
+        value = info.get(key)
+        if isinstance(value, str) and value.strip():
+            query[field] = value.strip()[:limit]
+    return query
+
+
 class YouTubeSession:
     def __init__(self, identifier: str):
         self.label = identifier
@@ -84,11 +96,11 @@ class YouTubeSession:
             "--format", _FORMAT, "--format-sort", "channels:2", "--ffmpeg-location", ffmpeg_path(),
         ]
         if directory is None:
-            args.extend(["--simulate", "--print", "%(.{id,title,track,artist,description})j"])
+            args.extend(["--simulate", "--print", "%(.{id,title,track,artist,artists,description})j"])
         else:
             args.extend([
                 "--no-simulate", "--merge-output-format", "mp4", "--output", "youtube.%(ext)s",
-                "--print", "after_move:%(.{id,title,width,height})j",
+                "--print", "after_move:%(.{id,title,width,height,track,artist,artists,description})j",
             ])
         try:
             output = self.runner.run([*args, "--", self.link], cwd=directory, timeout_sec=60 if directory is None else 3600)
@@ -113,7 +125,7 @@ class YouTubeSession:
         media = directory / "youtube.mp4"
         if not media.is_file() or not media.stat().st_size:
             raise SourceProviderError("未能下载完整的 YouTube 音视频")
-        result = {"title": info["title"], "video": media, "audio": media}
+        result = {"title": info["title"], "video": media, "audio": media, **_song_metadata(info)}
         if info.get("width") and info.get("height"):
             result.update(width=info["width"], height=info["height"])
         return result
@@ -155,7 +167,6 @@ class YouTubeProvider:
         session = self.open_session(text)
         info = session._extract()
         title = info["title"]
-        query = lyric_query(title, info.get("description") or "")
         return {
             "provider": self.id,
             "provider_name": self.name,
@@ -163,8 +174,7 @@ class YouTubeProvider:
             "title": title,
             "selected_page": 1,
             "pages": [{"page": 1, "part": title}],
-            "song": (info.get("track") or query["song"])[:200],
-            "artist": (info.get("artist") or query["artist"])[:100],
+            **_song_metadata(info),
         }
 
     def open_session(self, link: str) -> YouTubeSession:

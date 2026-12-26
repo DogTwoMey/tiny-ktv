@@ -1,10 +1,13 @@
 """Public lyric catalog lookup (Moegirl, LRCLIB) and optional LLM web-grounded lyric search."""
+from collections import deque
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
 import re
+import time
 import unicodedata
 from urllib.parse import quote, urlsplit
 import uuid
@@ -14,6 +17,7 @@ import requests
 from .. import USER_AGENT
 from ..core.config import DATA_ROOT, PACKAGED
 from ..core.credentials import protect, secret
+from .subtitles import imported_cues, lrc_rows, strip_lrc_word_tags
 
 QWEN_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
 PROVIDERS = {
@@ -226,7 +230,7 @@ def identity_text(text: str) -> str:
 
 def _artist_tokens(text: str) -> set[str]:
     normalized = unicodedata.normalize("NFKC", text)
-    parts = re.split(r"(?:\s*[×&,，、/+]\s*|\s+(?:feat\.?|ft\.?|x)\s+)", normalized, flags=re.I)
+    parts = re.split(r"(?:\s*[×&,，、/+;]\s*|\s+(?:feat|ft)\.\s*|\s+(?:feat(?:uring)?|ft|x)\s+)", normalized, flags=re.I)
     return {identity_text(part) for part in parts if identity_text(part)}
 
 
@@ -246,128 +250,391 @@ def _artist_match_state(candidate_artist: str, requested_artist: str) -> str:
     return "different"
 
 
-def _strip_lrc_timestamps(synced: str) -> str:
-    lines = []
-    for raw in synced.splitlines():
-        cleaned = re.sub(r"\[(?:\d{1,2}:\d{2}(?:\.\d{1,3})?|[a-z]{2}:[^\]]*)\]", "", raw, flags=re.I).strip()
-        if cleaned:
-            lines.append(cleaned)
-    return "\n".join(lines)
+_TIME_TAG = re.compile(r"\[\d+:\d[^\]\r\n]{0,16}\]")
+_TIMESTAMP = re.compile(r"\[(\d{1,5}):([0-5]?\d(?:\.\d{1,3})?)\]")
+_SECTION = re.compile(
+    r"\[(?:(?:pre[- ]?|post[- ]?)?chorus|verse|bridge|intro|outro|hook|refrain|instrumental|interlude|主歌|副歌|间奏)"
+    r"(?:\s*\d+)?(?:\s*[:：][^]]*)?]", re.I
+)
+_TRANSLATION = re.compile(
+    r"[\[【(（]?(?:中文(?:[译譯]文|歌[词詞])?|汉语|中?[译譯]文?|(?:中文)?翻[译譯]|translation|romaji|[罗羅][马馬]音)"
+    r"(?:\s*[:：]|[\]】)）]|$)", re.I
+)
+_CHINESE_MARKERS = re.compile(r"[你您们們她它这还没过吗让说给么为从呢吧寻爱风梦见愿听边间飞]|[看望想走笑跟带]着")
+_CREDIT = re.compile(r"^(?:作[詞词曲]|[詞词曲]|[编編]曲|演唱|原唱|混音|制作人|lyrics?|composer|arranger|vocals?)\s*[:：]", re.I)
 
 
-# Fetch structured lyrics from the public LRCLIB catalog without API keys.
-def lrclib_reference(song: str, artist: str = "", version: str = "", check=lambda: None) -> dict | None:
+def _foreign(line: str) -> bool:
+    return bool(re.search(r"[ぁ-ゖァ-ヺ가-힣]|[A-Za-zÀ-ÖØ-öø-ſА-Яа-яЁёก-๎]{2,}", unicodedata.normalize("NFKC", line)))
+
+
+def _clean_lyrics(text: str, duration: float = 0) -> tuple[str, str]:
+    japanese = bool(re.search(r"[ぁ-ゖァ-ヺ]", unicodedata.normalize("NFKC", text)))
+
+    def translation(line: str, simultaneous: bool = False) -> bool:
+        if japanese and not simultaneous and not _CHINESE_MARKERS.search(line):
+            return False
+        return not _foreign(line) and len(re.findall(r"[\u3400-\u9fff]", line)) >= 2
+
+    rows = []
+    translated = False
+    offset = ""
+    for raw in text.removeprefix("\ufeff").splitlines():
+        line = raw.strip()
+        if match := re.fullmatch(r"\[offset:([+-]?\d{1,6})\]", line, re.I):
+            offset = line + "\n"
+            continue
+        line = re.sub(r"^\[(?:ar|al|ti|by|length|re|ve|offset):[^\]]*]", "", line, flags=re.I).strip()
+        tags = "".join(_TIME_TAG.findall(line))
+        line = _TIME_TAG.sub("", line).strip()
+        if tags and not line:
+            rows.append((tags, "", ""))
+            continue
+        if _SECTION.fullmatch(line):
+            continue
+        heading = re.match(r"[\[【]?(?:原文|原词|原詞|日文|韩文|英文|original)(?:[\]】]|\s*[:：]|$)", line, re.I)
+        if heading:
+            translated = False
+            line = line[heading.end():].strip()
+        marker = _TRANSLATION.match(line)
+        if marker:
+            if marker.end() == len(line):
+                translated = True
+            continue
+        if not line or translated or _CREDIT.match(line):
+            continue
+        pair = re.split(r"\t|//|[|｜]|\s/\s", line, maxsplit=1)
+        if len(pair) == 2 and _foreign(pair[0]) and translation(pair[1]):
+            line = pair[0].strip()
+        visible = strip_lrc_word_tags(line).strip()
+        if visible:
+            rows.append((tags, line, visible))
+
+    simultaneous = set()
+    paired = set()
+    originals = set()
+    for tags, _, visible in rows:
+        if tags and _foreign(visible):
+            originals.add(tuple((int(m[1]), float(m[2])) for m in _TIMESTAMP.finditer(tags)))
+    for i, (tags, _, visible) in enumerate(rows):
+        if tags:
+            starts = tuple((int(m[1]), float(m[2])) for m in _TIMESTAMP.finditer(tags))
+            if starts and starts in originals and translation(visible, True):
+                simultaneous.add(i)
+        elif i and not rows[i - 1][0] and _foreign(rows[i - 1][2]) and translation(visible):
+            paired.add(i)
+    # NOTE: A single script switch can be sung; unmarked translations need a consistent bilingual layout.
+    if len(paired) < 2 or len(paired) * 5 < len(rows) * 2:
+        paired.clear()
+    rows = [row for i, row in enumerate(rows) if i not in simultaneous and i not in paired]
+    plain = "\n".join(visible for _, _, visible in rows if visible)
+    if not duration or not rows or any(not stamp or re.search(r"[\[\]{}]", line) for stamp, line, _ in rows):
+        return plain, ""
+    lrc = offset + "\n".join(stamp + line for stamp, line, _ in rows)
+    tags = [_TIMESTAMP.fullmatch(stamp) for stamp, _, visible in rows if visible]
+    if all(tags):
+        starts = [int(m[1]) * 60 + float(m[2]) for m in tags]
+        if any(b <= a for a, b in zip(starts, starts[1:])):
+            return plain, ""
+    elif any(not _TIMESTAMP.fullmatch(tag) for stamp, _, _ in rows for tag in _TIME_TAG.findall(stamp)):
+        return plain, ""
+    try:
+        timed = lrc_rows(lrc, duration)
+    except ValueError:
+        return plain, ""
+    return "\n".join(strip_lrc_word_tags(line).strip() for _, line, _ in timed), lrc
+
+
+def _lyricsfile_lines(source, duration):
+    if not isinstance(source, str) or not 0 < len(source) <= 180000:
+        return []
+    try:
+        import yaml
+    except ImportError:
+        return []
+
+    class LyricsLoader(getattr(yaml, "CBaseLoader", yaml.BaseLoader)):
+        def construct_mapping(self, node, deep=False):
+            mapping = super().construct_mapping(node, deep)
+            if len(mapping) != len(node.value):
+                raise ValueError
+            return mapping
+
+    # NOTE: BaseLoader keeps sung words like "on" and "yes" as strings. Reject aliases before constructing the tree.
+    try:
+        depth = 0
+        for i, event in enumerate(yaml.parse(source, Loader=LyricsLoader)):
+            if i > 40000 or getattr(event, "anchor", None) or getattr(event, "tag", None):
+                return []
+            if isinstance(event, yaml.events.CollectionStartEvent):
+                depth += 1
+                if depth > 8:
+                    return []
+            elif isinstance(event, yaml.events.CollectionEndEvent):
+                depth -= 1
+        doc = yaml.load(source, Loader=LyricsLoader)
+        if not isinstance(doc, dict) or doc.get("version") != "1.0" or not isinstance(doc.get("lines"), list):
+            return []
+        meta = doc.get("metadata", {})
+        if not isinstance(meta, dict) or int(meta.get("offset_ms", 0)) != 0:
+            return []
+        if "duration_ms" in meta and abs(int(meta["duration_ms"]) - round(duration * 1000)) > 2000:
+            return []
+        return doc["lines"]
+    except (TypeError, ValueError, yaml.YAMLError):
+        pass
+    return []
+
+
+def _lrc_clock(ms):
+    return f"{ms // 60000:02}:{ms // 1000 % 60:02}.{ms % 1000:03}"
+
+
+def _lyricsfile_lrc(source, text, duration):
+    rows = _lyricsfile_lines(source, duration)
+    if not rows or re.search(r"[\[\]{}]|<\d+:", text):
+        return ""
+    try:
+        if any(not isinstance(row, dict) or not isinstance(row.get("text"), str)
+               or not row["text"].strip() or len(row["text"]) > 500 or len(row["text"].splitlines()) != 1
+               for row in rows):
+            return ""
+        if "\n".join(row["text"].strip() for row in rows) != text:
+            return ""
+        starts = [int(row["start_ms"]) for row in rows] + [round(duration * 1000)]
+        enhanced = []
+        for row, start, stop in zip(rows, starts, starts[1:]):
+            if not 0 <= start < stop:
+                return ""
+            stamp = "[" + _lrc_clock(start) + "]"
+            line, words = row["text"].strip(), row.get("words")
+            if isinstance(words, list) and 2 <= len(words) <= 500 and "".join(w["text"] for w in words).strip() == line:
+                end = int(row.get("end_ms", stop))
+                boundaries = [int(w["start_ms"]) for w in words] + [end]
+                parts = []
+                for word, left, right in zip(words, boundaries, boundaries[1:]):
+                    finish = int(word.get("end_ms", right))
+                    if not start <= left < finish <= right <= stop or not word["text"].strip():
+                        break
+                    parts.append("<" + _lrc_clock(left) + ">" + word["text"])
+                    if finish < right or right == end:
+                        parts.append("<" + _lrc_clock(finish) + ">")
+                else:
+                    line = "".join(parts)
+            enhanced.append(stamp + line)
+        result = "\n".join(enhanced)
+        return result if len(result) <= 100000 and re.search(r"<\d+:", result) else ""
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return ""
+
+
+_LRCLIB_RETRY_AT = 0.
+_RECENT_LYRICS = deque(maxlen=4)
+
+
+def _lrclib_search(params: dict, check) -> list | None:
+    global _LRCLIB_RETRY_AT
+    check()
+    now = time.monotonic()
+    for until, query, body in tuple(_RECENT_LYRICS):
+        if now < until and params == query:
+            return json.loads(body)[:20]
+    if now < _LRCLIB_RETRY_AT:
+        return None
+    try:
+        with requests.get(
+            "https://lrclib.net/api/search", params=params, headers={"User-Agent": USER_AGENT},
+            timeout=(3, 10), allow_redirects=False, stream=True,
+        ) as response:
+            if response.status_code in (429, 503):
+                delay = response.headers.get("Retry-After", "")
+                _LRCLIB_RETRY_AT = time.monotonic() + (int(delay) if delay.isdigit() and len(delay) <= 8 else 60)
+            if response.status_code != 200:
+                return None
+            body = bytearray()
+            for chunk in response.iter_content(65536):
+                check()
+                body.extend(chunk)
+                if len(body) > 2_000_000:
+                    return None
+        parsed = json.loads(body)
+        if isinstance(parsed, list):
+            if parsed:
+                _RECENT_LYRICS.appendleft((time.monotonic() + 120, params.copy(), body))
+            return parsed[:20]
+        return None
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def _version_in(version: str, text: str) -> bool:
+    edition = re.escape(unicodedata.normalize("NFKC", version).casefold())
+    return bool(re.search(rf"(?<![a-z0-9]){edition}(?![a-z0-9])", unicodedata.normalize("NFKC", text).casefold()))
+
+
+def _track_matches(track: str, song: str, version: str) -> bool:
+    key = identity_text(track)
+    expected = identity_text(song)
+    if key == expected:
+        return True
+    if not version or not key.startswith(expected):
+        return False
+    return any(identity_text(track[:m.start()]) == expected and _version_in(version, track[m.start():])
+               for m in re.finditer(r"[(（\[【\-–—]", track))
+
+
+_EDITION = re.compile(
+    r"(?:^|[\[(\-–—:：])\s*(live(?=\s+(?:at|in|version)\b|\s*[\])]|$)|remix|demo|acoustic|karaoke|"
+    r"instrumental|cover|tv\s*(?:size|edit)|short\s*(?:ver|version)|radio\s*edit|sped\s*up|slowed)\b"
+    r"|(?:现场|現場|混音|翻唱|伴奏|短)(?:版|バージョン)", re.I
+)
+
+
+def _version_state(version, requested):
+    if not requested:
+        return "different" if _EDITION.search(unicodedata.normalize("NFKC", version)) else "not_requested"
+    if not version:
+        return "unknown"
+    return "match" if identity_text(version) == identity_text(requested) else "different"
+
+
+def _catalog_candidate(item: dict, song: str, artist: str, version: str) -> dict | None:
+    if not isinstance(item, dict) or item.get("instrumental"):
+        return None
+    track, singer, album, plain, synced = (
+        item[key].strip() if isinstance(item.get(key), str) else ""
+        for key in ("trackName", "artistName", "albumName", "plainLyrics", "syncedLyrics")
+    )
+    if any(len(value) > 300 for value in (track, singer, album)):
+        return None
+    if not _track_matches(track, song, version):
+        feature = re.fullmatch(r"(.+?)\s*[（(\[]\s*(?:feat(?:uring)?|ft)\.?\s+(.+?)\s*[)）\]]", track, re.I)
+        if not feature or not _track_matches(feature[1], song, version):
+            return None
+        if not _artist_tokens(feature[2]).issubset(_artist_tokens(singer)):
+            singer = " / ".join(filter(None, (singer, feature[2])))
+        track = feature[1]
+    if version and identity_text(song) == identity_text(track) and not _version_in(version, album):
+        return None
+    edition = version or (album[:120] if _version_state(album, "") == "different" else "")
+    state = _artist_match_state(singer, artist)
+    if artist and state != "match":
+        return None
+    duration = item.get("duration")
+    if type(duration) not in (int, float) or not 0 < duration <= 86400:
+        duration = 0
+    text, _ = _clean_lyrics(plain) if len(plain) <= 10000 else ("", "")
+    timed_text, lrc = _clean_lyrics(synced, duration) if len(synced) <= 100000 else ("", "")
+    text = text or timed_text
+    if not text or len(text) > 10000:
+        return None
+    item_id = item.get("id")
+    source_url = f"https://lrclib.net/api/get/{item_id}" if item_id else "https://lrclib.net"
+    candidate = {
+        "song": track, "artist": singer, "version": edition,
+        "text": text, "status": "lyrics_found",
+        "sources": [{"title": f"{track} - {singer} (LRCLIB)" if singer else f"{track} (LRCLIB)", "url": source_url}],
+        "matches": {"artist": state, "version": _version_state(edition, version)},
+    }
+    if duration:
+        candidate["duration"] = duration
+        if lrc and text == timed_text:
+            if re.search(r"<\d+:", lrc):
+                try:
+                    imported_cues(lrc, duration, "en", "lrc")
+                except ValueError:
+                    lrc = strip_lrc_word_tags(lrc)
+            candidate["synced_lrc"] = lrc
+    return candidate
+
+
+def _recording_rank(item, duration, artist):
+    delta = abs(item["duration"] - duration) if duration and item.get("duration") else float("inf")
+    lrc = item.get("synced_lrc", "")
+    return (
+        "different" in item.get("matches", {}).values(), delta > 2,
+        bool(artist) and _artist_tokens(item.get("artist", "")) != _artist_tokens(artist),
+        not bool(lrc), not re.search(r"<\d+:", lrc), delta,
+    )
+
+
+def lrclib_reference(song: str, artist: str = "", version: str = "", check=lambda: None, *, duration=0.) -> dict | None:
     song, artist, version = song.strip(), artist.strip(), version.strip()
     if not song:
         return None
-    headers = {"User-Agent": USER_AGENT}
     queries = [{"track_name": song}]
     if artist:
-        queries.append({"q": f"{song} {artist}"})
-    items = []
+        queries.insert(0, {"track_name": song, "artist_name": artist})
+    unique = {}
     for params in queries:
-        check()
-        try:
-            with requests.get(
-                "https://lrclib.net/api/search",
-                params=params,
-                headers=headers,
-                timeout=(3, 10),
-                allow_redirects=False,
-                stream=True,
-            ) as response:
-                if response.status_code != 200:
-                    continue
-                body = bytearray()
-                for chunk in response.iter_content(65536):
-                    check()
-                    body.extend(chunk)
-                    if len(body) > 2_000_000:
-                        return None
-            parsed = response.json() if not body else None
-        except (requests.RequestException, ValueError):
-            continue
-        if parsed is None:
-            try:
-                parsed = json.loads(body.decode("utf-8"))
-            except (UnicodeError, ValueError):
-                continue
-        if isinstance(parsed, list) and parsed:
-            items = parsed
+        records = _lrclib_search(params, check)
+        if records is None:
             break
-    if not items:
-        return None
-
-    song_key = identity_text(song)
-    version_key = identity_text(version)
-    scored = []
-    seen_texts = set()
-    for item in items[:20]:
-        if not isinstance(item, dict) or item.get("instrumental"):
-            continue
-        track = str(item.get("trackName") or "").strip()
-        cand_artist = str(item.get("artistName") or "").strip()
-        album = str(item.get("albumName") or "").strip()
-        plain = str(item.get("plainLyrics") or "").strip()
-        synced = str(item.get("syncedLyrics") or "").strip()
-        text = plain or (_strip_lrc_timestamps(synced) if synced else "")
-        if not track or not text or len(text) > 10000:
-            continue
-        track_key = identity_text(track)
-        if version_key:
-            haystack = identity_text(f"{track} {album}")
-            if song_key not in track_key or version_key not in haystack:
+        for item in records:
+            check()
+            candidate = _catalog_candidate(item, song, artist, version)
+            if not candidate:
                 continue
-        elif track_key != song_key:
-            continue
-        artist_state = _artist_match_state(cand_artist, artist)
-        if artist and artist_state == "different":
-            continue
-        text_sig = identity_text(text)
-        if text_sig in seen_texts:
-            continue
-        seen_texts.add(text_sig)
-        item_id = item.get("id")
-        source_url = f"https://lrclib.net/api/get/{item_id}" if item_id else "https://lrclib.net"
-        source_title = f"{track} - {cand_artist} (LRCLIB)" if cand_artist else f"{track} (LRCLIB)"
-        cand_version = album if version_key and version_key in identity_text(album) else ""
-        match_rank = 2 if artist_state == "match" else 1 if artist_state in ("partial", "not_requested") else 0
-        scored.append((
-            (match_rank, 1 if synced else 0, len(text)),
-            {
-                "song": track,
-                "artist": cand_artist,
-                "version": cand_version,
-                "text": text,
-                "status": "lyrics_found",
-                "sources": [{"title": source_title, "url": source_url}],
-                "matches": {
-                    "artist": "match" if artist_state == "match" else "unknown" if artist_state in ("partial", "unknown") else artist_state,
-                    "version": "match" if version_key else "not_requested",
-                },
-            },
-        ))
-    if not scored:
+            key = (identity_text(candidate["text"]), frozenset(_artist_tokens(candidate["artist"])),
+                   candidate.get("duration"), candidate["version"])
+            lrc = candidate.get("synced_lrc", "")
+            priority = (bool(lrc), bool(re.search(r"<\d+:", lrc)), item.get("hasWordSync") is True)
+            if key not in unique or priority > unique[key][0]:
+                unique[key] = priority, candidate, item
+        if unique:
+            break
+    if not unique:
         return None
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    candidates = [cand for _, cand in scored[:5]]
+    candidates = []
+    for _, candidate, item in unique.values():
+        check()
+        length = candidate.get("duration")
+        if item.get("hasWordSync") is True and length and (not duration or abs(duration - length) <= 2):
+            lrc = _lyricsfile_lrc(item.get("lyricsfile"), candidate["text"], min(duration or length, length))
+            if lrc:
+                candidate["synced_lrc"] = lrc
+        candidates.append(candidate)
+    candidates.sort(key=lambda c: (_recording_rank(c, duration, artist), -len(c["text"])))
     top = candidates[0]
     check()
     return {
-        "song": top["song"],
-        "artist": top["artist"],
-        "requested_artist": artist,
-        "requested_version": version,
-        "artist_match": top["matches"]["artist"],
-        "provider": "LRCLIB",
-        "status": "lyrics_found",
+        "song": top["song"], "artist": top["artist"], "requested_artist": artist, "requested_version": version,
+        "artist_match": top["matches"]["artist"], "provider": "LRCLIB", "status": "lyrics_found",
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
-        "text": top["text"],
-        "retrieved_text": top["text"],
-        "sources": top["sources"],
-        "candidates": candidates,
-        "reviewed": False,
+        "text": top["text"], "retrieved_text": top["text"], "sources": top["sources"],
+        "candidates": candidates, "reviewed": False,
     }
+
+
+def _same_lyrics(first, other):
+    a, b = (re.sub(r"\W", "", identity_text(text)) for text in (first, other))
+    return a == b or SequenceMatcher(None, a, b).ratio() >= .97
+
+
+def select_lyrics(found: dict, duration: float) -> dict | None:
+    candidates = [
+        item for item in found.get("candidates", [found])
+        if item.get("status") == "lyrics_found" and item.get("sources") and item.get("text", "").strip()
+        and all(value in ("match", "not_requested") for value in item.get("matches", {}).values())
+    ]
+    if not candidates:
+        return None
+    close = [item for item in candidates if "duration" in item and abs(item["duration"] - duration) <= 2]
+    choices = close or candidates
+    artist = found.get("requested_artist", "")
+    if artist:
+        exact = [item for item in choices if _artist_tokens(item.get("artist", "")) == _artist_tokens(artist)]
+        choices = exact or choices
+    best = min(choices, key=lambda item: _recording_rank(item, duration, artist))
+    if close and len({frozenset(_artist_tokens(c.get("artist", ""))) for c in choices}) == 1:
+        strongest = _recording_rank(best, duration, artist)
+        choices = [item for item in choices if _recording_rank(item, duration, artist) == strongest]
+    if any(item is not best and not _same_lyrics(best["text"], item["text"]) for item in choices):
+        return None
+    selected = dict(best)
+    if not close:
+        selected.pop("synced_lrc", None)
+    return selected
 
 
 def page_artists(page: LyricPage) -> list[str]:
@@ -412,13 +679,14 @@ def moegirl_reference(song: str, artist: str = "", url: str | None = None, check
             raise RuntimeError("无法读取百科页面，请在浏览器打开后导入 TXT") from None
         return None
     title = "".join(page.title).strip() or "".join(page.document_title).split(" - 萌娘百科")[0].strip()
-    text = "\n\n".join(block for block in page.blocks if block)
-    if not text or not title or (not explicit and title.replace(" ", "") != song.replace(" ", "")):
+    raw_text = "\n\n".join(block for block in page.blocks if block)
+    text, _ = _clean_lyrics(raw_text) if len(raw_text) <= 20000 else ("", "")
+    if not text or len(text) > 10000 or not title or (not explicit and identity_text(title) != identity_text(song)):
         if explicit:
             raise RuntimeError("页面中未找到可提取的歌词段落，请核对词条或导入 TXT")
         return None
     artists = page_artists(page)
-    artist_match = bool(artist) and identity_text(artist) in {identity_text(name) for name in artists}
+    artist_match = _artist_match_state(" / ".join(artists), artist) == "match"
     if artist and not artist_match and not explicit:
         return None
     check()
@@ -431,7 +699,7 @@ def moegirl_reference(song: str, artist: str = "", url: str | None = None, check
         "status": "lyrics_found",
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
         "text": text,
-        "retrieved_text": text,
+        "retrieved_text": raw_text,
         "sources": [{"title": title + " - 萌娘百科", "url": url}],
         "reviewed": False,
     }
@@ -601,17 +869,14 @@ def search_candidates(result, sources: list[dict], song: str, artist: str, versi
         metadata = {name: row.get(name, "") for name in ("song", "artist", "version")}
         if any(not isinstance(value, str) or len(value) > 300 for value in metadata.values()):
             continue
+        if metadata["song"] and not _track_matches(metadata["song"], song, metadata["version"]):
+            continue
+        text, _ = _clean_lyrics(text)
+        if not text:
+            continue
         matches = {
-            name: (
-                "not_requested"
-                if not requested
-                else "unknown"
-                if not metadata[name]
-                else "match"
-                if identity_text(metadata[name]) == identity_text(requested)
-                else "different"
-            )
-            for name, requested in (("artist", artist), ("version", version))
+            "artist": _artist_match_state(metadata["artist"], artist),
+            "version": _version_state(metadata["version"], version),
         }
         candidates.append({
             **metadata,
@@ -621,23 +886,33 @@ def search_candidates(result, sources: list[dict], song: str, artist: str, versi
             "sources": evidence,
             "matches": matches,
         })
-    return sorted(candidates, key=lambda candidate: sum(value == "match" for value in candidate["matches"].values()), reverse=True)
+    return sorted(candidates, key=lambda candidate: (
+        "different" in candidate["matches"].values(), -list(candidate["matches"].values()).count("match"),
+    ))
 
 
 # Retrieve sourced lyric candidates across Moegirl, LRCLIB, and configured web-search LLMs.
-def search_reference(config: dict, song: str, artist: str, check=lambda: None, *, version: str = "") -> dict:
+def search_reference(config: dict, song: str, artist: str, check=lambda: None, *,
+                     version: str = "", duration: float = 0, catalog_checked: bool = False) -> dict:
     song, artist, version = song.strip(), artist.strip(), version.strip()
     if not song or len(song) > 300 or len(artist) > 300 or len(version) > 120:
         raise ValueError("请填写歌名（歌名与歌手各不超过 300 字）")
+    check()
+    if duration and not catalog_checked:
+        reference = lrclib_reference(song, artist, version=version, check=check, duration=duration)
+        if reference:
+            return reference
     if not version and re.search(r"[\u3400-\u9fff]", song):
         reference = moegirl_reference(song, artist, check=check)
         if reference:
             reference["candidates"] = search_candidates(reference, reference["sources"], song, artist, version)
             return reference
-    reference = lrclib_reference(song, artist, version=version, check=check)
-    if reference:
-        return reference
+    if not duration and not catalog_checked:
+        reference = lrclib_reference(song, artist, version=version, check=check)
+        if reference:
+            return reference
 
+    check()
     provider = config["provider"]
     search = config["search_provider"] if provider == "DeepSeek" else provider
     if search not in PROVIDERS:
@@ -658,6 +933,7 @@ def search_reference(config: dict, song: str, artist: str, check=lambda: None, *
         "或 not_found；text 为歌词或缺失说明。不要将无关页面作为依据。"
     )
     candidate_instruction = (
+        "只保留原唱实际唱出的文字，保留原曲中的多语混唱和声部，不包含附加译文、罗马音、制作人员署名和时间标签。"
         "同时返回 candidates 数组，最多 5 个实际找到的不同歌曲版本；每项包含 song、artist、version、status、text、source_urls。"
         "source_urls 必须是本次联网检索实际引用的来源。歌手或版本无法核实时留空，不得把用户条件冒充已核实元数据。"
         "区分录音室、Live、翻唱、短版；只有确实取得歌词的项使用 lyrics_found。"
@@ -763,6 +1039,7 @@ def search_reference(config: dict, song: str, artist: str, check=lambda: None, *
             "sources": sources,
             "reviewed": False,
             "status": status,
+            "requested_artist": artist,
             "requested_version": version,
             "candidates": search_candidates(result, sources, song, artist, version),
         }
@@ -785,6 +1062,10 @@ def search_reference(config: dict, song: str, artist: str, check=lambda: None, *
             if not isinstance(reference["text"], str) or not reference["text"].strip():
                 raise RuntimeError("DeepSeek 未返回可用的歌词整理结果")
             reference["organizer"] = {"provider": provider, "model": ds["model"]}
+        if status == "lyrics_found":
+            reference["text"], _ = _clean_lyrics(reference["text"])
+            if not reference["candidates"] or not reference["text"]:
+                reference["status"] = "unverified"
         check()
         return reference
     except (KeyError, TypeError, IndexError, AttributeError):

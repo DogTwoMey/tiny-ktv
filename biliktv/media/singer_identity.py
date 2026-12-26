@@ -11,10 +11,10 @@ import numpy as np
 
 from ..core.config import Runner
 from ..core.models import model_path
+from .timbre import ENCODER_FILES
 
 SCORE_TYPE = "uncalibrated_cosine_similarity"
 STATUSES = {"known_identity", "unknown_identity", "overlap_detected", "insufficient_evidence"}
-ENCODERS = ("sony-byol", "3dspeaker-fusion", "3dspeaker-eres2netv2", "3dspeaker-campplus")
 
 
 # region Reference library
@@ -46,9 +46,11 @@ def match_settings(value):
     if type(top_k) is not int or not 1 <= top_k <= 64:
         raise ValueError("top_k 须为 1–64 的整数")
     encoder = value.get("encoder", "3dspeaker-fusion")
-    if encoder not in ENCODERS:
+    if encoder == "sony-byol":
+        raise ValueError("请切换到 3dspeaker-fusion，并重新校准身份匹配的 threshold 和 margin")
+    if not isinstance(encoder, str) or encoder not in ENCODER_FILES:
         raise ValueError("不支持的身份编码器配置")
-    settings.update(top_k=top_k, encoder=encoder, encoder_explicit="encoder" in value,
+    settings.update(top_k=top_k, encoder=encoder,
                     calibration_status="user_configured",
                     calibration_id=str(value.get("calibration_id", ""))[:200])
     return settings
@@ -212,39 +214,11 @@ def file_digest(path, runner=None):
     return digest.hexdigest()
 
 
-def model_file(model_root):
-    root = Path(model_root).resolve()
-    for path in (root / "model.ts", root / "byol/model.ts"):
-        if path.is_file():
-            return path
-    raise ValueError("唱声身份模型尚未准备：请将官方 44.1 kHz TorchScript model.ts 放入模型目录")
-
-
-def _select_runtime_encoder(settings, model_root):
-    encoder = settings.get("encoder", "3dspeaker-fusion")
-    if settings.get("encoder_explicit") or model_root is None:
-        return encoder
-    # Preserve compatibility when a custom model_root explicitly supplies a Sony TorchScript file.
-    root = Path(model_root).resolve()
-    default_root = model_path("singer-identity/byol/model.ts").parent.parent.resolve()
-    if root != default_root and any((root / rel).is_file() for rel in ("model.ts", "byol/model.ts")):
-        return "sony-byol"
-    return encoder
-
-
-def model_files(model_root, encoder="3dspeaker-fusion"):
-    if encoder == "sony-byol":
-        return [model_file(model_root)]
-    from .timbre import CAMPPLUS_FILE, ERES2NETV2_FILE
-    needed = (
-        (ERES2NETV2_FILE, CAMPPLUS_FILE) if encoder == "3dspeaker-fusion" else
-        (ERES2NETV2_FILE,) if encoder == "3dspeaker-eres2netv2" else
-        (CAMPPLUS_FILE,)
-    )
-    resolved = [model_path(name) for name in needed]
-    if any(not path.is_file() for path in resolved):
-        raise ValueError("同性别音色模型尚未准备，请在设置页一键下载「同性别音色区分」模型")
-    return [path.resolve() for path in resolved]
+def model_files(model_root, encoder):
+    return [
+        (Path(model_root) / Path(name).name if model_root is not None else model_path(name)).resolve()
+        for name in ENCODER_FILES[encoder]
+    ]
 
 
 def analyze_identities(project, vocals, manifest_path, model_root=None, runner=None,
@@ -257,20 +231,16 @@ def analyze_identities(project, vocals, manifest_path, model_root=None, runner=N
     library_digest = file_digest(manifest_path, runner)
     library = load_library(manifest_path, reference_root)
     events = cue_events(project)
-    explicit_root = model_root or os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT")
-    encoder = _select_runtime_encoder(library["settings"], explicit_root)
-    public_settings = {k: v for k, v in library["settings"].items() if k != "encoder_explicit"}
-    public_settings["encoder"] = encoder
-    default_root = model_path("singer-identity/byol/model.ts").parent.parent
-    root = explicit_root or default_root
-    if not os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT") and Path(root).resolve() == default_root.resolve():
-        from ..core.models import CATALOG, prepare
+    settings = library["settings"]
+    weights = model_files(model_root, settings["encoder"])
+    if not all(path.is_file() for path in weights):
+        if model_root is not None:
+            raise ValueError("请将 --model-root 指向含有所选 3D-Speaker ONNX 权重的目录")
+        from ..core.models import prepare
 
-        catalog_id = "sony-singer-identity" if encoder == "sony-byol" else "3dspeaker-timbre"
-        if not all(model_path(f[0]).is_file() for f in CATALOG[catalog_id]["files"]):
-            progress("准备本地声纹匹配模型…")
-            prepare(catalog_id, check=runner.check)
-    weights = model_files(root, encoder)
+        progress("准备本地声纹匹配模型…")
+        prepare("3dspeaker-timbre", check=runner.check)
+        weights = model_files(None, settings["encoder"])
     paths = {vocals, manifest_path, *weights, *(Path(item["path"]) for item in library["references"])}
     progress("核验身份参考库与人声音轨…")
     hashes = {str(path): file_digest(path, runner) for path in paths}
@@ -280,10 +250,8 @@ def analyze_identities(project, vocals, manifest_path, model_root=None, runner=N
     worker = Path(__file__).with_name("singer_identity_worker.py")
     with tempfile.TemporaryDirectory(prefix="biliktv-identity-") as temporary:
         request, target = Path(temporary) / "request.json", Path(temporary) / "result.json"
-        payload = {**library, "settings": public_settings, "events": events, "vocals": str(vocals),
-                   "duration": project["duration"], "model": str(weights[0])}
-        if encoder != "sony-byol":
-            payload.update(models=[str(item) for item in weights], encoder=encoder)
+        payload = {**library, "events": events, "vocals": str(vocals),
+                   "duration": project["duration"], "models": [str(item) for item in weights]}
         request.write_text(json.dumps(payload), encoding="utf-8")
         progress("使用本地唱声身份编码器匹配多参考片段…")
         runner.run([python, str(worker), str(request), str(target)], cwd=Path(temporary))
@@ -306,7 +274,7 @@ def analyze_identities(project, vocals, manifest_path, model_root=None, runner=N
         ",".join(hashes[str(item)] for item in weights).encode("ascii")
     ).hexdigest()
     result["receipt"].update(library_sha256=hashes[str(manifest_path)], vocals_sha256=hashes[str(vocals)],
-                             model_sha256=model_sha, settings=public_settings,
+                             model_sha256=model_sha, settings=settings,
                              score_type=SCORE_TYPE, score_is_probability=False,
                              aggregation="mean_top_2_reference_cosine; mean_query_windows; max_reference_windows",
                              overlap_method="lyric_intervals_or_existing_annotation",
@@ -320,20 +288,17 @@ def main():
     parser.add_argument("project", type=Path)
     parser.add_argument("vocals", type=Path)
     parser.add_argument("library", type=Path)
-    parser.add_argument("--model-root", type=Path)
+    parser.add_argument("--model-root", type=Path, help="3D-Speaker ONNX 权重所在目录")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     library = load_library(args.library)
-    explicit_root = args.model_root or os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT")
-    encoder = _select_runtime_encoder(library["settings"], explicit_root)
-    root = explicit_root or model_path("singer-identity/byol/model.ts").parent.parent
     protected = [args.project, args.vocals, args.library,
-                 *model_files(root, encoder),
+                 *model_files(args.model_root, library["settings"]["encoder"]),
                  *(Path(item["path"]) for item in library["references"])]
-    if any(args.output.resolve() == path.resolve() or (args.output.exists() and args.output.samefile(path))
+    if any(args.output.resolve() == path.resolve() or (args.output.exists() and path.exists() and args.output.samefile(path))
            for path in protected):
         raise ValueError("输出文件不得覆盖工程、模型或参考素材")
-    result = analyze_identities(read_json(args.project), args.vocals, args.library, root)
+    result = analyze_identities(read_json(args.project), args.vocals, args.library, args.model_root)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", suffix=".json", dir=args.output.parent, encoding="utf-8", delete=False) as handle:
         temporary = Path(handle.name)

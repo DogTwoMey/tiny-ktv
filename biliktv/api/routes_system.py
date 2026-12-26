@@ -15,7 +15,7 @@ from ..core.system import check_windows_update, clean_files, diagnostic_report, 
 from ..lyrics import lyrics_api
 from ..lyrics.subtitles import font_catalog
 from .context import AppContext, get_ctx
-from .schemas import CleanupInput, LyricsConfigInput, SearchInput
+from .schemas import CleanupInput, HyperSyncConsent, LyricsConfigInput, SearchInput
 
 router = APIRouter()
 WINDOWS_VERSION = __version__ if sys.platform == "win32" and runtime_config.PACKAGED else None
@@ -114,7 +114,7 @@ def restore_cleanup(identifier: str, ctx: AppContext = Depends(get_ctx)):
 @router.get("/api/capabilities")
 def capabilities(
     ctx: AppContext = Depends(get_ctx),
-    check: Literal["align", "gender", "voices", "references", "retry"] | None = None,
+    check: Literal["align", "align-words", "gender", "voices", "references", "retry"] | None = None,
     target: str = "",
 ):
     dependencies = ctx.studio.ai_dependencies()
@@ -138,6 +138,11 @@ def capabilities(
         "output": {"stage": True, "obs_browser": True, "dlna": bool(ctx.cast_url)},
         "export": ["video", "audio", "stems", "project"],
     }
+
+
+@router.post("/api/models/hypersync/consent")
+def hypersync_consent(value: HyperSyncConsent, ctx: AppContext = Depends(get_ctx)):
+    return ctx.model_downloads.set_hypersync_consent(value.noncommercial, value.revision)
 
 
 @router.post("/api/models/{identifier}/download", status_code=202)
@@ -230,5 +235,8 @@ def save_lyrics_config(value: LyricsConfigInput, ctx: AppContext = Depends(get_c
 
 @router.post("/api/lyrics/search")
 def search_lyrics(value: SearchInput):
-    return lyrics_api.search_reference(lyrics_api.load_config(), value.song, value.artist, version=value.version)
+    found = lyrics_api.search_reference(
+        lyrics_api.load_config(), value.song, value.artist, version=value.version, duration=value.duration,
+    )
+    return {**found, "candidates": found["candidates"][:5]}
 # endregion

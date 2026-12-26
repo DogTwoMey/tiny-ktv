@@ -126,7 +126,8 @@ try
                             var a = audio.OrderByDescending(a => a.Id).First();
                             await MediaDownload.Fetch(v.BaseAddress, v.BackupUrl, Path.Combine(dir, "video.m4s"), ct);
                             await MediaDownload.Fetch(a.BaseAddress, a.BackupUrl, Path.Combine(dir, "audio.m4s"), ct);
-                            result = new { title = video.Title, video = Path.Combine(dir, "video.m4s"),
+                            result = new { title = video.Title, description = video.Desc, part = video.Pages!.Count > 1 ? page.Part : null,
+                                video = Path.Combine(dir, "video.m4s"),
                                 audio = Path.Combine(dir, "audio.m4s"), width = v.Width, height = v.Height, quality = v.Id };
                         }
                         else
@@ -139,7 +140,8 @@ try
                                 await MediaDownload.Fetch(segment.SourceAddress, segment.BackupUrl, path, ct);
                                 segments.Add(path);
                             }
-                            result = new { title = video.Title, segments, quality = play.Quality };
+                            result = new { title = video.Title, description = video.Desc, part = video.Pages!.Count > 1 ? page.Part : null,
+                                segments, quality = play.Quality };
                         }
                     }
                     break;

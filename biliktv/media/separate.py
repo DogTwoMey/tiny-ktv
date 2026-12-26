@@ -11,17 +11,21 @@ from pathlib import Path
 from ..core.config import DATA_ROOT, MODEL_ROOT, PACKAGED
 from ..core.models import (
     CATALOG, GENDER_MODEL, KARAOKE_FILES, KARAOKE_MODEL, VOCAL_FILES, VOCAL_MODEL,
-    ensure_file, model_lock, prepare, sha256,
+    ensure_file, model_lock, sha256,
 )
 
 
-def _packaged_models(need_gender, need_karaoke):
+def _required_files(need_gender, need_karaoke, *, reuse_vocals=False):
     groups = ["vocal"]
     if need_gender:
         groups.append("gender")
     if need_karaoke:
         groups.append("karaoke")
-    files = {name: (url, size, digest) for group in groups for name, url, size, digest in CATALOG[group]["files"]}
+    return {name: (url, size, digest) for group in groups for name, url, size, digest in CATALOG[group]["files"]
+            if not reuse_vocals or name != VOCAL_MODEL}
+
+
+def _packaged_models(files):
     manifest_path = MODEL_ROOT / "manifest.json"
     if not manifest_path.exists() and not manifest_path.is_symlink():
         cache = DATA_ROOT / ".models"
@@ -37,9 +41,7 @@ def _packaged_models(need_gender, need_karaoke):
     if not isinstance(manifest, dict) or not files.keys() <= manifest.keys():
         raise RuntimeError(invalid)
     for name, info in manifest.items():
-        if name == GENDER_MODEL and not need_gender:
-            continue
-        if name == KARAOKE_MODEL and not need_karaoke:
+        if name in (VOCAL_MODEL, GENDER_MODEL, KARAOKE_MODEL) and name not in files:
             continue
         if not isinstance(info, dict) or Path(name).name != name:
             raise RuntimeError(invalid)
@@ -54,11 +56,14 @@ def _packaged_models(need_gender, need_karaoke):
 
 def prepare_models(mode="all", *, split_harmony=False):
     models = MODEL_ROOT
-    need_gender = mode in ("male", "female", "roles")
-    need_karaoke = split_harmony or mode == "harmony"
+    need_gender = mode in ("male", "female", "roles", "singers")
+    need_karaoke = split_harmony or mode in ("harmony", "backing")
+    files = _required_files(need_gender, need_karaoke, reuse_vocals=mode in ("backing", "singers"))
     if PACKAGED:
-        return _packaged_models(need_gender, need_karaoke)
+        return _packaged_models(files)
     for filename, spec in ((VOCAL_MODEL, VOCAL_FILES[0]), (KARAOKE_MODEL, KARAOKE_FILES[-1])):
+        if filename not in files:
+            continue
         installed = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Ultimate Vocal Remover/models/MDX_Net_Models" / filename
         target = models / filename
         if installed.is_file() and not target.exists():
@@ -67,12 +72,8 @@ def prepare_models(mode="all", *, split_harmony=False):
                     partial = target.with_suffix(target.suffix + ".part")
                     shutil.copyfile(installed, partial)
                     partial.replace(target)
-    if need_gender:
-        prepare("gender")
-    if need_karaoke:
-        prepare("karaoke")
-    if not need_gender and not need_karaoke:
-        prepare("vocal")
+    for name, (url, size, digest) in files.items():
+        ensure_file(models / name, url, size, digest, name=name)
     return models
 
 
@@ -118,7 +119,6 @@ def create_separator(work, models, device, quality="standard"):
     """Create the shared release and benchmark separator with an explicit device."""
     from audio_separator.separator import Separator
 
-    # NOTE: BS-Roformer uses 8s global attention chunks (YAML default overlap=2); native FP16 cuts CUDA latency ~3x.
     use_fp16 = device.type == "cuda"
     roformer_overlap = 4 if quality == "quality" else 2
     separator = Separator(
@@ -156,15 +156,18 @@ def create_separator(work, models, device, quality="standard"):
 
     separator.torch_device = device
     separator.torch_device_cpu = torch.device("cpu")
-    separator.onnx_execution_provider = ["CUDAExecutionProvider" if device.type == "cuda" else "CPUExecutionProvider"]
+    separator.onnx_execution_provider = (
+        [("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"})]
+        if device.type == "cuda" else ["CPUExecutionProvider"]
+    )
     return separator
 
 
 def separation_model(mode, model_id=None):
-    if mode == "harmony":
+    if mode in ("harmony", "backing"):
         allowed = {"karaoke", "gender"}
         expected = "karaoke"
-    elif mode in ("male", "female", "roles"):
+    elif mode in ("male", "female", "roles", "singers"):
         allowed = {"gender"}
         expected = "gender"
     else:
@@ -173,6 +176,21 @@ def separation_model(mode, model_id=None):
     if model_id is not None and model_id not in allowed:
         raise ValueError("所选模型未接入该声部分离方式")
     return model_id or expected
+
+
+def _split_mdx(model, audio, work, names):
+    import numpy as np
+    import soundfile as sf
+
+    mix = model.prepare_mix(str(audio))
+    peak = float(np.max(np.abs(mix)))
+    # NOTE: audio-separator 0.47.0 scales only the primary estimate by the input peak before subtraction.
+    primary = model.demix(mix / peak) * (peak * model.compensate) if peak else np.zeros_like(mix)
+    if primary.shape != mix.shape or not np.isfinite(primary).all():
+        raise RuntimeError("人声分离结果含无效采样或长度不匹配")
+    outputs = {key.lower(): work / f"{value}.wav" for key, value in names.items()}
+    sf.write(outputs[model.primary_stem_name.lower()], primary.T, model.sample_rate, subtype="FLOAT")
+    sf.write(outputs[model.secondary_stem_name.lower()], (mix - primary).T, model.sample_rate, subtype="FLOAT")
 
 
 def _mix_stems(base_path, extra_paths, target_path):
@@ -198,12 +216,13 @@ def separate(source, work, mode, quality="standard", model_id=None, split_harmon
 
     if isinstance(model_id, str) and not model_id:
         model_id = None
-    if mode not in ("all", "male", "female", "roles", "harmony") or quality not in ("standard", "quality"):
+    if mode not in ("all", "male", "female", "roles", "singers", "harmony", "backing") or quality not in ("standard", "quality"):
         raise ValueError("未知分离模式或质量设置")
     selected_model = separation_model(mode, model_id)
-    want_harmony = bool(split_harmony or mode == "harmony" or selected_model == "karaoke")
+    want_harmony = bool(split_harmony or mode in ("harmony", "backing") or selected_model == "karaoke")
     want_gender = bool(mode in ("male", "female", "roles") or selected_model == "gender")
-    models = prepare_models("roles" if want_gender else mode, split_harmony=want_harmony)
+    preparation = "roles" if want_gender and mode not in ("singers", "backing") else mode
+    models = prepare_models(preparation, split_harmony=want_harmony)
     device, fallback = select_device()
     source_info = sf.info(source)
     receipt = {
@@ -217,7 +236,7 @@ def separate(source, work, mode, quality="standard", model_id=None, split_harmon
             "frames": source_info.frames,
             "channels": source_info.channels,
         },
-        "output_encoding": source_info.subtype,
+        "output_encoding": source_info.subtype if mode == "singers" else "FLOAT",
         "parameters": {
             "mdx_overlap": .5 if quality == "quality" else .25,
             "mdx_denoise": quality == "quality",
@@ -227,23 +246,34 @@ def separate(source, work, mode, quality="standard", model_id=None, split_harmon
         "stages": [],
     }
     separator = create_separator(work, models, device, quality)
+    files = _required_files(want_gender, want_harmony)
 
     def run_model(filename, audio, names):
         started = time.perf_counter()
         separator.load_model(model_filename=filename)
         backend = verify_model_device(separator)
         loaded = time.perf_counter()
-        separator.separate(str(audio), custom_output_names=names)
+        if filename in (VOCAL_MODEL, KARAOKE_MODEL):
+            _split_mdx(separator.model_instance, audio, work, names)
+        else:
+            separator.separate(str(audio), custom_output_names=names)
         finished = time.perf_counter()
         receipt["stages"].append({
             "model": filename,
-            "sha256": sha256(models / filename),
+            "sha256": files[filename][2],
             "backend": backend,
             "seconds": finished - started,
             "load_seconds": loaded - started,
             "inference_seconds": finished - loaded,
         })
         (work / "inference.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+
+    if mode == "singers":
+        run_model(GENDER_MODEL, source, {"Male": "male", "Female": "female"})
+        return
+    if mode == "backing":
+        run_model(KARAOKE_MODEL, source, {"Vocals": "lead_vocals", "Instrumental": "harmony"})
+        return
 
     run_model(VOCAL_MODEL, source, {"Instrumental": "instrumental", "Vocals": "vocals"})
     instrumental = work / "instrumental.wav"

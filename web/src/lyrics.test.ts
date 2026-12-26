@@ -14,6 +14,9 @@ import {
   singerTimelineColor,
   timingWarning,
   alignmentHighlight,
+  canFillWordTiming,
+  sameTimingLine,
+  sameTimingTarget,
   confirmCue,
   cueNeedsReview,
   alignedReferenceCues,
@@ -40,6 +43,31 @@ const cue: Cue = {
   reviewed: true,
 };
 describe("lyric playback and edits", () => {
+  it("only fills missing timing for the same confirmed line and voice", () => {
+    const line = { ...cue, reviewed: false, words: undefined, alignment: { estimated: true } };
+    const target = confirmCue(line);
+    expect(canFillWordTiming(target)).toBe(true);
+    expect(sameTimingTarget({ ...target }, target)).toBe(true);
+    for (const changed of [undefined, { ...target, start: 0 }, { ...target, end: 4 },
+      { ...target, singer_id: "other" }, editCue(target, "早安", 1, 3)]) {
+      if (changed) expect(sameTimingLine(changed, target)).toBe(false);
+      expect(sameTimingTarget(changed, target)).toBeFalsy();
+    }
+    expect(sameTimingTarget({ ...target, role: "female" }, target)).toBe(false);
+    expect(canFillWordTiming(line)).toBe(false);
+    expect(canFillWordTiming(cue)).toBe(false);
+    expect(canFillWordTiming({ ...target, timing_blocks: cue.words })).toBe(false);
+    expect(canFillWordTiming({ ...target, word_timing_source: "manual" })).toBe(false);
+  });
+
+  it("accepts refined ruby from timing but protects edits made while waiting", () => {
+    const target = { ...cue, words: undefined, tokens: parseNotation("{送っ|おくっ}て") };
+    const timed = { ...target, tokens: parseNotation("{送|おく}って") };
+    expect(sameTimingLine(timed, target)).toBe(true);
+    expect(sameTimingTarget(timed, target)).toBe(false);
+    expect(sameTimingLine({ ...timed, role: "female" }, target)).toBe(false);
+  });
+
   it("reflows existing lyrics without losing acoustic gaps, ruby, roles or text", () => {
     const row: Cue = { start: .5, end: 4, tokens: [{ text: "你", ruby: "nǐ" }, { text: "好世界", ruby: "" }],
       words: [{ text: "你好", start: 1, end: 2 }, { text: "世界", start: 2.5, end: 3.5 }],
@@ -173,6 +201,16 @@ describe("lyric playback and edits", () => {
     expect(result[0].pieces).toEqual([{ text: "你", fill: 1 }]);
     expect(result[1].pieces).toEqual([{ text: "好", fill: 0 }]);
   });
+  it("starts a ruby glyph on its own beat when the preceding token owns the space", () => {
+    const line = {
+      ...cue,
+      tokens: parseNotation("あ {肩|かた}"),
+      words: [{ text: "あ", start: 0, end: 1 }, { text: " 肩", start: 1, end: 2 }],
+    };
+    const [left, right] = timedTokens(line, 1.25);
+    expect(left.pieces.map((p) => p.text).join("")).toBe("あ ");
+    expect(right.pieces).toEqual([{ text: "肩", fill: .25 }]);
+  });
   it("imports repeated LRC tags and rejects ambiguous or out-of-range timing", () => {
     const cues = parseLrc("[00:01.00][00:03.00]你好\n[00:04.00]世界", 6);
     expect(cues.map((row) => [row.start, row.end])).toEqual([
@@ -183,6 +221,33 @@ describe("lyric playback and edits", () => {
     expect(cues.every((row) => !row.reviewed && !row.words)).toBe(true);
     expect(() => parseLrc("[00:01]a\n[00:01]b", 6)).toThrow();
     expect(() => parseLrc("[00:08]a", 6)).toThrow();
+  });
+  it("keeps repeated word LRC offsets, ruby, and silent gaps through playback", () => {
+    const [first, middle, last] = parseLrc(
+      "[offset:+125]\n[00:01][00:05]<00:01.2>{明日|あす}<00:01.555><00:01.9>へ<00:02>\n[00:03]雲", 10,
+    );
+    expect(first).toMatchObject({
+      start: 1.125, end: 2.125, tokens: parseNotation("{明日|あす}へ"), word_timing_source: "synced_lrc",
+      words: [{ text: "明日", start: 1.325, end: 1.68 }, { text: "へ", start: 2.025, end: 2.125 }],
+    });
+    expect(middle.words).toBeUndefined();
+    expect(last.words).toEqual([{ text: "明日", start: 5.325, end: 5.68 }, { text: "へ", start: 6.025, end: 6.125 }]);
+    expect(timedTokens(first, 1.8).map(t => t.pieces[0].fill)).toEqual([1, 0]);
+  });
+  it("ends the last word on an explicit LRC clear marker without adding empty rows", () => {
+    const rows = parseLrc("[offset:-50]\n[00:00]\n[00:01]青<00:01.4>草\n[00:02]\n[00:06]\n[00:06]袅袅\n[00:07]", 10);
+    expect(rows.map(row => row.end)).toEqual([1.95, 6.95]);
+    expect(rows[0].words?.at(-1)?.end).toBe(1.95);
+    expect(() => parseLrc("[00:01]\n[00:02]", 10)).toThrow();
+  });
+  it("checks enhanced LRC intervals and counts visible characters after tag expansion", () => {
+    const [first] = parseLrc("[00:01]one <00:01.45> two<00:02> <00:02.3>three\n[00:03]four", 4);
+    expect(cueText(first)).toBe("one  two three");
+    expect(first.words?.at(-1)).toEqual({ text: "three", start: 2.3, end: 3 });
+    for (const line of ["<00:00.9>春", "春<00:03.1>", "春<00:01.5>风<00:01.4>", "春<00:01>风", "<00:61>春", "<00:01.2345>春"])
+      expect(() => parseLrc("[00:01]" + line + "\n[00:03]晴", 4)).toThrow();
+    const repeats = Array.from({ length: 21 }, (_, i) => "[00:" + i + "]").join("");
+    expect(() => parseLrc(repeats + "春".repeat(500), 25)).toThrow();
   });
   it("retains simultaneous male and female lyrics and rejects collisions in a singer lane", () => {
     const cues: Cue[] = [{ ...cue, role: "male" }, { ...cue, role: "female", start: 1.2, words: undefined }];
@@ -299,7 +364,7 @@ describe("lyric playback and edits", () => {
       reviewed: false,
       alignment: { uncertain: true, estimated: true, probability: 0 },
     };
-    expect(timingWarning(harmony)).toContain("和声防重叠");
+    expect(timingWarning(harmony)).toBe("和声时间待确认");
     expect(alignmentHighlight(harmony)).toBe("");
   });
   it("keeps harmony cues on an independent timing lane without shrinking overlapping regular lyrics", () => {

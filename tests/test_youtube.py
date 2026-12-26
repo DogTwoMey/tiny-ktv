@@ -106,6 +106,21 @@ def test_download_errors_are_safe(monkeypatch, tmp_path, response):
     assert "private" not in str(error.value)
 
 
+def test_download_retains_track_and_multiple_artists_without_description(tmp_path, monkeypatch):
+    session = youtube.YouTubeProvider().open_session(WATCH)
+
+    def download(args, **kwargs):
+        assert "track,artist,artists,description" in args[args.index("--print") + 1]
+        return json.dumps({"id": VIDEO_ID, "title": "Show", "track": "曲名", "artists": ["甲", "乙"],
+                           "description": "歌手：其他"}).encode()
+
+    monkeypatch.setattr(session.runner, "run", download)
+    (tmp_path / "youtube.mp4").write_bytes(b"fixture")
+    media = session.acquire(tmp_path)
+    assert (media["song"], media["artist"]) == ("曲名", "甲 / 乙")
+    assert "description" not in media
+
+
 def test_download_requires_complete_media(monkeypatch, tmp_path):
     session = youtube.YouTubeProvider().open_session(WATCH)
     monkeypatch.setattr(session.runner, "run", lambda *a, **kw: json.dumps({"id": VIDEO_ID, "title": "歌"}).encode())

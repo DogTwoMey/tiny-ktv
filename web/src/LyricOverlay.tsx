@@ -49,21 +49,21 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
     ...upcomingHarmony.map(cue => ({ cue, upcoming: true })),
   ];
 
-  const next = regularCues.find(cue => cue.start > lyricTime);
+  const nextIndex = regularCues.findIndex(cue => cue.start > lyricTime);
+  const next = regularCues[nextIndex];
   const split = (style?.layout ?? "ktv") === "ktv";
   const countdown = style?.countdown ?? true;
-  const opening = next && next === regularCues[0] && (style?.next_line || countdown) ? next : undefined;
   const timeToNext = next ? next.start - lyricTime : Infinity;
   const dots = (() => {
     if (!countdown || !next || lyricTime < 0 || timeToNext > 3) return 0;
-    if (!opening) {
-      const previousEnd = Math.max(...regularCues.slice(0, regularCues.indexOf(next)).map(cue => cue.end));
+    if (nextIndex > 0) {
+      const previousEnd = Math.max(...regularCues.slice(0, nextIndex).map(cue => cue.end));
       if (next.start - previousEnd <= 20) return 0;
     }
     return Math.ceil(timeToNext / Math.min(3, next.start) * 3);
   })();
   const previewAnchor = split && mainActive.length === 1 ? mainActive[0].end : lyricTime;
-  const showNext = !!style?.next_line && !opening && mainActive.length < 2 && !!next &&
+  const showNext = !!style?.next_line && nextIndex > 0 && mainActive.length < 2 &&
     next.start <= previewAnchor + NEXT_LINE_LEAD_SECONDS;
   const chords = project.harmony?.analysis?.segments || [];
   const rawChord = style?.show_chords ? chords.find(segment => segment.start <= lyricTime && lyricTime < segment.end && segment.quality !== "N") : undefined;
@@ -107,6 +107,8 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
     const harmony = isHarmonyCue(cue);
     const role = cue.role || "lead";
     const mode = style?.mode || "static";
+    const timed = !upcoming && mode === "karaoke" &&
+      (cue.words?.length || cue.timing_blocks?.length || (cue.reviewed && !cue.alignment?.estimated));
     const color = lyricHighlightColor(cue, project);
     const side = cueSide(cue);
     const rowClass = harmony
@@ -119,7 +121,7 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
           {singerLabel(cue, project)}
         </span>
       )}
-      {!upcoming && mode === "karaoke" && cue.words?.length ? timedTokens(cue, lyricTime).map((token, i) => {
+      {timed ? timedTokens(cue, lyricTime).map((token, i) => {
         const text = token.pieces.map((piece, j) => <span key={j} className="timed-word" style={{ "--fill": `${piece.fill * 100}%` } as CSSProperties}>{piece.text}</span>);
         return token.ruby ? <ruby key={i}>{text}<rt>{token.ruby}</rt></ruby> : <span key={i}>{text}</span>;
       }) : <span className={!upcoming && mode === "sweep" ? "timed-word" : ""} style={{ "--fill": `${(upcoming ? 0 : progress(cue.start, cue.end, lyricTime)) * 100}%`, color: !upcoming && mode !== "sweep" && (harmony || role !== "lead") ? color : undefined } as CSSProperties}>
@@ -140,13 +142,10 @@ export default function LyricOverlay({ project, settings, time, fontUrl }: Props
     {dots > 0 && <span className="lyric-countdown" style={{ color: style?.color || "#FFD54F" }}>
       {Array(dots).fill("●").join(" ")}
     </span>}
-    {opening ? renderCue(opening, true) : mainActive.length ? mainActive.map(cue => renderCue(cue)) : harmonyEntries.length > 0 ? (
+    {mainActive.length ? mainActive.map(cue => renderCue(cue)) : harmonyEntries.length > 0 ? (
       <div className="current-lyric harmony-main-spacer" aria-hidden="true" />
     ) : (
       !dots && <div className="current-lyric lyric-wait">♪</div>
-    )}
-    {opening && split && style?.next_line && regularCues.length > 1 && (
-      <div className="next-lyric" aria-hidden="true">&nbsp;</div>
     )}
     {showNext && <div className={`next-lyric lyric-side-${cueSide(next)}`} style={split ? { maxWidth: "82%" } : undefined}>
       {showLabel(next) && <span className="next-singer-label">{singerLabel(next, project)}</span>}

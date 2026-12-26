@@ -1,4 +1,5 @@
 """Workspace, job queue, media upload, and lyric project endpoints."""
+import asyncio
 import mimetypes
 from pathlib import Path
 import tempfile
@@ -15,9 +16,10 @@ from ..core.store import Conflict
 from ..core.preferences import JobRequest
 from ..lyrics.lyrics_api import is_configured as online_lyrics_configured
 from ..lyrics.subtitles import export_text, write_ass
+from ..media.sources import LocalSource
 from . import app as app_module
 from .context import AppContext, get_ctx
-from .schemas import AlignInput, LyricsInput, PathInput, SingerInput, TextInput, UploadInput
+from .schemas import AlignInput, LyricsInput, PathInput, SingerInput, TextInput, UploadInput, WordTimingInput
 
 MEDIA_SUFFIXES = {
     ".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".m4v", ".m4s",
@@ -95,7 +97,11 @@ async def _receive_upload(request: Request, ctx: AppContext, *, project: bool = 
             },
         )
         registered = True
-        return {"id": identifier, "title": Path(filename).stem}
+        result = {"id": identifier, "title": Path(filename).stem}
+        if not project:
+            metadata = await asyncio.to_thread(LocalSource.resolve, target, title=result["title"])
+            result.update(song=metadata["song"], artist=metadata["artist"])
+        return result
     finally:
         part.unlink(missing_ok=True)
         if not registered:
@@ -181,7 +187,14 @@ def save_project_route(identifier: str, value: dict, ctx: AppContext = Depends(g
 
 @router.post("/api/assets/{identifier}/lyrics")
 def import_lyrics(identifier: str, value: LyricsInput, ctx: AppContext = Depends(get_ctx)):
-    return ctx.studio.import_lyrics(identifier, value.text, value.reference, value.trust_master)
+    return ctx.studio.import_lyrics(identifier, value.text, value.reference, value.trust_master,
+                                    format=value.format, revision=value.revision)
+
+
+@router.post("/api/assets/{identifier}/word-timing")
+async def word_timing(identifier: str, value: WordTimingInput, ctx: AppContext = Depends(get_ctx)):
+    future = await asyncio.to_thread(ctx.studio.suggest_word_timing, identifier, value.index, value.revision)
+    return await asyncio.wrap_future(future)
 
 
 @router.post("/api/assets/{identifier}/align", status_code=202)

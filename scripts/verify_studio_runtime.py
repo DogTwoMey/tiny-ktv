@@ -22,7 +22,7 @@ def main():
     from biliktv.media.downkyi import Bridge, bridge_available
 
     for name in ("fastapi", "uvicorn", "av", "librosa", "diffq", "audio_separator.separator",
-                 "whisper", "stable_whisper", "transformers", "pykakasi", "keyring", "yt_dlp", "yt_dlp_ejs", "deno"):
+                 "whisper", "stable_whisper", "biliktv._vendor.hypersync.api", "pykakasi", "korean_romanizer", "keyring", "yt_dlp", "yt_dlp_ejs", "deno"):
         module = importlib.import_module(name)
         assert Path(module.__file__).resolve().is_relative_to(ROOT), (name, module.__file__)
     deno = Path(find_deno_bin()).resolve()

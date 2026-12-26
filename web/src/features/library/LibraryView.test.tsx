@@ -74,6 +74,7 @@ it("combines singer and title keywords with lyric-only and export filters", () =
   const query = "  小夏  ＬＩＶＥ 星空 ";
   expect(matchesSong(song, query)).toBe(true);
   expect(matchesSong(song, "小夏 夏夜")).toBe(false);
+  expect(matchesSong({ ...song, song: "夏夜" }, "小夏 夏夜")).toBe(true);
 
   const todo = renderLibrary(assets, { query, filter: "todo" });
   expect(todo).toContain('id="asset-song"');

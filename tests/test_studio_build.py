@@ -28,6 +28,7 @@ def source_tree(root: Path) -> None:
     write(root, "biliktv/__init__.py", '__version__ = "0.9.1"\n')
     write(root, "biliktv/server.py", "CURRENT_WORKING_SOURCE = True\n")
     write(root, "biliktv/core/config.py", "SUBPACKAGE_INCLUDED = True\n")
+    write(root, "biliktv/_vendor/hypersync/LICENSE", "HyperSync license")
     write(root, "scripts/archive_utils.py", "ARCHIVE_HELPER = True\n")
     write(root, "scripts/audit_native.py", "AUDIT_HELPER = True\n")
     write(root, "packaging/extract_release.ps1", "# extractor\n")
@@ -74,6 +75,8 @@ def test_bundle_allowlist_includes_subpackages_and_excludes_private_state(tmp_pa
     for name in (
         ".local/access.token",
         ".models/voice.pt",
+        ".models/hypersync-420m-v4/model.safetensors",
+        ".local/hypersync-consent.json",
         "output/private.mp4",
         ".env",
         "biliktv/session.dat",
@@ -95,6 +98,7 @@ def test_bundle_allowlist_includes_subpackages_and_excludes_private_state(tmp_pa
     assert all(b"SECRET_SENTINEL" not in path.read_bytes() for path in files)
     assert (destination / "biliktv/server.py").read_text(encoding="utf-8") == "CURRENT_WORKING_SOURCE = True\n"
     assert (destination / "biliktv/core/config.py").read_text(encoding="utf-8") == "SUBPACKAGE_INCLUDED = True\n"
+    assert (destination / "biliktv/_vendor/hypersync/LICENSE").read_text(encoding="utf-8") == "HyperSync license"
     assert (destination / ".build" / apphost).is_file()
     assert (destination / "licenses/web/react/LICENSE").read_text(encoding="utf-8") == "React license"
     assert (destination / "licenses/nuget/component/1.0/LICENSE.txt").read_text(encoding="utf-8") == "NuGet license"
@@ -204,7 +208,8 @@ def test_core_runtime_starts_from_bundled_dependencies(tmp_path, rid, full_runti
     write(site, f"imageio_ffmpeg/binaries/{ffmpeg}", "FFMPEG")
     write(site, "bin/uvicorn.exe", "WINDOWS_WRAPPER")
     if full_runtime:
-        for name in ("torch", "torchaudio", "audio_separator", "whisper", "stable_whisper", "transformers"):
+        for name in ("torch", "torchaudio", "audio_separator", "whisper", "stable_whisper",
+                     "transformers", "tokenizers", "safetensors", "huggingface_hub", "numba"):
             write(site, name + "/__init__.py")
 
     for name in ("yt_dlp", "yt_dlp_ejs", "deno"):
@@ -294,7 +299,7 @@ def test_worker_and_core_locks_are_clean_and_consistent(rid, system, platform_na
     core = pins("requirements-core.lock")
     shared = core.keys() & worker.keys()
     assert {"fastapi", "uvicorn", "pydantic", "av", "numpy", "soundfile"} <= shared
-    assert {"yt-dlp", "yt-dlp-ejs", "deno"} <= shared
+    assert {"yt-dlp", "yt-dlp-ejs", "deno", "pykakasi", "korean-romanizer"} <= shared
     assert {name: core[name] for name in shared} == {name: worker[name] for name in shared}
     assert not {"pytest", "httpx", "pefile"} & worker.keys()
     assert not {"pytest", "httpx", "pefile", "torch", "onnxruntime", "onnxruntime-gpu", "openai-whisper"} & core.keys()

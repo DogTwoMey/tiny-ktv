@@ -9,7 +9,15 @@ import type { Asset } from "../types";
 
 export function exportTitle(item: Asset, project: Asset) {
   const mix = item.production?.mix;
-  if (!mix) return item.title;
+  const lead = item.production?.count_in;
+  let title = item.title;
+  if (lead?.mode === "bars") {
+    const length = [lead.bars && `${lead.bars} 小节`, lead.extra_beats && `${lead.extra_beats} 拍`].filter(Boolean).join(" + ");
+    title = `${lead.metronome ? "预备" : "静音预备"} ${length}（${lead.beats_per_bar}/${lead.beat_unit}，${lead.bpm} BPM） · ${title}`;
+  } else if (lead?.mode === "seconds") {
+    title = `静音准备 ${lead.seconds} 秒 · ${title}`;
+  }
+  if (!mix) return title;
   const { gains = {}, singer_gains = {}, singer_solo = [], tempo = 1, key = 0 } = mix;
   let part = "当前混音";
   if ("source" in gains) part = "原唱";
@@ -18,12 +26,14 @@ export function exportTitle(item: Asset, project: Asset) {
     if ("male" in gains || "female" in gains) {
       const singers = item.singers ?? project.singers;
       const ids = Object.keys({ ...singers, ...singer_gains });
-      if (!("male" in gains)) roles.push("男声");
-      if (!("female" in gains)) roles.push("女声");
+      const routed = Boolean(item.stem_by_singer && Object.keys(item.stem_by_singer).length);
+      const stem = (id: string) => item.stem_by_singer?.[id] ?? id.split("-")[0];
+      if (!routed && !("male" in gains)) roles.push("男声");
+      if (!routed && !("female" in gains)) roles.push("女声");
       for (const id of ids) {
-        const voice = id.split("-")[0];
-        const solo = singer_solo.some(other => other.startsWith(voice + "-"));
-        if (voice in gains && (singer_gains[id] === 0 || (solo && !singer_solo.includes(id)))) {
+        const voice = stem(id);
+        const solo = singer_solo.some(other => stem(other) === voice);
+        if (voice in gains ? singer_gains[id] === 0 || (solo && !singer_solo.includes(id)) : routed) {
           roles.push(singers?.[id] ? singerName(id, singers, ids) : id.replace("female-", "女声 ").replace("male-", "男声 "));
         }
       }
@@ -33,7 +43,7 @@ export function exportTitle(item: Asset, project: Asset) {
     else part = "harmony" in gains ? "带和声伴奏" : "纯伴奏";
   }
   const pitch = key === 0 ? "原调" : (key > 0 ? "+" : "") + key + " 半音";
-  return [part, tempo + "×", pitch, item.title].join(" · ");
+  return [part, tempo + "×", pitch, title].join(" · ");
 }
 
 function description(item: Asset) {

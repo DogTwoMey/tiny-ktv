@@ -44,7 +44,7 @@ export interface Cue {
   role_source?: "auto" | "manual";
   role_score?: number;
   singer_score?: number;
-  word_timing_source?: "manual" | "aligned";
+  word_timing_source?: "manual" | "aligned" | "synced_lrc";
   alignment?: CueAlignment;
   overlap_state?: string;
   reviewed: boolean;
@@ -69,10 +69,18 @@ export interface MixMarker {
   label: string;
 }
 
+export const BEAT_UNITS = [2, 4, 8, 16] as const;
+export type BeatUnit = typeof BEAT_UNITS[number];
+export type ExportCountIn =
+  | { mode: "bars"; bpm: number; bars: number; extra_beats?: number; beats_per_bar: number; beat_unit: BeatUnit; metronome: boolean }
+  | { mode: "seconds"; seconds: number };
+
 export interface ProductionInfo {
   revision: string;
+  bpm?: number | null;
   cue_count: number;
   singer_ids: string[];
+  stem_by_singer?: Record<string, "male" | "female">;
   stems: { id: string; label: string; available: boolean }[];
   mix_defaults: MixSettings;
   quality: { rubberband: boolean };
@@ -124,6 +132,7 @@ export interface PracticeBookmark {
 
 export interface LyricReference {
   text: string;
+  timing?: "synced_lrc";
   retrieved_text?: string;
   sources?: { title: string; url: string }[];
   status?: string;
@@ -172,12 +181,15 @@ export interface Project {
   revision?: string;
   source_fingerprint?: string | null;
   title: string;
+  song?: string;
+  artist?: string;
   language: string;
   video: string;
   audio: string;
   preview?: string;
   duration: number;
   key: number;
+  bpm?: number | null;
   cues: Cue[];
   stems?: Record<string, string>;
   separation_mode?: "all" | "none" | "male" | "female";
@@ -191,8 +203,10 @@ export interface Project {
   singer_identity?: SingerIdentityAnalysis;
   singer_analysis?: {
     mode?: string;
+    stem_by_singer?: Record<string, "male" | "female">;
     assigned?: number;
     uncertain?: number;
+    unmatched?: number;
     [key: string]: unknown;
   };
   role_colors?: Partial<Record<LyricRole, string>>;
@@ -259,6 +273,7 @@ export interface Job {
   source_asset_id?: string;
   project_id?: string;
   operation?: string;
+  word_timing_index?: number;
   retryable?: boolean;
 }
 
@@ -274,6 +289,7 @@ export interface Asset {
   edited_at?: number;
   duration?: number;
   language?: string;
+  song?: string | null;
   artist?: string | null;
   cue_count?: number;
   word_timed_count?: number;
@@ -282,13 +298,14 @@ export interface Asset {
   stem_kinds?: string[];
   singer_count?: number;
   singers?: Project["singers"];
+  stem_by_singer?: Record<string, "male" | "female">;
   has_harmony?: boolean;
   musical_key?: string | null;
   mix_key?: number;
   mix_tempo?: number;
   readiness?: string[];
   todo?: Partial<Record<WorkspaceTask, number>>;
-  production?: { format?: string; mix?: Partial<MixSettings>; burn_subtitles?: boolean };
+  production?: { format?: string; mix?: Partial<MixSettings>; burn_subtitles?: boolean; count_in?: ExportCountIn };
 }
 
 export interface SourceProviderInfo {
@@ -344,7 +361,7 @@ export interface Resolved {
   provider: string;
   provider_name?: string;
   selected_page?: number;
-  pages: { page: number; part: string }[];
+  pages: { page: number; part: string; song?: string; artist?: string }[];
 }
 
 export interface CastDevice {

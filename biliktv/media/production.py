@@ -13,7 +13,7 @@ import zipfile
 from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -37,6 +37,45 @@ class Marker(BaseModel):
         if any(ord(char) < 32 for char in value):
             raise ValueError("段落名称不能包含控制字符")
         return value
+
+
+class BarCountIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["bars"]
+    metronome: bool = True
+    bpm: float = Field(ge=40, le=240, allow_inf_nan=False)
+    bars: int = Field(ge=0, le=16)
+    extra_beats: int = Field(default=0, ge=0, le=11)
+    beats_per_bar: int = Field(ge=1, le=12)
+    beat_unit: Literal[2, 4, 8, 16]
+
+
+class TimedCountIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["seconds"]
+    seconds: float = Field(ge=.1, le=60, allow_inf_nan=False)
+
+
+class CountIn(NamedTuple):
+    seconds: float = 0
+    beats: tuple[tuple[float, int], ...] = ()
+    metronome: bool = False
+
+
+def count_in_timing(options, tempo):
+    if options is None:
+        return CountIn()
+    if isinstance(options, dict) and options.get("mode") == "bars":
+        bars = BarCountIn.model_validate(options)
+        interval = 240 / (bars.bpm * tempo * bars.beat_unit)
+        count = bars.bars * bars.beats_per_bar + bars.extra_beats
+        if not count or bars.extra_beats >= bars.beats_per_bar:
+            raise ValueError("请至少设置一拍，追加拍数须小于一小节")
+        if count * interval > 60:
+            raise ValueError("预备拍总时长不能超过 60 秒")
+        beats = tuple((i * interval, i % bars.beats_per_bar + 1) for i in range(count))
+        return CountIn(count * interval, beats, bars.metronome)
+    return CountIn(TimedCountIn.model_validate(options).seconds)
 
 
 class MixSettings(BaseModel):
@@ -120,7 +159,7 @@ def describe(project_path, project=None):
     defaults = MixSettings.model_validate(project.get("mix_settings", {"key": project["key"]})).model_dump()
     return {"stems": [{"id": name, "label": label, "available": name in paths}
                       for name, label in STEM_LABELS.items()],
-            "mix_defaults": defaults, "quality": {"rubberband": rubberband_available()},
+            "bpm": project.get("bpm"), "mix_defaults": defaults, "quality": {"rubberband": rubberband_available()},
             "can_separate": "source" in paths, "inference": project.get("inference"),
             "separation_quality": project.get("separation_quality", "standard")}
 
@@ -161,17 +200,29 @@ def audio_filter(settings):
 
 def singer_gain_windows(project, stem, settings):
     """Resolve shared gender audio to non-overlapping role gain intervals."""
-    if stem not in ("male", "female"):
+    if stem not in ("male", "female") or not (settings.singer_gains or settings.singer_solo):
         return []
+    analysis = project.get("singer_analysis")
+    routes = analysis.get("stem_by_singer") if isinstance(analysis, dict) else None
+    stems = project.get("stems")
+    cues = []
+    for cue in project["cues"]:
+        role = cue.get("role")
+        singer = cue.get("singer_id")
+        if singer and isinstance(routes, dict):
+            mapped = routes.get(singer)
+            if mapped in ("male", "female") and (stems is None or mapped in stems):
+                role = mapped
+        if role in (stem, "duet"):
+            cues.append(cue)
+
     gains = settings.singer_gains
-    singers = {cue.get("singer_id") for cue in project["cues"] if cue.get("role") == stem}
+    singers = {cue["singer_id"] for cue in cues if cue.get("singer_id")}
     solo = set(settings.singer_solo) & singers
-    if not solo and not any(name.startswith(stem + "-") and gain != 1 for name, gain in gains.items()):
+    if not solo and not any(gains.get(name, 1) != 1 for name in singers):
         return []
     events = defaultdict(list, {0: [], project["duration"]: []})
-    for cue in project["cues"]:
-        if cue.get("role") not in (stem, "duet"):
-            continue
+    for cue in cues:
         singer = cue.get("singer_id")
         gain = gains.get(singer, 1) if not solo or singer in solo else 0
         events[cue["start"]].append((gain, 1))
@@ -247,11 +298,14 @@ def click_events(project, settings, start, duration):
 
 def _write_click(target, duration, settings, runner, start=0, project=None):
     """Generate a bar-accented click track on the transformed song timeline."""
+    frames = round(duration / settings.tempo * settings.sample_rate)
+    events = click_events(project, settings, start, duration)
+    _write_click_events(target, frames, settings.sample_rate, events, runner)
+
+
+def _write_click_events(target, frames, rate, events, runner):
     import numpy as np
     import soundfile as sf
-    rate = settings.sample_rate
-    frames = round(duration / settings.tempo * rate)
-    events = click_events(project, settings, start, duration)
     positions = np.asarray([round(time * rate) for time, _ in events])
     length = round(.025 * rate)
     wave_time = np.arange(length) / rate
@@ -272,7 +326,7 @@ def _write_click(target, duration, settings, runner, start=0, project=None):
             output.write(np.column_stack((chunk, chunk)))
 
 
-def render_mix(project, folder, target, settings, runner=None, start=0, length=None):
+def render_mix(project, folder, target, settings, runner=None, start=0, length=None, *, count_in=CountIn()):
     """Render selected stems to a complete stereo 24-bit WAV with peak protection."""
     runner = runner or Runner()
     runner.check()
@@ -307,8 +361,19 @@ def render_mix(project, folder, target, settings, runner=None, start=0, length=N
                 args.extend(["-i", click])
                 filters.append(f"[{index}:a:0]anull[a{index}]")
                 labels.append(f"[a{index}]")
-            filters.append("".join(labels) + f"amix=inputs={len(labels)}:normalize=0,"
-                           f"alimiter=limit=0.98:level=false:latency=1,apad,atrim=end_sample={frames}[mix]")
+            lead_frames = round(count_in.seconds * settings.sample_rate)
+            mix = ("".join(labels) + f"amix=inputs={len(labels)}:normalize=0,"
+                   f"alimiter=limit=0.98:level=false:latency=1,apad,atrim=end_sample={frames}")
+            if count_in.metronome:
+                intro = Path(temporary) / "count-in.wav"
+                events = [(time, beat == 1) for time, beat in count_in.beats]
+                _write_click_events(intro, lead_frames, settings.sample_rate, events, runner)
+                args.extend(["-i", intro])
+                filters.append(mix + ",asetpts=PTS-STARTPTS[song]")
+                filters.append(f"[{len(labels)}:a:0][song]concat=n=2:v=0:a=1[mix]")
+            else:
+                delay = f",adelay={lead_frames}S:all=1" if lead_frames else ""
+                filters.append(mix + delay + "[mix]")
             # NOTE: Long lyric projects can exceed Windows' command-line limit.
             graph = Path(temporary) / "mix.ffgraph"
             graph.write_text(";".join(filters), encoding="utf-8")
@@ -419,6 +484,8 @@ def separate_project(project, folder, mode, runner=None, progress=lambda text: N
                 if source.is_file():
                     shutil.copy2(source, destination / source.name)
                     stems[name] = (destination.relative_to(folder) / source.name).as_posix()
+                    if name in ("male", "female") and isinstance(result.get("singer_analysis"), dict):
+                        result["singer_analysis"].pop("stem_by_singer", None)
             shutil.copy2(work / "processed.wav", destination / "processed.wav")
             shutil.copy2(work / "inference.json", destination / "inference.json")
             runner.check()

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { modelPlan, operationBlockers, prepareModels, type CapabilitiesSnapshot } from "./capabilities";
+import { modelPlan, operationBlockers, prepareModels, setHyperSyncConsent, type CapabilitiesSnapshot } from "./capabilities";
 
 describe("operation preparation", () => {
   it("checks the selected model and combines only its missing requirements", () => {
@@ -44,6 +44,41 @@ describe("on-demand model preparation", () => {
     expect(modelPlan(caps, requests).models.map((model) => model.id)).toEqual(["small"]);
     caps.operations![1].blockers.push({ code: "missing_dependency" });
     expect(modelPlan(caps, requests).canDownload).toBe(false);
+  });
+
+  it("uses HyperSync for alignment only while it is the default, and never prepares it without consent", () => {
+    const caps = snapshot(["small"]);
+    const hyperSync = { ...caps.models[0], id: "hypersync", alignment_default: true, noncommercial_accepted: true };
+    caps.models.push(hyperSync);
+    const align = { id: "align", model_id: hyperSync.id, available: true, blockers: [] };
+    caps.operations!.push(align);
+    expect(modelPlan(caps, requests).blockers).toEqual([]);
+    for (const id of ["transcribe", "align-whisper"]) {
+      const request = { id, model_id: "small" };
+      caps.operations!.push({ ...caps.operations![1], ...request });
+      expect(modelPlan(caps, [request]).models.map((item) => item.id)).toEqual(["small"]);
+    }
+    hyperSync.alignment_default = false;
+    hyperSync.noncommercial_accepted = false;
+    expect(modelPlan(caps, requests).models.map((item) => item.id)).toEqual(["small"]);
+    caps.operations = [{ ...align, available: false, blockers: [{ code: "missing_weights", model_id: hyperSync.id }] }];
+    expect(modelPlan(caps, [align]).canDownload).toBe(false);
+  });
+
+  it("requires successful local consent before downloading and revokes without downloading", async () => {
+    const model = { ...snapshot([]).models[0], id: "hypersync", license_revision: "v4" };
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ detail: "许可已更新" }, { status: 409 }))
+      .mockImplementation(() => Promise.resolve(Response.json({})));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(setHyperSyncConsent(model, true)).rejects.toThrow("许可已更新");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await setHyperSyncConsent(model, true);
+    await setHyperSyncConsent(model, false);
+    expect(fetcher.mock.calls.slice(1).map(([url, options]) => [options.method, url, JSON.parse(options.body)])).toEqual([
+      ["POST", "/api/models/hypersync/consent", { noncommercial: true, revision: "v4" }],
+      ["POST", "/api/models/hypersync/download", {}],
+      ["POST", "/api/models/hypersync/consent", { noncommercial: false, revision: "v4" }],
+    ]);
   });
 
   it("downloads the approved models serially and continues after verification", async () => {

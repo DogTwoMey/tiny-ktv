@@ -113,7 +113,7 @@ def assemble(root: Path, bridge: Path | None, destination: Path, rid: str) -> No
     for name in (*DOCS, lock, "requirements-core.lock"):
         copy_file(root / name, destination / name)
     copy_types(root / "docs", destination / "docs", {".md"})
-    copy_types(root / "biliktv", destination / "biliktv", {".py"})
+    copy_types(root / "biliktv", destination / "biliktv", {".py"}, ("LICENSE",))
     copy_types(root / "web/dist", destination / "web/dist", WEB_TYPES)
     if not (destination / "web/dist/index.html").is_file():
         raise ValueError("Build the browser client before assembling the bundle")
@@ -283,9 +283,9 @@ def add_core_runtime(bundle: Path, python: Path, site: Path, rid: str, *, full_r
     for source in (python, site):
         if any(path.is_symlink() and not path.resolve().is_relative_to(source.resolve()) for path in source.rglob("*")):
             raise ValueError("A bundled runtime contains an external filesystem link")
-    if full_runtime and not all(
-        (site / name).is_dir() for name in ("torch", "torchaudio", "audio_separator", "whisper", "stable_whisper", "transformers")
-    ):
+    ai_modules = ("torch", "torchaudio", "audio_separator", "whisper", "stable_whisper",
+                  "transformers", "tokenizers", "safetensors", "huggingface_hub", "numba")
+    if full_runtime and not all((site / name).is_dir() for name in ai_modules):
         raise ValueError("The AI runtime dependencies are incomplete")
 
     runtime = bundle / "runtime/python"

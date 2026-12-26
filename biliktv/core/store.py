@@ -75,7 +75,9 @@ class ProjectSummaryCache:
                 if isinstance(key_obj, dict) and type(key_obj.get("root")) is int and 0 <= key_obj["root"] < 12
                 else None
             )
-            artist = ((project.get("reference") or {}).get("artist") or "").strip() or None
+            reference = project.get("reference") or {}
+            song = (reference.get("song") or project.get("song") or "").strip() or None
+            artist = (reference.get("artist") or project.get("artist") or "").strip() or None
             word_timed_count = sum(bool(cue.get("words")) for cue in cues)
             reviewed_count = sum(
                 bool(cue.get("reviewed"))
@@ -105,6 +107,7 @@ class ProjectSummaryCache:
                 "preview_name": preview_name,
                 "duration": project["duration"],
                 "language": project["language"],
+                "song": song,
                 "artist": artist,
                 "cue_count": len(cues),
                 "word_timed_count": word_timed_count,

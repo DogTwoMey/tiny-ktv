@@ -33,23 +33,28 @@ def test_ktv_is_default_for_unspecified_layout():
     assert subtitle_style(data)["layout"] == "center"
 
 
-def test_opening_uses_full_size_before_highlight_and_counts_down(tmp_path):
+def test_opening_lyric_starts_on_cue_after_countdown(tmp_path):
     data = project()
-    data["cues"][0].update(start=6, end=8)
+    data["cues"][0].update(start=19, end=21, role="female", singer_id="female-1")
+    data["cues"][0]["tokens"][0]["ruby"] = "读音"
+    data["singers"] = {"female-1": {"display_name": "小雨"}}
     data["subtitle_style"]["mode"] = "sweep"
     target = tmp_path / "intro.ass"
     write_ass(data, target)
     lines = target.read_text(encoding="utf-8-sig").splitlines()
-    opening, active, sweep = [line.split(",", 9) for line in lines if line.endswith("第一句")]
-    assert opening[1:3] == ["0:00:00.00", "0:00:06.00"]
-    assert opening[9] == active[9]
-    assert sweep[1] == "0:00:06.00" and "\\clip" in sweep[9]
+    active, sweep = [line.split(",", 9) for line in lines if line.endswith("第一句")]
+    assert active[1:3] == sweep[1:3] == ["0:00:19.00", "0:00:21.00"]
+    assert "\\clip" in sweep[9]
+    for label in ("小雨", "读音"):
+        assert {line.split(",")[1] for line in lines if line.endswith(label)} == {"0:00:19.00"}
     assert [(line.split(",")[1], line.split("}")[-1]) for line in lines if "●" in line] == [
-        ("0:00:03.00", "● ● ●"), ("0:00:04.00", "● ●"), ("0:00:05.00", "●"),
+        ("0:00:16.00", "● ● ●"), ("0:00:17.00", "● ●"), ("0:00:18.00", "●"),
     ]
     data["subtitle_style"]["countdown"] = False
     write_ass(data, target)
-    assert "●" not in target.read_text(encoding="utf-8-sig")
+    content = target.read_text(encoding="utf-8-sig")
+    assert "●" not in content
+    assert all(line.split(",")[1] >= "0:00:19.00" for line in content.splitlines() if line.startswith("Dialogue:"))
 
 
 def test_three_dot_cue_compresses_short_intro_and_returns_after_long_interlude(tmp_path):

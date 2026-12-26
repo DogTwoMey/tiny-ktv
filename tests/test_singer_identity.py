@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from biliktv.core.models import CAMPPLUS_ONNX, ERES2NETV2_ONNX
 from biliktv.media.singer_identity import analyze_identities, cue_events, load_library, match_embeddings, match_settings
 
 
@@ -65,17 +66,16 @@ def test_cli_uses_shared_model_cache_and_protects_the_selected_checkpoint(tmp_pa
     from biliktv.media import singer_identity
 
     manifest = library(tmp_path)
-    model = tmp_path / "shared-model-cache/byol/model.ts"
+    model = tmp_path / "shared-model-cache" / CAMPPLUS_ONNX
     model.parent.mkdir(parents=True)
     model.write_bytes(b"checkpoint")
     project = tmp_path / "project.json"
     project.write_text(json.dumps({"duration": 2, "cues": [{"start": 0, "end": 2}]}), encoding="utf-8")
     output = tmp_path / "output.json"
-    monkeypatch.delenv("BILIKTV_SINGER_IDENTITY_ROOT", raising=False)
-    monkeypatch.setattr(singer_identity, "model_path", lambda name: model)
+    monkeypatch.setattr(singer_identity, "model_path", lambda name: model.parent / Path(name).name)
 
     def analyze(project, vocals, manifest, model_root):
-        assert model_root == model.parent.parent
+        assert model_root is None
         return {"version": 1}
 
     monkeypatch.setattr(singer_identity, "analyze_identities", analyze)
@@ -123,8 +123,8 @@ def test_reference_root_bounds_manifest_and_resolved_audio_paths(tmp_path):
 
 def test_worker_invocation_records_fingerprints_and_detects_reference_mutation(tmp_path):
     manifest = library(tmp_path)
-    model = tmp_path / "model.ts"
-    model.write_bytes(b"local-checkpoint")
+    for name in (ERES2NETV2_ONNX, CAMPPLUS_ONNX):
+        (tmp_path / name).write_bytes(b"local-checkpoint")
     project = {"duration": 2, "cues": [{"start": 0, "end": 2}]}
     original = manifest.read_bytes()
 
@@ -138,6 +138,7 @@ def test_worker_invocation_records_fingerprints_and_detects_reference_mutation(t
         def run(self, command, cwd=None):
             assert Path(command[1]).name == "singer_identity_worker.py"
             request = json.loads(Path(command[2]).read_text(encoding="utf-8"))
+            assert [Path(item).name for item in request["models"]] == [ERES2NETV2_ONNX, CAMPPLUS_ONNX]
             event = request["events"][0]
             event.update(status="unknown_identity")
             Path(command[3]).write_text(json.dumps({"events": [event], "receipt": {"device": "cuda"}}), encoding="utf-8")
@@ -155,43 +156,14 @@ def test_worker_invocation_records_fingerprints_and_detects_reference_mutation(t
         analyze_identities(project, tmp_path / "a.wav", manifest, tmp_path, runner)
 
 
-def test_scripted_worker_uses_44100_audio_and_does_not_retry_cuda_errors(tmp_path, monkeypatch):
-    pytest.importorskip("torch")
-    from biliktv.media import singer_identity_worker as worker
-
-    manifest = library(tmp_path)
-    reference = load_library(manifest)
-    model = tmp_path / "model.ts"
-    model.touch()
-    request = {**reference, "events": cue_events({"duration": 2, "cues": [{"start": 0, "end": 2}]}),
-               "duration": 2, "vocals": str(tmp_path / "a.wav"), "model": str(model)}
-    monkeypatch.setattr(worker.torch.cuda, "is_available", lambda: False)
-
-    class Encoder:
-        def __call__(self, samples):
-            assert samples.shape == (1, 88200)
-            assert float(samples.abs().max()) == 1
-            return worker.torch.ones((1, 1000))
-
-    monkeypatch.setattr(worker, "load_encoder", lambda *args: Encoder())
-    result = worker.run(request)
-    assert result["events"][0]["status"] == "known_identity"
-    assert result["receipt"]["device"] == "cpu" and result["receipt"]["embedding_dimension"] == 1000
-    calls = []
-
-    def fail_gpu(*args):
-        calls.append(args[-1])
-        raise RuntimeError("CUDA out of memory")
-
-    monkeypatch.setattr(worker.torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(worker, "load_encoder", fail_gpu)
-    with pytest.raises(RuntimeError, match="CUDA out of memory"):
-        worker.run(request)
-    assert calls == ["cuda"]
+def test_encoder_change_requires_explicit_recalibration():
+    with pytest.raises(ValueError, match="重新校准"):
+        match_settings({"threshold": .8, "margin": .1, "encoder": "sony-byol"})
 
 
 def test_worker_supports_3dspeaker_fusion_encoder(tmp_path, monkeypatch):
     pytest.importorskip("torch")
+    pytest.importorskip("scipy.signal")
     from biliktv.media import singer_identity_worker as worker
 
     manifest = library(tmp_path)
@@ -208,12 +180,28 @@ def test_worker_supports_3dspeaker_fusion_encoder(tmp_path, monkeypatch):
         "events": cue_events({"duration": 2, "cues": [{"start": 0, "end": 2}]}),
         "duration": 2,
         "vocals": str(tmp_path / "a.wav"),
-        "model": str(w1),
         "models": [str(w1), str(w2)],
-        "encoder": "3dspeaker-fusion",
     }
-    monkeypatch.setattr(worker, "_encode_onnx_16k", lambda _chunks, path: np.ones(192) / np.sqrt(192) if path == w1 else np.ones(192) / np.sqrt(192))
+    calls = []
+
+    def encode(chunks, weights):
+        assert weights == (w1, w2)
+        assert len(chunks) == 1 and chunks[0].shape == (32000,)
+        calls.append(1)
+        return np.ones(384) / np.sqrt(384)
+
+    monkeypatch.setattr(worker, "_encode_onnx_16k", encode)
     result = worker.run(request)
     assert result["events"][0]["status"] == "known_identity"
     assert result["receipt"]["format"] == "onnx"
     assert result["receipt"]["embedding_dimension"] == 384
+    assert len(calls) == 3
+
+    def fail(chunks, weights):
+        calls.append(1)
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(worker, "_encode_onnx_16k", fail)
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        worker.run(request)
+    assert len(calls) == 4

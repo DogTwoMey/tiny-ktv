@@ -1,4 +1,6 @@
-from biliktv.lyrics.vision import TextBox, build_cues, cues_text, similar
+import pytest
+
+from biliktv.lyrics.vision import TextBox, build_cues, cues_text, guess_language, similar
 
 
 def frames_from(timeline, step=1 / 3, duration=30.0, extra=()):
@@ -58,3 +60,37 @@ def test_build_cues_merges_alternating_two_line_karaoke():
 def test_build_cues_returns_empty_without_text():
     assert build_cues(frames_from([]), 1 / 3, 10.0, "zh") == []
     assert similar("", "abc") == 0
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("[ar:かな]\n[ti:English title]\n[offset:+300]\n[00:02.40]风・月", "zh"),
+    ("[00:00]作詞：あさ\n[00:02]Look ahead", "en"),
+    ("[00:02]ｶﾀｶﾅと漢字", "ja"),
+    ("[al:日本] [00:02]안녕", "ko"),
+    ("[by:中文][00:02]Звезда", "ru"),
+    ("[00:02]สวัสดี", "th"),
+    ("[length:3:12]\n[ar:歌手]\n[00:12.34]・", None),
+])
+def test_guess_language_uses_lyric_letters(text, expected):
+    assert guess_language(text) == expected
+
+
+@pytest.mark.parametrize("language, phrase", [
+    ("auto", "今は晴れ"), ("auto", "파란 하늘"), ("auto", "Синее небо"), ("auto", "ฟ้าสีคราม"),
+    ("en", "Blue sky"), ("es", "Cielo azul"),
+])
+def test_prefer_matching_script_over_larger_translation_lane(language, phrase):
+    original = [(start, end, f"{phrase} {index}", 0.76) for index, (start, end, *_) in enumerate(LINES)]
+    frames = frames_from(original + LINES)
+    for _, boxes in frames:
+        for box in boxes:
+            if box.cy == 0.76:
+                box.height = 0.03
+    cues = build_cues(frames, 1 / 3, 30, language)
+    assert cues_text(cues).splitlines() == [row[2] for row in original]
+    for _, boxes in frames:
+        for box in boxes:
+            if box.cy == 0.76:
+                box.height = 0.07
+    cues = build_cues(frames, 1 / 3, 30, "zh")
+    assert cues_text(cues).splitlines() == [row[2] for row in LINES]

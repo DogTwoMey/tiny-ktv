@@ -1,5 +1,6 @@
 """FFmpeg audio/video rendering, subtitle burn-in export, and media acquisition pipeline."""
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -46,9 +47,12 @@ def render(
     tempo: float = 1,
     sample_rate: int = 44100,
     fontsdir=None,
+    lead_seconds: float = 0,
 ) -> Path:
     if type(tempo) not in (int, float) or not 0.5 <= tempo <= 1.5:
         raise ValueError("速度范围为 0.5 至 1.5 倍")
+    if not 0 <= lead_seconds <= 60:
+        raise ValueError("准备时间需要在 0 至 60 秒之间")
     if sample_rate not in (44100, 48000):
         raise ValueError("导出采样率需要为 44100 或 48000 Hz")
     import av
@@ -56,7 +60,7 @@ def render(
     with av.open(str(video)) as container:
         stream = container.streams.video[0]
         duration = float(stream.duration * stream.time_base) if stream.duration is not None else (container.duration or 0) / 1_000_000
-        if (subtitles or compatible or tempo != 1) and stream.codec_context.color_trc in (16, 18):
+        if (subtitles or compatible or tempo != 1 or lead_seconds) and stream.codec_context.color_trc in (16, 18):
             raise ValueError("当前视频重编码支持 SDR 视频；请先将 HDR 源转换为 SDR 后再导出")
     if duration <= 0:
         raise ValueError("无法确定视频时长")
@@ -66,6 +70,9 @@ def render(
     part = output.with_name(f".{output.stem}-{uuid.uuid4().hex}.part{output.suffix}")
     video_args = ["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"] if compatible else ["-c:v", "copy"]
     effects = []
+    if lead_seconds:
+        # NOTE: setpts clears the frame rate tpad needs, so pad on the source clock first.
+        effects.append(f"tpad=start_duration={lead_seconds * tempo:.9f}:color=0x102638")
     if tempo != 1:
         effects.append(f"setpts=(PTS-STARTPTS)/{tempo:.12f}")
     if subtitles:
@@ -99,7 +106,7 @@ def render(
             "-map_metadata", "0", *video_args,
             "-af", f"aresample={sample_rate},{pitch_filter(key, sample_rate)},apad",
             "-c:a", "aac", "-b:a", "320k", "-ar", str(sample_rate),
-            "-t", f"{duration / tempo:.9f}", "-movflags", "+faststart", part,
+            "-t", f"{duration / tempo + lead_seconds:.9f}", "-movflags", "+faststart", part,
         )
         runner.check()
         if os.name == "nt":
@@ -154,6 +161,7 @@ def make_ktv(
     keep_project: bool = False,
     separation_quality: str = "standard",
     separation_model: str | None = None,
+    on_media_ready=None,
 ) -> Path:
     from .sources import LocalSource
 
@@ -193,6 +201,20 @@ def make_ktv(
         progress("提取无损音频…")
         wav = work / "source.wav"
         runner.ffmpeg("-i", audio, "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_f32le", wav)
+        duration = None
+        if subtitle_options or keep_project:
+            import av
+
+            with av.open(str(video)) as container:
+                stream = container.streams.video[0]
+                duration = float(stream.duration * stream.time_base) if stream.duration is not None else (container.duration or 0) / 1_000_000
+            if not math.isfinite(duration) or duration <= 0:
+                raise ValueError("无法确定视频时长")
+            if subtitle_options and on_media_ready is not None:
+                runner.check()
+                on_media_ready({k: source.get(k, "") for k in ("title", "song", "artist")}, duration)
+                runner.check()
+
         processed = wav
         singer_mode = (subtitle_options or {}).get("singer_mode", "gender")
 
@@ -233,8 +255,7 @@ def make_ktv(
                 raise RuntimeError("分离器未生成所需音轨")
 
         # Assemble editable lyric project folder when requested
-        if subtitle_options or keep_project:
-            import av
+        if duration is not None:
             from ..lyrics.subtitles import save_project
 
             if not subtitle_options or subtitle_options.get("source") in ("import", "online", "video"):
@@ -252,9 +273,6 @@ def make_ktv(
                 )
                 result = json.loads(draft.read_text(encoding="utf-8"))
 
-            with av.open(str(video)) as container:
-                stream = container.streams.video[0]
-                duration = float(stream.duration * stream.time_base) if stream.duration is not None else (container.duration or 0) / 1_000_000
             for cue in result["cues"]:
                 cue["end"] = min(cue["end"], duration)
             result["cues"] = [cue for cue in result["cues"] if cue["start"] < cue["end"]]
@@ -292,6 +310,9 @@ def make_ktv(
                     shutil.copy2(receipt, folder / receipt.name)
                     result["inference"] = json.loads(receipt.read_text(encoding="utf-8"))
                 runner.check()
+                for field in ("song", "artist"):
+                    if source.get(field):
+                        result[field] = source[field]
                 result.update(
                     version=1,
                     title=title,
@@ -306,6 +327,10 @@ def make_ktv(
                     transcription_model=(subtitle_options or {}).get("model", "turbo"),
                     singer_mode="gender" if singer_mode == "voices" else singer_mode,
                 )
+                if subtitle_options and subtitle_options.get("source", "transcribe") == "transcribe" and result["cues"]:
+                    from ..lyrics.alignment import detect_project_bpm
+
+                    detect_project_bpm(result, folder, runner, progress)
                 path = folder / "subtitles.json"
                 save_project(path, result)
                 progress("制作工程已保存，可调整混音、歌词并导出素材")

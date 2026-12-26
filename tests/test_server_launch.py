@@ -152,6 +152,54 @@ def test_stale_launch_file_never_opens_unverified_port(tmp_path, monkeypatch):
     assert not opened
 
 
+@pytest.mark.parametrize("lan_port,explicit", [(8930, False), (18930, False), (None, False), (8930, True)])
+def test_default_port_conflict_keeps_browser_on_loopback(tmp_path, monkeypatch, lan_port, explicit):
+    import errno
+    import uvicorn
+
+    arguments(monkeypatch, tmp_path, *(["--lan"] if lan_port else []), *(["--port", "8930"] if explicit else []))
+    monkeypatch.setattr(server, "detect_lan_ipv4", lambda: "192.168.1.23")
+    opened = []
+    bound = []
+    monkeypatch.setattr(server, "_open_when_ready", lambda port, *_: opened.append(port))
+
+    class Listener:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def setsockopt(self, *_): pass
+        def bind(self, address):
+            bound.append(address)
+            if lan_port == 18930 and address[1] == 8930:
+                raise PermissionError(errno.EACCES, "reserved port")
+            if len(bound) == 1:
+                raise OSError(errno.EADDRINUSE, "port in use")
+            self.address = address
+        def getsockname(self): return (self.address[0], self.address[1] or 51234)
+        def listen(self, backlog): pass
+
+    def run(_server, sockets):
+        launch = json.loads((tmp_path / "launch.json").read_text())
+        assert launch["port"] == 51234
+        origin = f"http://192.168.1.23:{lan_port}" if lan_port else None
+        ctx = _server.config.app.state.ctx
+        assert launch["public_url"] == ctx.public_url == ctx.cast_url == origin
+        expected = [("127.0.0.1", 51234)]
+        if lan_port:
+            expected.append(("192.168.1.23", lan_port))
+        assert [s.getsockname() for s in sockets] == expected
+
+    monkeypatch.setattr(server.socket, "socket", lambda *_: Listener())
+    monkeypatch.setattr(server.threading, "Timer", lambda _, callback: SimpleNamespace(start=callback, cancel=lambda: None))
+    monkeypatch.setattr(uvicorn.Server, "run", run)
+    if explicit:
+        with pytest.raises(OSError, match="port in use"):
+            server.main()
+        assert len(bound) == 1 and not opened
+    else:
+        server.main()
+        assert opened == [51234]
+
+
 def test_startup_failure_releases_worker_and_cancels_browser(tmp_path, monkeypatch):
     import uvicorn
     arguments(monkeypatch, tmp_path)
@@ -195,12 +243,16 @@ def test_startup_failure_releases_worker_and_cancels_browser(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('no_browser', [False, True])
-def test_verified_running_worker_reuses_saved_port(tmp_path, monkeypatch, no_browser):
+@pytest.mark.parametrize('origin', [None, 'http://192.168.1.23:18930'])
+def test_verified_running_worker_reuses_saved_port(tmp_path, monkeypatch, no_browser, origin):
     extra = ['--no-browser'] if no_browser else []
+    if origin:
+        extra.append('--lan')
+        monkeypatch.setattr(server, 'detect_lan_ipv4', lambda: '192.168.1.23')
     arguments(monkeypatch, tmp_path, *extra)
     token = 'synthetic-private-token-' + 'x' * 24
     (tmp_path / 'access.token').write_text(token, encoding='ascii')
-    (tmp_path / 'launch.json').write_text(json.dumps({'port': 9134, 'public_url': None, 'cast_url': None}))
+    (tmp_path / 'launch.json').write_text(json.dumps({'port': 9134, 'public_url': origin, 'cast_url': None}))
     opened, proofs = [], []
 
     def busy(*_args, **_kwargs): raise StudioBusy('Synthetic running worker')

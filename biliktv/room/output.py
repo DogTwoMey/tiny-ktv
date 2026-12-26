@@ -5,6 +5,9 @@ import secrets
 import threading
 import time
 
+from ..lyrics.subtitles import export_timeline
+from ..media.production import count_in_timing
+
 
 class OutputSessions:
     def __init__(self, studio):
@@ -68,16 +71,12 @@ class OutputSessions:
             except (KeyError, ValueError, OSError):
                 source = None
             if source and source['revision'] == asset.get('source_revision'):
-                project = copy.deepcopy(source)
-                tempo = asset['production']['mix']['tempo']
-                project['duration'] /= tempo
-                project['key'] = asset['production']['mix']['key']
-                for cue in project['cues']:
-                    cue['start'] /= tempo
-                    cue['end'] /= tempo
-                    for word in cue.get('words', []):
-                        word['start'] /= tempo
-                        word['end'] /= tempo
+                production = asset["production"]
+                tempo = production["mix"]["tempo"]
+                lead = count_in_timing(production.get("count_in"), tempo).seconds
+                state["count_in_seconds"] = lead
+                project = export_timeline(source, tempo, lead)
+                project["key"] = production["mix"]["key"]
             else:
                 state['presentation_warning'] = '源工程已变化或不可用，请重新导出以显示对应歌词。'
         now = time.time()

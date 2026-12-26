@@ -77,8 +77,8 @@ def test_editable_ruby_exports_current_timeline(tmp_path):
     text = (tmp_path / "test.ass").read_text(encoding="utf-8-sig")
     assert "あした" in text and "未来" in text
     events = [line for line in text.splitlines() if line.startswith("Dialogue:") and "●" not in line]
-    assert len([line for line in events if ",0:00:00.50,0:00:02.50," in line]) == 3
-    assert len([line for line in events if ",0:00:00.00,0:00:00.50," in line]) == 3
+    assert len(events) == 3
+    assert all(",0:00:00.50,0:00:02.50," in line for line in events)
 
 
 def test_japanese_readings_follow_lyric_text_in_mixed_language_project():
@@ -87,6 +87,28 @@ def test_japanese_readings_follow_lyric_text_in_mixed_language_project():
         assert "".join(token["text"] for token in tokens) == "いまは密やかに"
         assert next(token["ruby"] for token in tokens if "密" in token["text"]) == "ひそ"
     assert annotate("你好世界", "zh") == [{"text": "你好世界", "ruby": ""}]
+
+
+@pytest.mark.parametrize("notation", [
+    "{家|いえ}まで{送|おく}ってもらいたいの",
+    "{今夜|こんや}{乱|みだ}されたいの",
+    "{言|い}い{回|まわ}し",
+    "{思|おも}い{出|だ}して",
+    "{一緒|いっしょ}に{歩|ある}こう",
+    "{消|け}しゴム",
+    "{愛|あい}いっぱい",
+    "🌸{笑|わら}って  {歌|うた}って🌸",
+    "{火照|ほて}って",
+    "{日|ひ}が{昇|のぼ}るまで",
+    "できれば{君|きみ}に",
+    "{田中|たなか}{君|くん}に",
+    "{可愛|かわい}い",
+])
+def test_auto_ruby_aligns_only_kanji_within_dictionary_words(notation):
+    expected = parse_notation(notation)
+    text = "".join(t["text"] for t in expected)
+    for language in ("ja", "zh"):
+        assert annotate(text, language) == expected
 
 
 @pytest.mark.parametrize("start,end", [(float("nan"), 1), (0, float("inf")), (2, 1), (-1, 1), (0, 4), (True, 2)])
@@ -131,7 +153,7 @@ def test_real_ruby_video_export(tmp_path):
     assert len(frames) == 75
     assert frames[25].shape == (360, 640, 3)
     assert np.count_nonzero(frames[0][275:310] > 100) > 50
-    assert np.count_nonzero(frames[0][305:340] > 100) > 50
+    assert np.max(frames[0][305:340]) < 10
     assert np.count_nonzero(frames[25][275:310] > 100) > 50
     assert np.count_nonzero(frames[25][305:340] > 100) > 50
     assert np.max(frames[70]) < 10

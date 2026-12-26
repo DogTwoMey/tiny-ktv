@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import re
 from typing import Protocol
+import unicodedata
 
 
 class SourceProviderError(RuntimeError):
@@ -32,21 +33,68 @@ class MediaSourceProvider(Protocol):
     def close(self) -> None: ...
 
 
-# Suggest editable song and singer names from public video title and description text.
+# region Song metadata
 def lyric_query(title: str, description: str = "") -> dict[str, str]:
-    def field(labels: str) -> str:
-        match = re.search(rf"(?im)^\s*(?:{labels})\s*[:：]\s*([^\r\n]+)", description)
-        return match.group(1).strip().strip("《》「」『』 ") if match else ""
+    title = unicodedata.normalize("NFC", title[:1024]).strip()
+    description = (description or "")[:16384]
 
-    song = field(r"歌名|曲名|歌曲名称|歌曲|song|title")
-    artist = field(r"演唱|歌手|主唱|原唱|vocals?|artist")
-    if not song:
-        song = re.sub(r"^(?:[【\[][^】\]]+[】\]]\s*)+", "", title).strip()
-        song = re.split(r"\s*[【\[（(]", song, maxsplit=1)[0].strip() or title.strip()
+    def field(labels: str) -> str:
+        match = re.search(rf"(?i)(?:^|[\s|｜])(?:{labels})[ \t]*[:：][ \t]*([^\r\n|｜]+)", description)
+        if not match:
+            return ""
+        value = re.split(r"\s+(?:演唱|原唱|歌手|翻唱|作词|作曲|编曲|混音|artist|vocals?|title)\s*[:：]", match[1], 1, flags=re.I)[0]
+        return "" if "://" in value else value.strip(" \t《》〈〉「」『』")
+
+    song = field(r"歌名|曲名|歌曲名称|歌曲|song(?: title)?|title")
+    original = re.search(r"【原创(?:曲)?[/／|｜]([^】]+)】", title)
+    if not song and original:
+        song = original[1].strip()
+    artist = field(r"演唱|歌手|主唱|翻唱|歌唱|唄|唱|歌|vocals?|artist|covered by")
+    label = re.search(r"[【\[]([^】\]]+?)(?:[/／]?原创(?:曲)?|翻唱|演唱|cover)[】\]]", title, re.I)
+    if not artist and label and label[1] not in ("官方", "全新", "中文", "日文", "中文填词"):
+        artist = label[1].strip(" /／")
     if not artist:
-        match = re.match(r"^\s*[【\[](.+?)(?:原创|翻唱|演唱|cover)[】\]]", title, re.I)
-        artist = match.group(1).strip() if match else ""
+        duet = re.match(r"[【\[]([^】\]]+(?:×|\bft\.|\bfeat\.)[^】\]]+)[】\]]", title, re.I)
+        artist = duet[1].strip() if duet else ""
+
+    name = re.sub(r"^(?:[【\[][^】\]]+[】\]]\s*)+", "", title).strip() or title
+    name = re.sub(r"^(?:\d{1,2}[.、]\s+|.*?(?:EP|主题曲|角色曲|印象曲|热门)\s*[|丨｜]\s*)", "", name, flags=re.I)
+    credit = re.search(r"\s+(?:演唱|主唱|唱|vocals?)\s*[:：]\s*([^【\[（(]+)", name, re.I)
+    if credit:
+        artist = artist or credit[1].strip()
+        name = name[:credit.start()]
+    quoted = re.search(r"[《〈「『]([^》〉」』]+)[》〉」』]", name)
+    if quoted:
+        prefix = name[:quoted.start()].strip(" -—–:：")
+        if prefix and len(prefix) <= 60 and not re.search(r"[“”！？【】\[\]]", prefix) and any(c.isalnum() for c in prefix):
+            artist = artist or prefix
+        suffix = re.match(r"\s*[-—–／]\s*([^【\[（(｜|]+)", name[quoted.end():])
+        if suffix:
+            artist = artist or suffix[1].strip()
+        name = quoted[1].split("/", 1)[0] if quoted[1].count("/") > 1 else quoted[1]
+    else:
+        name = re.split(r"\s*[【\[（(]", name, maxsplit=1)[0].strip() or name
+        credit = re.fullmatch(r"(.+?)(?:\s+[-–—]\s*|[-–—]\s+|(?<=[一-鿿])[-—](?=[一-鿿]))(.+)", name)
+        if credit:
+            first, second = (item.strip() for item in credit.groups())
+            if artist.casefold() == second.casefold() or re.search(r"\b(?:ft|feat)\.", second, re.I):
+                name, artist = first, artist or second
+            else:
+                name, artist = second, artist or first
+        elif "／" in name:
+            name, singer = name.split("／", 1)
+            artist = artist or singer.strip()
+    song = song or (name.strip() or title)
+    artist = artist or field("原唱")
     return {"song": song[:200], "artist": artist[:100]}
+
+
+def _song_tags(container) -> dict[str, str]:
+    stream = next(iter(container.streams.audio), None)
+    tags = {key.casefold(): value.strip() for source in (stream, container) if source
+            for key, value in source.metadata.items() if value.strip()}
+    return {field: tags[key][:limit] for field, key, limit in (("song", "title", 200), ("artist", "artist", 100)) if key in tags}
+# endregion
 
 
 # region Local source
@@ -67,6 +115,7 @@ class LocalSource:
         with av.open(str(self.path)) as container:
             if not container.streams.audio:
                 raise ValueError("素材没有可用音轨")
+            tags = _song_tags(container)
             if not container.streams.video:
                 stream = container.streams.audio[0]
                 duration = (
@@ -85,15 +134,25 @@ class LocalSource:
                 "-t", f"{duration:.9f}", "-an", "-c:v", "libx264", "-preset", "ultrafast",
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", video,
             )
-            return {"title": self.path.stem, "video": video, "audio": self.path}
-        return {"title": self.path.stem, "video": self.path, "audio": self.path}
+            return {"title": self.path.stem, "video": video, "audio": self.path, **tags}
+        return {"title": self.path.stem, "video": self.path, "audio": self.path, **tags}
 
     def close(self) -> None:
         pass
 
     @staticmethod
-    def resolve(path: Path) -> dict:
-        return {"provider": "local", "provider_name": "本地媒体", "title": path.stem, "pages": [{"page": 1, "part": path.stem}]}
+    def resolve(path: Path, *, title: str | None = None) -> dict:
+        import av
+
+        title = title or path.stem
+        query = lyric_query(title)
+        try:
+            with av.open(str(path)) as container:
+                query.update(_song_tags(container))
+        except (OSError, ValueError, av.FFmpegError):
+            pass
+        return {"provider": "local", "provider_name": "本地媒体", "title": title,
+                "pages": [{"page": 1, "part": title}], **query}
 # endregion
 
 

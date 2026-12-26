@@ -2,6 +2,7 @@ import threading
 import time
 from urllib.parse import quote
 
+import pytest
 from fastapi.testclient import TestClient
 
 from biliktv.core.config import Runner
@@ -30,6 +31,61 @@ def test_lyric_query_prefers_description_and_falls_back_to_video_title():
         "artist": "洛天依、乐正绫",
     }
     assert lyric_query(title) == {"song": "布虎记", "artist": "Vsinger六人"}
+
+
+@pytest.mark.parametrize("title, song, artist", [
+    ("Group A - Lanterns (Official Music Video)", "Lanterns", "Group A"),
+    ("A × B -Street Light", "Street Light", "A × B"),
+    ("灯笼／さゆ【MV】", "灯笼", "さゆ"),
+    ("灯笼 - Aya feat. Yumi (Covered by M.)", "灯笼", "Aya feat. Yumi"),
+    ("【无损音质】阿明《夜航》| 宣传语", "夜航", "阿明"),
+    ("“今晚首发”【小明原创曲】《夜航》【4K】", "夜航", "小明"),
+    ("【A×B原创曲】灯影", "灯影", "A×B"),
+    ("【演唱会】星火 唱：阿明（原版）", "星火", "阿明"),
+    ("《游戏》角色EP | Little Light", "Little Light", ""),
+    ("【官方原创曲】きゃぴ【演唱会】", "きゃぴ", ""),
+    ("第一周单品【原创曲/候鸟】", "候鸟", ""),
+    ("【唯一的歌名】", "【唯一的歌名】", ""),
+])
+def test_song_metadata_from_video_credits(title, song, artist):
+    assert lyric_query(title) == {"song": song, "artist": artist}
+
+
+def test_description_credits_override_ambiguous_title():
+    assert lyric_query("歌手甲 - 现场", "原唱：歌手乙\n歌曲：夜航\n演唱：歌手丙 作词：某某") == {
+        "song": "夜航", "artist": "歌手丙",
+    }
+
+
+def test_tagged_local_source_keeps_filename_and_exposes_song_and_artist(tmp_path):
+    audio = tmp_path / "stored.flac"
+    Runner().ffmpeg("-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "0.2",
+                    "-metadata", "title=夜航", "-metadata", "artist=小明", audio)
+    result = LocalSource.resolve(audio, title="Demo - Track")
+    assert result["title"] == "Demo - Track"
+    for source in (result, LocalSource(audio).acquire(tmp_path)):
+        assert (source["song"], source["artist"]) == ("夜航", "小明")
+    assert LocalSource.resolve(tmp_path / "A - B.mp4")["artist"] == "A"
+
+
+def test_bilibili_page_metadata_matches_download(tmp_path):
+    class FakeBridge:
+        def call(self, op, **kwargs):
+            result = {"title": "本周歌曲合集", "description": "歌曲：合集"}
+            if op == "resolve":
+                return {**result, "pages": [{"page": 1, "title": "正片"}, {"page": 2, "title": "02. A - B"}]}
+            return {**result, "part": "02. A - B"}
+
+        def close(self):
+            pass
+
+    provider = DownkyiProvider(FakeBridge)
+    resolved = provider.resolve("https://www.bilibili.com/video/BV1Yq4y1h77V?p=2")
+    media = provider.open_session(resolved["link"]).acquire(tmp_path, 2)
+    assert resolved["pages"][0]["song"] == "合集"
+    for row in (resolved, resolved["pages"][1], media):
+        assert (row["song"], row["artist"]) == ("B", "A")
+        assert "description" not in row
 
 
 def test_bilibili_resolve_exposes_editable_lyric_query():

@@ -51,6 +51,7 @@
 .word-block-controls { border: 0; padding: 0; margin: 8px 0 0; min-width: 0; }
 .word-block-lyrics { display: flex; flex-wrap: wrap; gap: 3px; padding: 8px 0; }
 .word-block-lyrics button { border: 1px solid var(--block-color); border-radius: 4px; padding: 4px 7px; font: inherit; color: var(--ink); background: color-mix(in srgb, var(--block-color) 36%, var(--panel)); cursor: pointer; white-space: pre-wrap; }
+.word-block-lyrics button[aria-current="time"], .word-timing-block[data-playing="true"] { background: color-mix(in srgb, var(--block-color) 72%, var(--panel)); }
 .word-block-lyrics .split-after { border-right: 3px solid var(--accent); }
 .word-block-scale { display: flex; justify-content: space-between; margin: 8px 0 4px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .word-block-timeline { position: relative; height: 66px; background: var(--panel-soft); border: 1px solid var(--line); border-radius: 6px; }

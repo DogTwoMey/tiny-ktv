@@ -1,6 +1,6 @@
-import { useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Alert, Button, Stack, TextField, Typography } from "@mui/material";
-import { adjustTimingBlock, lyricCharacters, parseNotation, wordsFromTimingBlocks } from "../../lyrics";
+import { adjustTimingBlock, lyricCharacters, parseNotation, progress, wordsFromTimingBlocks } from "../../lyrics";
 import type { Word } from "../../types";
 
 const colors = ["#78C8FF", "#FF91C3", "#D5B4F3", "#F4B568", "#73D4B7"];
@@ -12,11 +12,12 @@ interface Props {
   words?: Word[];
   blocks?: Word[];
   time: number;
+  playing: boolean;
   onChange: (blocks: Word[], words: Word[]) => void;
   onSeek: (time: number) => void;
 }
 
-export default function WordTimingEditor({ text, start, end, words, blocks, time, onChange, onSeek }: Props) {
+export default function WordTimingEditor({ text, start, end, words, blocks, time, playing, onChange, onSeek }: Props) {
   const [selected, setSelected] = useState(0);
   const [splitAfter, setSplitAfter] = useState(0);
   const [error, setError] = useState("");
@@ -73,6 +74,15 @@ export default function WordTimingEditor({ text, start, end, words, blocks, time
     setSplitAfter(0);
   };
 
+  const activeIndex = items.findIndex((item) => item.start <= time && time < item.end);
+  const active = items[activeIndex];
+  const fraction = active ? progress(active.start, active.end, time) : 0;
+  useEffect(() => {
+    if (!playing || activeIndex < 0 || activeIndex === index || drag.current) return;
+    if (document.activeElement?.closest(".word-block-controls")) return;
+    choose(activeIndex);
+  }, [playing, activeIndex, time]);
+
   const split = () => {
     const pivot = Math.round((block.start + ((block.end - block.start) * boundary) / characters.length) * 1000) / 1000;
     update([
@@ -112,12 +122,13 @@ export default function WordTimingEditor({ text, start, end, words, blocks, time
       <fieldset disabled={!!inputError || !Number.isFinite(span) || span <= 0} className="word-block-controls">
         <div className="word-block-lyrics" aria-label="歌词色块对应">
           {items.flatMap((item, i) =>
-            lyricCharacters(item.text).map((char, offset) => (
+            lyricCharacters(item.text).map((char, offset, chars) => (
               <button
                 type="button"
                 key={`${i}-${offset}`}
                 style={colorStyle(i)}
                 className={i === index && offset + 1 === splitAfter ? "split-after" : ""}
+                aria-current={i === activeIndex && offset === Math.floor(fraction * chars.length) ? "time" : undefined}
                 aria-label={`在“${char}”后分块`}
                 aria-pressed={i === index && offset + 1 === splitAfter}
                 onClick={() => {
@@ -140,6 +151,7 @@ export default function WordTimingEditor({ text, start, end, words, blocks, time
               key={i}
               className="word-timing-block"
               data-selected={i === index}
+              data-playing={i === activeIndex}
               style={{
                 ...colorStyle(i),
                 left: `${((item.start - start) / span) * 100}%`,

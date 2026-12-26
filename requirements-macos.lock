@@ -61,26 +61,17 @@ fastapi==0.141.1
     #   -c requirements-web.lock
     #   tiny-ktv (pyproject.toml)
 filelock==4.0.1
-    # via
-    #   huggingface-hub
-    #   torch
-    #   transformers
+    # via torch
 flatbuffers==25.12.19
     # via onnxruntime
 fsspec==2026.9.0
-    # via
-    #   huggingface-hub
-    #   torch
+    # via torch
 h11==0.16.0
     # via
     #   -c requirements-web.lock
     #   uvicorn
-hf-xet==1.6.0
-    # via huggingface-hub
+hf-xet==1.2.0
 huggingface-hub==0.36.2
-    # via
-    #   tokenizers
-    #   transformers
 idna==3.19
     # via
     #   -c requirements-web.lock
@@ -114,6 +105,8 @@ keyring==25.7.0
     # via
     #   -c requirements-web.lock
     #   tiny-ktv (pyproject.toml)
+korean-romanizer==0.28.0
+    # via tiny-ktv (pyproject.toml)
 lazy-loader==0.5
     # via librosa
 librosa==0.11.0
@@ -166,7 +159,6 @@ numpy==2.5.3
     #   soxr
     #   stable-ts
     #   torchvision
-    #   transformers
 omegaconf==2.4.0
     # via rapidocr
 onnx-weekly==1.24.0.dev20260914
@@ -186,11 +178,9 @@ opencv-python-headless==5.1.0.95
 packaging==26.3
     # via
     #   audio-separator
-    #   huggingface-hub
     #   lazy-loader
     #   onnxruntime
     #   pooch
-    #   transformers
 pillow==12.3.0
     # via
     #   qrcode
@@ -222,30 +212,23 @@ pykakasi==2.3.0
 pyyaml==6.0.3
     # via
     #   audio-separator
-    #   huggingface-hub
     #   ml-collections
-    #   transformers
 qrcode==8.2
     # via tiny-ktv (pyproject.toml)
 rapidocr==3.10.1
     # via tiny-ktv (pyproject.toml)
 regex==2026.9.10
-    # via
-    #   tiktoken
-    #   transformers
+    # via tiktoken
 requests==2.34.2
     # via
     #   audio-separator
-    #   huggingface-hub
     #   pooch
     #   tiktoken
-    #   transformers
 resampy==0.4.3
     # via audio-separator
 rotary-embedding-torch==0.6.5
     # via audio-separator
 safetensors==0.8.0
-    # via transformers
 samplerate==0.1.0
     # via audio-separator
 scikit-learn==1.9.1
@@ -280,7 +263,6 @@ threadpoolctl==3.7.0
 tiktoken==0.14.0
     # via openai-whisper
 tokenizers==0.22.2
-    # via transformers
 torch==2.14.0
     # via
     #   audio-separator
@@ -300,18 +282,14 @@ torchvision==0.29.0
 tqdm==4.70.1
     # via
     #   audio-separator
-    #   huggingface-hub
     #   openai-whisper
     #   stable-ts
-    #   transformers
 transformers==4.57.6
-    # via tiny-ktv (pyproject.toml)
 typing-extensions==4.16.0
     # via
     #   -c requirements-web.lock
     #   anyio
     #   fastapi
-    #   huggingface-hub
     #   librosa
     #   onnx-weekly
     #   pydantic

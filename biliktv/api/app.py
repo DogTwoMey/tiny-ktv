@@ -1,6 +1,7 @@
 """FastAPI application factory, security middleware, and local/LAN CLI entrypoint."""
 import argparse
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
+import errno
 import ipaddress
 import json
 import os
@@ -33,6 +34,7 @@ from .context import AppContext
 
 
 MAX_UPLOAD = 8 * 1024**3
+LAN_FALLBACK_PORT = 18930
 
 
 # region Origin & LAN helpers
@@ -291,15 +293,33 @@ def _open_when_ready(port: int, token: str, cancelled: threading.Event) -> None:
             return
 
 
+def _port_unavailable(exc: OSError) -> bool:
+    return exc.errno in (errno.EADDRINUSE, errno.EACCES) or getattr(exc, "winerror", None) in (10048, 10013)
+
+
+def _listen(stack: ExitStack, host: str, port: int) -> socket.socket:
+    listener = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+    if os.name == "nt":
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((host, port))
+    listener.listen(128)
+    return listener
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="tiny-ktv Studio")
-    parser.add_argument("--port", type=int, default=8930)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--lan", action="store_true")
     parser.add_argument("--public-url", help="LAN IPv4 or HTTPS origin reachable by phones and renderers")
     parser.add_argument("--cast-url", help="Private HTTP origin reachable by DLNA renderers when the client uses HTTPS")
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    automatic_port = args.port is None and args.public_url is None and args.cast_url is None
+    if args.port is None:
+        args.port = 8930
     directory = Path(args.data_dir or DATA_ROOT / ".local" / "studio").resolve()
     if not sys.argv[1:] and (directory / "lan.enabled").is_file():
         if detected := detect_lan_ipv4():
@@ -324,6 +344,9 @@ def main() -> None:
     if args.cast_url and not args.lan:
         parser.error("--cast-url 需要 --lan")
 
+    lan_host = urlsplit(args.public_url).hostname if args.lan else None
+    fallback_url = f"http://{lan_host}:{LAN_FALLBACK_PORT}" if automatic_port and args.lan else args.public_url
+
     if sys.stdout is None or sys.stderr is None:
         directory.mkdir(parents=True, exist_ok=True)
         log = (directory / "server.log").open("a", encoding="utf-8", buffering=1)
@@ -341,7 +364,8 @@ def main() -> None:
                 running = json.loads((directory / "launch.json").read_text(encoding="utf-8"))
                 port = running["port"]
                 token = (directory / "access.token").read_text(encoding="ascii").strip()
-                same_mode = running.get("public_url") == args.public_url and running.get("cast_url") == args.cast_url
+                same_mode = (running.get("public_url") in (args.public_url, fallback_url)
+                             and running.get("cast_url") == args.cast_url)
                 if type(port) is int and 1 <= port <= 65535 and len(token) >= 24 and _running_worker(port, token):
                     if not same_mode:
                         parser.error("该数据目录的工作室已在运行；更改网络模式前请先停止现有服务")
@@ -359,25 +383,37 @@ def main() -> None:
     launch_path = directory / "launch.json"
     temporary = launch_path.with_suffix(".tmp")
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            if os.name == "nt":
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            else:
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind((host, args.port))
-            listener.listen(128)
+        with ExitStack() as stack:
+            local_port = args.port
+            try:
+                listeners = [_listen(stack, host, args.port)]
+            except OSError as exc:
+                if not automatic_port or not _port_unavailable(exc):
+                    raise
+                # NOTE: 本机应用可能只占用回环端口，投屏仍须沿用防火墙已放行的局域网端口。
+                listeners = [_listen(stack, "127.0.0.1", 0)]
+                local_port = listeners[0].getsockname()[1]
+                if lan_host:
+                    try:
+                        listeners.append(_listen(stack, lan_host, args.port))
+                    except OSError as lan_error:
+                        if not _port_unavailable(lan_error):
+                            raise
+                        listeners.append(_listen(stack, lan_host, LAN_FALLBACK_PORT))
+                        args.public_url = fallback_url
+                        app.state.ctx.public_url = app.state.ctx.cast_url = fallback_url
             temporary.write_text(
-                json.dumps({"port": args.port, "public_url": args.public_url, "cast_url": args.cast_url}),
+                json.dumps({"port": local_port, "public_url": args.public_url, "cast_url": args.cast_url}),
                 encoding="utf-8",
             )
             temporary.replace(launch_path)
             if not args.no_browser:
                 browser_timer = threading.Timer(
-                    0.2, lambda: _open_when_ready(args.port, app.state.token, browser_cancelled),
+                    0.2, lambda: _open_when_ready(local_port, app.state.token, browser_cancelled),
                 )
                 browser_timer.daemon = True
                 browser_timer.start()
-            service = uvicorn.Server(uvicorn.Config(app, host=host, port=args.port, access_log=False, log_level="warning"))
+            service = uvicorn.Server(uvicorn.Config(app, host=host, port=local_port, access_log=False, log_level="warning"))
 
             def shutdown():
                 time.sleep(0.2)
@@ -385,7 +421,7 @@ def main() -> None:
                 app.state.events.close()
 
             app.state.shutdown_callback = shutdown
-            service.run(sockets=[listener])
+            service.run(sockets=listeners)
     finally:
         browser_cancelled.set()
         if browser_timer is not None:

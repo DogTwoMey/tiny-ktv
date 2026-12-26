@@ -1,7 +1,7 @@
 """Validated local preferences and creation job request schemas."""
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 LanguageCode = Literal["auto", "zh", "ja", "en", "ko", "fr", "es", "de", "ru", "it", "pt", "th"]
 WhisperModelId = Literal["turbo", "small", "large-v3"]
@@ -38,8 +38,14 @@ class JobRequest(BaseModel):
     lyrics_source: Literal["online", "transcribe", "import", "video", "none"] = "transcribe"
     lyrics_song: str = Field(default="", max_length=200)
     lyrics_artist: str = Field(default="", max_length=100)
-    lyrics_text: str = Field(default="", max_length=10000)
+    lyrics_text: str = Field(default="", max_length=100000)
     lyrics_format: Literal["txt", "lrc"] | None = None
     language: LanguageCode = "auto"
     model: WhisperModelId = "turbo"
     singer_mode: Literal["off", "gender", "voices"] = "gender"
+
+    @model_validator(mode="after")
+    def check_lyric_length(self):
+        if self.lyrics_format != "lrc" and len(self.lyrics_text) > 10000:
+            raise ValueError("纯文本歌词最多 10000 字")
+        return self

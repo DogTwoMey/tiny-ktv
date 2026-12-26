@@ -35,6 +35,22 @@ def test_optional_word_timing_roundtrip_keeps_version_one(tmp_path):
     assert "\\kf" not in (tmp_path / "static.ass").read_text(encoding="utf-8-sig")
 
 
+def test_confirmed_line_uses_sweep_until_word_timing_is_available(tmp_path):
+    data = project()
+    cue = data["cues"][0]
+    blocks = cue.pop("words")
+    path = tmp_path / "line.ass"
+    write_ass(data, path)
+    assert r"\t(0,3000,\clip(" in path.read_text(encoding="utf-8-sig")
+    assert "words" not in cue
+    cue["timing_blocks"] = blocks
+    write_ass(data, path)
+    assert r"{\k190}{\kf50}へ" in path.read_text(encoding="utf-8-sig")
+    data["subtitle_style"]["mode"] = "static"
+    write_ass(data, path)
+    assert r"\clip(" not in path.read_text(encoding="utf-8-sig")
+
+
 def test_manual_timing_blocks_roundtrip_shift_and_invalidation(tmp_path):
     data = project()
     cue = data["cues"][0]

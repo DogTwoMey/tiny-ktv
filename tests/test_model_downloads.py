@@ -101,6 +101,7 @@ with patch("requests.get", side_effect=AssertionError("Unexpected network access
     if (expected / "manifest.json").exists():
         vocal = expected / models.VOCAL_MODEL
         vocal.write_bytes(b"wrong")
+        assert prepare_models("singers") == prepare_models("backing") == expected
         with pytest.raises(RuntimeError, match="内置模型"):
             prepare_models()
         vocal.write_bytes(b"valid")
@@ -259,6 +260,88 @@ def test_authenticated_api_prepares_without_ai_and_shutdown_cancels(catalog, tmp
     assert app.state.ctx.model_downloads.closed
 
 
+@pytest.fixture
+def singing_cache(tmp_path, monkeypatch, model_host):
+    url, payload, _ = model_host
+    name = f"{models.HYPERSYNC_DIRECTORY}/model.safetensors"
+    monkeypatch.setattr(models, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(models, "MODEL_ROOT", tmp_path / ".models")
+    monkeypatch.setattr(models, "_hypersync_runtime", lambda: True)
+    monkeypatch.setitem(CATALOG["hypersync"], "files", ((name, url, len(payload), hashlib.sha256(payload).hexdigest()),))
+    return models.model_path(name)
+
+
+def test_hypersync_opt_in_download_restart_revoke(singing_cache, tmp_path, model_host, monkeypatch):
+    app = create_app(tmp_path / "studio", token="test-hypersync-consent-local")
+    download = "/api/models/hypersync/download"
+    consent = "/api/models/hypersync/consent"
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        def status():
+            caps = client.get("/api/capabilities").json()
+            card = next(m for m in caps["models"] if m["id"] == "hypersync")
+            assert card["alignment_default"] == any(op.get("model_id") == "hypersync" for op in caps["operations"])
+            return card
+
+        assert client.post(consent, json={}).status_code == 401
+        client.headers["Authorization"] = "Bearer test-hypersync-consent-local"
+        initial = status()
+        assert not initial["noncommercial_accepted"] and not initial["download_available"]
+        payload = {"noncommercial": True, "revision": initial["license_revision"]}
+        for invalid in ({"noncommercial": "true"}, {"noncommercial": 1}, {"revision": "old"}):
+            assert client.post(consent, json={**payload, **invalid}).status_code in (400, 422)
+        assert client.post(download).status_code == 400
+        with pytest.raises(ValueError, match="非商业"):
+            models.prepare("hypersync")
+        assert not model_host[2] and not singing_cache.exists()
+        assert client.post(consent, json=payload).is_success
+        assert status()["download_available"] and not status()["alignment_default"]
+        assert client.post(download).status_code == 202
+        app.state.ctx.model_downloads.thread.join(5)
+        assert status()["alignment_default"] and status()["verified"]
+        assert models.hypersync_directory() == singing_cache.parent
+        assert next(m for m in ModelDownloads().snapshot()["models"] if m["id"] == "hypersync")["alignment_default"]
+        with monkeypatch.context() as ctx:
+            ctx.setattr(models, "_hypersync_runtime", lambda: False)
+            assert not status()["alignment_default"]
+        assert client.post(consent, json={**payload, "noncommercial": False}).is_success
+        assert not status()["alignment_default"] and singing_cache.exists()
+        assert client.post(download).status_code == 400
+        assert models.hypersync_directory() is None
+        assert len(model_host[2]) == 1
+
+
+def test_hypersync_cache_requires_current_consent_and_valid_files(singing_cache, model_host, monkeypatch):
+    from biliktv.lyrics.alignment import alignment_model_cached, whisper_model_cached
+
+    singing_cache.parent.mkdir(parents=True)
+    singing_cache.write_bytes(model_host[1])
+    monkeypatch.setenv("BILIKTV_HYPERSYNC_DIR", str(singing_cache.parent))
+    project = {"duration": 180, "cues": [{"tokens": [{"text": "春风"}]}]}
+    dl = ModelDownloads()
+    assert not alignment_model_cached(project)
+    dl.set_hypersync_consent(True, models.HYPERSYNC_LICENSE)
+    assert alignment_model_cached(project) and not whisper_model_cached(project)
+    assert not alignment_model_cached({**project, "duration": 8})
+    with monkeypatch.context() as ctx:
+        ctx.setattr(models, "HYPERSYNC_LICENSE", "changed")
+        assert not alignment_model_cached(project)
+    singing_cache.write_bytes(b"x" * len(model_host[1]))
+    assert not alignment_model_cached(project)
+    models._consent_file().write_text("{", encoding="utf8")
+    assert not models.hypersync_accepted()
+
+
+def test_revoke_hypersync_stops_pending_download(singing_cache, model_host):
+    dl = ModelDownloads()
+    dl.set_hypersync_consent(True, models.HYPERSYNC_LICENSE)
+    with model_lock(singing_cache):
+        dl.start("hypersync")
+        dl.set_hypersync_consent(False, models.HYPERSYNC_LICENSE)
+        dl.thread.join(3)
+    assert not model_host[2] and not singing_cache.exists()
+    assert dl.states["hypersync"]["status"] == "cancelled"
+
+
 def test_catalog_hashes_and_paths_are_fixed():
     assert set(CATALOG.keys()) == {
         "vocal",
@@ -268,7 +351,7 @@ def test_catalog_hashes_and_paths_are_fixed():
         "turbo",
         "large-v3",
         "3dspeaker-timbre",
-        "sony-singer-identity",
+        "hypersync",
     }
     for spec in CATALOG.values():
         assert spec.get("runtime_status", "integrated") == "integrated"

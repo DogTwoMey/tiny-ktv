@@ -12,6 +12,8 @@ from pathlib import Path
 from functools import lru_cache
 from bisect import bisect_left, bisect_right
 
+from .ruby import annotate
+
 MAX_PROJECT_BYTES = 10_000_000
 MODELS = ("turbo", "large-v3", "small")
 ROLES = ("lead", "male", "female", "duet")
@@ -79,8 +81,16 @@ def validate(project, reviewed=False):
     for name in ("title", "language", "video", "audio"):
         if not isinstance(project.get(name), str):
             raise ValueError("字幕工程缺少标题、语言或媒体信息")
+    if "language_auto" in project and not isinstance(project["language_auto"], bool):
+        raise ValueError("自动识别语言设置无效")
+    for field in ("song", "artist"):
+        if field in project and not isinstance(project[field], str):
+            raise ValueError("工程歌名与歌手须为文字")
     from ..media.pipeline import pitch_filter
     pitch_filter(project.get("key"))
+    bpm = project.get("bpm")
+    if bpm is not None and (type(bpm) not in (int, float) or not 40 <= bpm <= 240):
+        raise ValueError("工程拍速须为 40 至 240 BPM")
     if "mix_settings" in project:
         from ..media.production import MixSettings
         MixSettings.model_validate(project["mix_settings"])
@@ -165,7 +175,7 @@ def validate(project, reviewed=False):
         validate_words(cue)
         if "timing_blocks" in cue:
             validate_words({**cue, "words": cue["timing_blocks"]})
-        if "word_timing_source" in cue and cue["word_timing_source"] not in ("manual", "aligned"):
+        if "word_timing_source" in cue and cue["word_timing_source"] not in ("manual", "aligned", "synced_lrc"):
             raise ValueError("逐词时间来源无效")
         alignment = cue.get("alignment")
         if alignment is not None:
@@ -181,6 +191,15 @@ def validate(project, reviewed=False):
             for key in ("signature", "confirmed_signature", "expected", "heard"):
                 if not isinstance(reading.get(key, ""), str) or len(reading.get(key, "")) > 2000:
                     raise ValueError("假名检查记录过长或格式无效")
+    analysis = project.get("singer_analysis", {})
+    if not isinstance(analysis, dict):
+        raise ValueError("演唱者分析格式无效")
+    routes = analysis.get("stem_by_singer", {})
+    if not isinstance(routes, dict) or any(
+        not isinstance(name, str) or not re.fullmatch(r"(male|female)-[1-9]\d?", name) or stem not in ("male", "female")
+        for name, stem in routes.items()
+    ):
+        raise ValueError("演唱者声轨映射无效")
     singers = project.get("singers", {})
     if not isinstance(singers, dict) or len(singers) > 40:
         raise ValueError("演唱者名单无效")
@@ -202,6 +221,8 @@ def validate(project, reviewed=False):
     if reference is not None:
         if not isinstance(reference, dict) or not isinstance(reference.get("text"), str) or not isinstance(reference.get("sources"), list):
             raise ValueError("歌词母本格式无效")
+        if any(key in reference and not isinstance(reference[key], str) for key in ("song", "artist")):
+            raise ValueError("歌词母本歌名与歌手须为文字")
         for source in reference["sources"]:
             if not isinstance(source, dict) or any(not isinstance(source.get(k), str) for k in ("title", "url")):
                 raise ValueError("歌词母本来源格式无效")
@@ -306,7 +327,7 @@ def place_harmony_cues_in_gaps(primary_cues, all_lines, harmony_flags, duration,
             if (
                 override is not None
                 and override["start"] >= max(last_harmony_end, min_allowed_start)
-                and override["end"] <= max_allowed_end + 1e-6
+                and override["end"] <= duration
                 and override["start"] < override["end"]
             ):
                 cues.append(override)
@@ -410,19 +431,6 @@ def aligned_words(cue, source_words):
     return words
 
 
-def annotate(text, language):
-    """Generate editable dictionary readings for Japanese kanji groups."""
-    if language != "ja" and not re.search(r"[\u3040-\u309f]", text):
-        return [{"text": text, "ruby": ""}]
-    from pykakasi import kakasi
-    items = kakasi().convert(text)
-    for index, item in enumerate(items[:-1]):
-        if item["orig"] == "密" and items[index + 1]["orig"].startswith("やか"):
-            item["hira"] = "ひそ"
-    return [{"text": item["orig"], "ruby": item["hira"] if re.search(r"[\u3400-\u9fff々]", item["orig"]) else ""}
-            for item in items if item["orig"]]
-
-
 def _map_reference_lines(project, lines):
     """Map sequential lyric lines onto existing cue intervals via character alignment."""
     text = "\n".join(lines)
@@ -518,42 +526,133 @@ def replace_lyrics(project, text):
         )
     else:
         result["cues"], ratio = _map_reference_lines(project, lines)
+
+    def timing_key(cue):
+        return cue["start"], cue["end"], cue_text(cue), cue.get("role", "lead")
+
+    locked = {timing_key(cue): cue for cue in project["cues"]
+              if cue.get("word_timing_source") in ("manual", "synced_lrc") or cue.get("timing_blocks")}
+    for i, cue in enumerate(result["cues"]):
+        if original := locked.get(timing_key(cue)):
+            result["cues"][i] = {**copy.deepcopy(original), "reviewed": False}
     validate(result)
     return result, ratio
 
 
-def imported_cues(text, duration, language, format="txt"):
-    if not isinstance(text, str) or not 0 < len(text.strip()) <= 10000:
-        raise ValueError("歌词需要包含文字，整首最多 10000 字")
-    if format == "txt":
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        step = duration / len(lines)
-        return [{"start": round(i * step, 3), "end": round((i + 1) * step, 3),
-                 "tokens": annotate(line, language), "reviewed": False,
-                 "alignment": {"uncertain": True, "estimated": True, "probability": 0}}
-                for i, line in enumerate(lines)]
-    if format != "lrc":
-        raise ValueError("请选择 TXT 或 LRC 歌词")
-    offset_match = re.search(r"\[offset:([+-]?\d+)\]", text, re.I)
+def _import_tokens(text, language):
+    if "{" not in text and "}" not in text:
+        return annotate(text, language)
+    result = []
+    for token in parse_notation(text):
+        result.extend([token] if token["ruby"] else annotate(token["text"], language))
+    return result
+
+
+_LRC_TIME = r"(\d{1,5}):(\d{1,2}(?:\.\d{1,3})?)"
+_LRC_LINE_TAG = re.compile(r"\[" + _LRC_TIME + r"\]")
+_LRC_WORD_TAG = re.compile("<" + _LRC_TIME + ">")
+
+
+def validate_lyrics_text(text, format="txt"):
+    limit = 100000 if format == "lrc" else 10000
+    if not isinstance(text, str) or len(text) > limit or not text.strip():
+        raise ValueError(f"歌词需要包含文字，整首最多 {limit} 字")
+
+
+def strip_lrc_word_tags(text: str) -> str:
+    return _LRC_WORD_TAG.sub("", text)
+
+
+def _lrc_time(tag, offset=0):
+    seconds = float(tag[2])
+    if seconds >= 60:
+        raise ValueError("LRC 秒数必须小于 60")
+    return round(int(tag[1]) * 60 + seconds + offset, 3)
+
+
+def lrc_rows(text: str, duration: float, *, include_breaks=False) -> list[tuple[float, str, float]]:
+    validate_lyrics_text(text, "lrc")
+    offset_match = re.search(r"\[offset:([+-]?\d{1,9})\]", text, re.I)
     offset = int(offset_match[1]) / 1000 if offset_match else 0
-    timed = []
-    for line in text.splitlines():
-        tags = list(re.finditer(r"\[(\d+):(\d{1,2})(?:\.(\d{1,3}))?\]", line))
-        lyric = re.sub(r"\[[^\]]*\]", "", line).strip()
-        if not lyric:
+    timed, breaks = [], set()
+    total = expanded = 0
+    for line in text.removeprefix("\ufeff").splitlines():
+        tags = list(_LRC_LINE_TAG.finditer(line))
+        if not tags:
             continue
+        lyric = re.sub(r"\[[^\[\]]*\]", "", line).strip()
+        plain = strip_lrc_word_tags(lyric).strip()
+        if not plain:
+            if include_breaks and line.strip() == tags[0][0]:
+                stop = _lrc_time(tags[0], offset)
+                if 0 < stop < duration:
+                    breaks.add(stop)
+            continue
+        total += len(tags) * (len(plain) + 1)
+        expanded += len(tags) * len(lyric)
+        if expanded > 100000:
+            raise ValueError("LRC 展开后含时间标签最多 100000 字")
+        if total - 1 > 10000:
+            raise ValueError("LRC 展开后歌词最多 10000 字")
+        base = _lrc_time(tags[0])
         for tag in tags:
-            if int(tag[2]) >= 60:
-                raise ValueError("LRC 秒数必须小于 60")
-            start = round(int(tag[1]) * 60 + int(tag[2]) + float("0." + (tag[3] or "0")) + offset, 3)
-            timed.append((start, lyric))
+            start = _lrc_time(tag, offset)
+            timed.append((start, lyric, round(start - base, 3)))
+    if timed and breaks:
+        breaks.difference_update(start for start, _, _ in timed)
+        timed.extend((stop, "", 0.) for stop in breaks)
     timed.sort(key=lambda row: row[0])
-    if not timed or any(start < 0 or start >= duration or i and start <= timed[i - 1][0]
-                        for i, (start, _) in enumerate(timed)):
+    if not timed or any(not 0 <= start < duration or i and start <= timed[i - 1][0]
+                        for i, (start, _, _) in enumerate(timed)):
         raise ValueError("LRC 时间须递增、没有重复且位于歌曲内")
-    return [{"start": start, "end": timed[i + 1][0] if i + 1 < len(timed) else duration,
-             "tokens": parse_notation(lyric), "reviewed": False}
-            for i, (start, lyric) in enumerate(timed)]
+    return timed
+
+
+def _lrc_cue(start, end, lyric, shift, language):
+    plain = strip_lrc_word_tags(lyric).strip()
+    if re.search(r"<\d+:", plain):
+        raise ValueError("LRC 逐字时间格式应为 <分:秒.毫秒>")
+    cue = {"start": start, "end": end, "tokens": _import_tokens(plain, language), "reviewed": False}
+    if len(cue_text(cue)) > 500:
+        raise ValueError("每行字幕最多 500 字")
+    tags = list(_LRC_WORD_TAG.finditer(lyric))
+    if not tags:
+        return cue
+
+    words, cursor = [], 0
+    for tag in [*tags, None]:
+        boundary = _lrc_time(tag, shift) if tag else end
+        if not start <= boundary <= end:
+            raise ValueError("LRC 逐字时间必须依次排列且位于本句范围内")
+        part = lyric[cursor:tag.start() if tag else None]
+        if part.strip():
+            visible = "".join(token["text"] for token in parse_notation(part))
+            words.append({"text": visible, "start": start, "end": boundary})
+        elif words:
+            words[-1]["text"] += part
+        if tag:
+            start, cursor = boundary, tag.end()
+    words[0]["text"] = words[0]["text"].lstrip()
+    words[-1]["text"] = words[-1]["text"].rstrip()
+    cue.update(end=words[-1]["end"], words=words, word_timing_source="synced_lrc")
+    validate_words(cue)
+    return cue
+
+
+def imported_cues(text, duration, language, format="txt"):
+    if format == "lrc":
+        rows = lrc_rows(text, duration, include_breaks=True)
+        return [_lrc_cue(start, rows[i + 1][0] if i + 1 < len(rows) else duration, lyric, shift, language)
+                for i, (start, lyric, shift) in enumerate(rows) if lyric]
+    if format != "txt":
+        raise ValueError("请选择 TXT 或 LRC 歌词")
+    validate_lyrics_text(text)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    step = duration / len(lines)
+    return [{"start": round(i * step, 3), "end": round((i + 1) * step, 3),
+             "tokens": _import_tokens(line, language), "reviewed": False,
+             "alignment": {"uncertain": True, "estimated": True, "probability": 0}}
+            for i, line in enumerate(lines)]
 
 
 def parse_notation(text):
@@ -762,7 +861,7 @@ def ass_time(seconds):
 def word_fragments(cue, offset, length):
     """Intersect timed words with a ruby token without inventing word boundaries."""
     cursor = 0
-    for word in cue.get("words", []):
+    for word in cue.get("words") or cue.get("timing_blocks", []):
         end = cursor + len(word["text"])
         start_at, end_at = max(offset, cursor), min(offset + length, end)
         if start_at < end_at:
@@ -782,7 +881,26 @@ def karaoke_text(cue, offset, length):
     return "".join(parts)
 
 
-def write_ass(project, path):
+def export_timeline(project, tempo, offset=0):
+    snapshot = copy.deepcopy(project)
+    for key in ("revision", "source_fingerprint", "practice_bookmarks"):
+        snapshot.pop(key, None)
+    snapshot["duration"] = snapshot["duration"] / tempo + offset
+
+    def retime(item):
+        item["start"] = item["start"] / tempo + offset
+        item["end"] = item["end"] / tempo + offset
+
+    for cue in snapshot["cues"]:
+        retime(cue)
+        for word in [*cue.get("words", []), *cue.get("timing_blocks", [])]:
+            retime(word)
+    for segment in ((snapshot.get("harmony") or {}).get("analysis") or {}).get("segments", []):
+        retime(segment)
+    return snapshot
+
+
+def write_ass(project, path, *, count_in=None):
     """Build positioned ASS lyric, ruby and optional chord events."""
     validate(project)
     from PIL import ImageFont
@@ -795,8 +913,27 @@ def write_ass(project, path):
              "[V4+ Styles]", "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
              f"Style: Default,{family},48,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,8,0,0,0,1", "",
              "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
-    def event(start, end, text, tags, layer=0, markup=False):
-        lines.append(f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{{{tags}}}" + (text if markup else ass_text(text)))
+    lead = count_in.seconds if count_in else 0
+
+    def event(start, end, text, tags, layer=0, markup=False, offset=lead):
+        lines.append(f"Dialogue: {layer},{ass_time(start + offset)},{ass_time(end + offset)},Default,,0,0,0,,{{{tags}}}" + (text if markup else ass_text(text)))
+
+    if lead:
+        tags = r"\an5\pos(640,360)\fs168\b1\bord0\shad0"
+        if count_in.beats:
+            bars = sum(beat == 1 for _, beat in count_in.beats)
+            bar = 0
+            for index, (start, beat) in enumerate(count_in.beats):
+                end = count_in.beats[index + 1][0] if index + 1 < len(count_in.beats) else lead
+                if beat == 1:
+                    bar += 1
+                event(start, end, str(beat), tags + (r"\1c&H8CEB80&" if beat == 1 else ""), offset=0)
+                if bars > 1:
+                    event(start, end, f"{bar} / {bars}", r"\an5\pos(640,490)\fs44\bord0\shad0", offset=0)
+        else:
+            for number in range(math.ceil(lead), 0, -1):
+                event(max(0, lead - number), lead - number + 1, str(number), tags, offset=0)
+
     regular_indices = [i for i, item in enumerate(project["cues"]) if not is_harmony_cue(item)]
     regular_rank = {idx: pos for pos, idx in enumerate(regular_indices)}
     regular_cues = [project["cues"][i] for i in regular_indices]
@@ -810,7 +947,6 @@ def write_ass(project, path):
         rgb = cue_color(project, cue, style)[1:]
         color = "&H" + rgb[4:6] + rgb[2:4] + rgb[:2] + "&"
         side = "center" if harmony else cue_side(cue, regular_rank[index], style)
-        opening = not harmony and regular_rank[index] == 0 and cue["start"] > 0 and (style["next_line"] or style["countdown"])
         base, ruby, groups = layout(cue, language=project["language"], style={**style, "_side": side})
         left, right = lyric_bounds(base, ruby, groups)
         singer_id = cue.get("singer_id")
@@ -824,9 +960,13 @@ def write_ass(project, path):
             x = 640 if harmony else (max(40, left) if side == "left" else min(1240, right))
             anchor = 8 if harmony else (7 if side == "left" else 9)
             top = max(20, groups[0][2] - ruby.size - (90 if style["show_chords"] and not harmony else 35))
-            event(0 if opening else cue["start"], cue["end"], singer_label,
+            event(cue["start"], cue["end"], singer_label,
                   f"\\an{anchor}\\pos({x:.0f},{top:.0f})\\fs26\\1c{color}", 2)
         milliseconds = round((cue["end"] - cue["start"]) * 1000)
+        mode = style["mode"]
+        if mode == "karaoke" and not (cue.get("words") or cue.get("timing_blocks")):
+            confirmed = cue.get("reviewed") and not (cue.get("alignment") or {}).get("estimated")
+            mode = "sweep" if confirmed else "static"
         offset = 0
         for token, x, y in groups:
             for text, font, top in ((token["text"], base, y), (token.get("ruby", ""), ruby, y - ruby.size - 8)):
@@ -835,13 +975,11 @@ def write_ass(project, path):
                     size = sum(font.getmetrics())
                     top -= font.getbbox(text)[1]
                     tags = f"\\an8\\pos({x:.2f},{top})\\fs{size}"
-                    if opening:
-                        event(0, cue["start"], text, tags)
-                    timed = style["mode"] == "karaoke" and bool(cue.get("words")) and font is base
+                    timed = mode == "karaoke" and font is base
                     content = karaoke_text(cue, offset, len(text)) if timed else text
-                    role_color = (harmony or cue.get("role", "lead") != "lead" or "lead" in project.get("role_colors", {})) and (style["mode"] == "static" or style["mode"] == "karaoke" and not cue.get("words"))
+                    role_color = mode == "static" and (harmony or cue.get("role", "lead") != "lead" or "lead" in project.get("role_colors", {}))
                     event(cue["start"], cue["end"], content, tags + (f"\\1c{color}\\2c&HFFFFFF&" if timed else f"\\1c{color}" if role_color else ""), markup=timed)
-                    if style["mode"] == "sweep":
+                    if mode == "sweep":
                         sweep = f"\\1c{color}\\clip({int(left)},0,{int(left)},720)\\t(0,{milliseconds},\\clip({int(left)},0,{math.ceil(right)},720))"
                         event(cue["start"], cue["end"], text, tags + sweep, 1)
             offset += len(token["text"])
@@ -875,7 +1013,7 @@ def write_ass(project, path):
         lead = max(prev_regular["start"] if prev_regular else 0, cue["start"] - NEXT_LINE_LEAD_SECONDS)
         if style["layout"] == "ktv" and prev_regular and cue["start"] <= prev_regular["end"] + NEXT_LINE_LEAD_SECONDS:
             lead = prev_regular["start"]
-        if not harmony and not opening and style["next_line"] and lead < cue["start"]:
+        if not harmony and prev_regular and style["next_line"] and lead < cue["start"]:
             base, ruby, groups = layout(cue, language=project["language"],
                                         style={**style, "font_size": 32, "next_line": False, "_side": side})
             preview_left, preview_right = lyric_bounds(base, ruby, groups)
@@ -894,7 +1032,7 @@ def write_ass(project, path):
             step = (cue["start"] - countdown_start) / 3
             font = load_font(font_path(project["language"], style["font_family"]), 38)
             left = (1280 - font.getlength("● ● ●")) / 2
-            top = groups[0][2] - ruby.size - (90 if singer_label else 35) - 50 if opening else 720 - style["bottom"] - 80
+            top = 720 - style["bottom"] - 80
             for count in (3, 2, 1):
                 start, end = cue["start"] - count * step, cue["start"] - (count - 1) * step
                 dots = " ".join("●" for _ in range(count))

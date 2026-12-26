@@ -191,6 +191,37 @@ class Bridge:
 
 
 # region Provider adapter
+def _part_query(query: dict, part: str) -> dict:
+    name = re.sub(r"^(?:[Pp]?\d{1,3}[ .、_-]+)", "", part.strip())
+    if not name or re.fullmatch(r"(?:[Pp]?\d+|正片|完整版|原版|原唱|伴奏|纯音乐|无人声|歌词|现场|MV|PV|Live|卡拉OK|无损|高清|4k)(?:版|音质)?", name, re.I):
+        return query
+    fields = lyric_query(name)
+    if fields["artist"] or "《" in name or re.search(r"合集|歌单|专辑|演唱会|曲集|精选", query["song"]):
+        return {"song": fields["song"], "artist": fields["artist"] or query["artist"]}
+    return query
+
+
+def _resolved_video(link: VideoLink, result: dict, provider) -> dict:
+    query = lyric_query(result["title"], result.get("description", ""))
+    pages = [{"page": p["page"], "part": p["title"]} for p in result["pages"]]
+    selected = query
+    if len(pages) > 1:
+        for page in pages:
+            fields = _part_query(query, page["part"])
+            page.update(fields)
+            if page["page"] == link.page:
+                selected = fields
+    return {
+        "provider": provider.id,
+        "provider_name": provider.name,
+        "link": link.url,
+        "title": result["title"],
+        "selected_page": link.page,
+        "pages": pages,
+        **selected,
+    }
+
+
 class DownkyiSession:
     """Per-job download session owning an isolated Bridge child process for safe cancellation."""
 
@@ -204,7 +235,10 @@ class DownkyiSession:
         # NOTE: Each attempt re-requests playurl, so Bilibili may hand out a healthier CDN node.
         for attempt in range(3):
             try:
-                return self._bridge.call("download", id=self.link.id, page=target_page, directory=str(directory))
+                result = self._bridge.call("download", id=self.link.id, page=target_page, directory=str(directory))
+                query = lyric_query(result["title"], result.pop("description", ""))
+                result.update(_part_query(query, result.pop("part", "") or ""))
+                return result
             except BridgeError as error:
                 if "（NETWORK）" not in str(error) or attempt == 2:
                     raise
@@ -265,15 +299,7 @@ class DownkyiProvider:
             result = bridge.call("resolve", id=link.id)
         finally:
             bridge.close()
-        return {
-            "provider": self.id,
-            "provider_name": self.name,
-            "link": link.url,
-            "title": result["title"],
-            "selected_page": link.page,
-            **lyric_query(result["title"], result.get("description", "")),
-            "pages": [{"page": p["page"], "part": p["title"]} for p in result["pages"]],
-        }
+        return _resolved_video(link, result, self)
 
     def open_session(self, text: str) -> DownkyiSession:
         link = self.validate_link(text)
@@ -343,15 +369,7 @@ class BilibiliSource:
     def resolve(self, text: str) -> dict:
         link = parse_share(text, resolve_short_link)
         result = self.bridge.call("resolve", id=link.id)
-        return {
-            "provider": self.id,
-            "provider_name": self.name,
-            "link": link.url,
-            "title": result["title"],
-            "selected_page": link.page,
-            **lyric_query(result["title"], result.get("description", "")),
-            "pages": [{"page": p["page"], "part": p["title"]} for p in result["pages"]],
-        }
+        return _resolved_video(link, result, self)
 
     def acquire(self, directory: Path, page: int = 1) -> dict:
         if self.link is None:

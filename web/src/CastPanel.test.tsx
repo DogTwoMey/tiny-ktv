@@ -78,10 +78,14 @@ it("distinguishes exported mixes by singing part, speed and pitch", () => {
     video("source", { source: 0 }),
     { ...role, singers: { "male-1": { display_name: "阿明" } },
       production: { mix: { ...role.production.mix, singer_gains: { "male-1": 0 } } } },
+    { ...role, id: "shared", singers: { "male-1": { display_name: "阿森" }, "female-1": { display_name: "小悦" } },
+      stem_by_singer: { "male-1": "female" },
+      production: { mix: { ...role.production.mix, gains: { instrumental: 0, female: 0 }, singer_solo: ["male-1"] } } },
     { ...role, id: "solo", singers: { "male-1": { display_name: "阿明" }, "male-2": { display_name: "小林" } },
       production: { mix: { ...role.production.mix, singer_solo: ["male-1"] } } },
   ]} />);
   expect(html).toContain("唱小林 · 0.95× · -2 半音 · Song");
+  expect(html).toContain("唱小悦 · 0.95× · -2 半音 · Song");
   for (const part of ["唱男声", "唱女声", "原唱", "唱阿明"]) {
     expect(html).toContain(part + " · 0.95× · -2 半音 · Song");
   }

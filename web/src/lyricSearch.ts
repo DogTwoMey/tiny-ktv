@@ -1,3 +1,5 @@
+import { parseLrc } from "./lyrics";
+
 // Drop leading video labels before searching for the song itself.
 export function normalizeLyricSongTitle(title: string): string {
   const trimmed = title.trim();
@@ -23,6 +25,8 @@ export interface LyricCandidate {
   status: string;
   sources: { title: string; url: string }[];
   matches?: { artist: string; version: string };
+  duration?: number;
+  synced_lrc?: string;
 }
 
 // Keep source-backed editions separate until the user chooses a recording.
@@ -41,6 +45,20 @@ export function lyricCandidates(result: LyricSearchResult): LyricCandidate[] {
   return text.trim() && sources.length
     ? [{ song: result.song || "", artist: result.artist || "", version: "", text, sources, status: "lyrics_found" }]
     : [];
+}
+
+export const lrcLimit = 100000;
+export const plainLyricsLimit = 10000;
+
+export function candidateLyrics(candidate: LyricCandidate, duration: number): string {
+  const { text, synced_lrc, duration: recorded } = candidate;
+  if (!synced_lrc || synced_lrc.length > lrcLimit || !recorded || Math.abs(recorded - duration) > 2) return text;
+  try {
+    parseLrc(synced_lrc, duration);
+    return synced_lrc;
+  } catch {
+    return text;
+  }
 }
 
 export function needsSearchPartner(model?: string, endpoint?: string): boolean {

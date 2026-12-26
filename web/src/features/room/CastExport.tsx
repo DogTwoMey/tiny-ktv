@@ -6,6 +6,7 @@ import type { Preflight } from "../../capabilities";
 import { singerName } from "../../lyrics";
 import { trackPresets } from "../../trackAudio";
 import type { Asset, Job, MixSettings, ProductionInfo } from "../../types";
+import CountInControls, { DEFAULT_COUNT_IN, prepareCountIn } from "../CountInControls";
 
 interface Props {
   project: Asset;
@@ -34,6 +35,7 @@ export function toggleStem(gains: MixSettings["gains"], id: string, gain = 0) {
 export default function CastExport({ project, disabled, preflight, onSubmit }: Props) {
   const [info, setInfo] = useState<ProductionInfo>();
   const [mix, setMix] = useState<MixSettings>();
+  const [countInDraft, setCountInDraft] = useState(DEFAULT_COUNT_IN);
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -66,6 +68,7 @@ export default function CastExport({ project, disabled, preflight, onSubmit }: P
   const singers = info.singer_ids ?? [];
   const burn = (info.cue_count ?? project.cue_count ?? 0) > 0;
   const hasTracks = Object.keys(mix.gains).length > 0;
+  const countIn = prepareCountIn(countInDraft, info.bpm, mix);
   const submit = async () => {
     setBusy(true);
     setError("");
@@ -74,6 +77,7 @@ export default function CastExport({ project, disabled, preflight, onSubmit }: P
       if (preflight && !(await preflight([{ id: "produce" }], context))) return;
       const job = await post<Job>(`/assets/${project.id}/produce`, {
         format: "video", revision: info.revision, burn_subtitles: burn,
+        ...(countIn.value && { count_in: countIn.value }),
         mix: {
           key: mix.key, tempo: mix.tempo, gains: mix.gains,
           singer_gains: mix.singer_gains, singer_solo: mix.singer_solo,
@@ -126,7 +130,7 @@ export default function CastExport({ project, disabled, preflight, onSubmit }: P
           setMix({ ...mix, gains: toggleStem(mix.gains, id, info.mix_defaults.gains[id]) })))}
       </Stack>
       {["male", "female"].map(role => {
-        const group = singers.filter(id => id.startsWith(role + "-"));
+        const group = singers.filter(id => (info.stem_by_singer?.[id] ?? id.split("-")[0]) === role);
         if (!(role in mix.gains) || group.length < 2) return null;
         const solo = mix.singer_solo?.filter(id => group.includes(id)) ?? [];
         return <Stack key={role} direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
@@ -141,9 +145,10 @@ export default function CastExport({ project, disabled, preflight, onSubmit }: P
           })}
         </Stack>;
       })}
+      <CountInControls settings={countIn} onChange={setCountInDraft} disabled={locked} />
       {!hasTracks && <Alert severity="warning">请至少开启一条音轨。</Alert>}
       {problem}
-      <Button variant="contained" disabled={locked || !hasTracks} onClick={submit}>
+      <Button variant="contained" disabled={locked || !hasTracks || !!countIn.error} onClick={submit}>
         {busy ? "正在提交…" : "导出 MP4 并选中"}
       </Button>
     </Stack>

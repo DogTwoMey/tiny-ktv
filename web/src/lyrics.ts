@@ -319,7 +319,7 @@ export function shiftCues(project: Project, indices: number[], seconds: number):
 
 export function timingWarning(cue: Cue) {
   const alignment = cue.alignment;
-  if (isHarmonyCue(cue)) return alignment?.estimated ? "和声防重叠（可按需保留或删除）" : "";
+  if (isHarmonyCue(cue)) return alignment?.estimated ? "和声时间待确认" : alignment?.uncertain ? "和声待试听" : "";
   return alignment?.estimated ? "时间待打点" : alignment?.uncertain ? "对齐待试听"
     : alignment?.word_detail === "unavailable" ? "逐字待校" : !cue.words?.length ? "行级时间" : "";
 }
@@ -331,11 +331,15 @@ export function alignmentHighlight(cue: Cue): "unmatched" | "uncertain" | "" {
   return alignment?.estimated ? "unmatched" : alignment?.uncertain ? "uncertain" : "";
 }
 
+export function needsTimingReview(cue: Cue) {
+  return !isHarmonyCue(cue) && Boolean(
+    cue.alignment?.estimated || cue.alignment?.uncertain || cue.alignment?.word_detail === "unavailable",
+  );
+}
+
 // Check whether a cue still requires human confirmation or has an unresolved alignment warning.
 export function cueNeedsReview(cue: Cue): boolean {
-  if (!cue.reviewed) return true;
-  if (isHarmonyCue(cue)) return Boolean(cue.alignment?.estimated);
-  return Boolean(cue.alignment?.estimated || cue.alignment?.uncertain || cue.alignment?.word_detail === "unavailable");
+  return !cue.reviewed || Boolean(cue.alignment?.estimated) || needsTimingReview(cue);
 }
 
 // Confirm a cue's timing as human-verified and clear provisional/uncertain alignment warnings.
@@ -352,6 +356,21 @@ export function confirmCue(cue: Cue): Cue {
     }
   }
   return next;
+}
+
+export function sameTimingLine(current: Cue, target: Cue) {
+  return current.start === target.start && current.end === target.end &&
+    (current.role || "lead") === (target.role || "lead") && current.singer_id === target.singer_id &&
+    cueText(current) === cueText(target);
+}
+
+export function sameTimingTarget(current: Cue | undefined, target: Cue) {
+  return current && sameTimingLine(current, target) && notation(current) === notation(target);
+}
+
+export function canFillWordTiming(cue: Cue) {
+  return cue.reviewed && !cue.alignment?.estimated && !cue.alignment?.uncertain &&
+    !cue.words?.length && !cue.timing_blocks?.length && cue.word_timing_source !== "manual";
 }
 
 // Trim a neighbor cue when an adjacent boundary moves while preserving still-valid word timing.
@@ -471,27 +490,37 @@ export function progress(start: number, end: number, time: number) {
 
 // Split timed groups at ruby boundaries without changing their real word interval.
 export function timedTokens(cue: Cue, time: number) {
+  const intervals = cue.words?.length ? cue.words : cue.timing_blocks;
+  if (!intervals?.length) {
+    const runs = cue.tokens.map(token => lyricCharacters(token.text));
+    const length = runs.reduce((total, run) => total + run.length, 0);
+    let remaining = progress(cue.start, cue.end, time) * length;
+    return cue.tokens.map((token, index) => {
+      const pieces = runs[index].map((text, i) => ({ text, fill: progress(i, i + 1, remaining) }));
+      if (!pieces.length) pieces.push({ text: token.text, fill: remaining > 0 ? 1 : 0 });
+      remaining -= runs[index].length;
+      return { ...token, pieces };
+    });
+  }
+
   let tokenOffset = 0;
   return cue.tokens.map((token) => {
     const tokenStart = tokenOffset;
     tokenOffset += token.text.length;
     let wordOffset = 0;
-    const pieces = (cue.words || []).flatMap((word) => {
+    const pieces = intervals.flatMap((word) => {
       const wordStart = wordOffset;
       wordOffset += word.text.length;
       const start = Math.max(tokenStart, wordStart);
       const end = Math.min(tokenOffset, wordOffset);
       if (start >= end) return [];
-      const filled = progress(word.start, word.end, time) * word.text.length;
-      return [
-        {
-          text: word.text.slice(start - wordStart, end - wordStart),
-          fill: Math.max(
-            0,
-            Math.min(1, (filled - (start - wordStart)) / (end - start)),
-          ),
-        },
-      ];
+      const first = wordOffset - word.text.trimStart().length;
+      const last = wordStart + word.text.trimEnd().length;
+      const cursor = first + progress(word.start, word.end, time) * (last - first);
+      return [{
+        text: word.text.slice(start - wordStart, end - wordStart),
+        fill: progress(Math.max(first, start), Math.min(last, end), cursor),
+      }];
     });
     return { ...token, pieces };
   });
@@ -540,36 +569,81 @@ export function editCue(
   return result;
 }
 
-// LRC provides line timestamps; word tracking stays unavailable until alignment.
-export function parseLrc(text: string, duration: number): Cue[] {
-  let offset = 0;
-  const offsetMatch = text.match(/\[offset:([+-]?\d+)\]/i);
-  if (offsetMatch) offset = Number(offsetMatch[1]) / 1000;
-  const rows: { start: number; text: string }[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const matches = [...line.matchAll(/\[(\d+):(\d{1,2}(?:\.\d{1,3})?)\]/g)];
-    const content = line.replace(/\[[^\]]+\]/g, "").trim();
-    if (!content) continue;
-    for (const match of matches)
-      rows.push({
-        start: Math.max(0, Number(match[1]) * 60 + Number(match[2]) + offset),
-        text: content,
-      });
+const LRC_WORD_TAG = /<(\d{1,5}):(\d{1,2}(?:\.\d{1,3})?)>/g;
+
+function lrcTime(tag: RegExpMatchArray, offset = 0) {
+  const seconds = Number(tag[2]);
+  if (seconds >= 60) throw new Error("LRC 秒数必须小于 60。");
+  return Math.round((Number(tag[1]) * 60 + seconds + offset) * 1000) / 1000;
+}
+
+function lrcCue(start: number, end: number, lyric: string, shift: number): Cue {
+  const plain = lyric.replace(LRC_WORD_TAG, "").trim();
+  if (/<\d+:/.test(plain)) throw new Error("LRC 逐字时间格式应为 <分:秒.毫秒>。");
+  const cue: Cue = { start, end, tokens: parseNotation(plain), reviewed: false };
+  const tags = [...lyric.matchAll(LRC_WORD_TAG)];
+  if (!tags.length) return cue;
+  const words: Word[] = [];
+  let cursor = 0;
+  for (const tag of [...tags, null]) {
+    const boundary = tag ? lrcTime(tag, shift) : end;
+    if (boundary < start || boundary > end) throw new Error("LRC 逐字时间必须依次排列且位于本句范围内。");
+    const part = lyric.slice(cursor, tag?.index);
+    if (part.trim()) {
+      const text = parseNotation(part).map(token => token.text).join("");
+      words.push({ text, start, end: boundary });
+    } else if (words.length) {
+      words.at(-1)!.text += part;
+    }
+    if (tag) {
+      start = boundary;
+      cursor = tag.index + tag[0].length;
+    }
   }
-  rows.sort((a, b) => a.start - b.start);
+  words[0].text = words[0].text.trimStart();
+  const last = words.at(-1)!;
+  last.text = last.text.trimEnd();
+  return { ...cue, end: last.end, words, word_timing_source: "synced_lrc" };
+}
+
+export function parseLrc(text: string, duration: number): Cue[] {
+  if (text.length > 100000) throw new Error("LRC 最多 100000 字。");
+  const offset = Number(text.match(/\[offset:([+-]?\d{1,9})\]/i)?.[1] ?? 0) / 1000;
+  const rows: { start: number; text: string; shift: number }[] = [];
+  const breaks = new Set<number>();
+  let total = 0, expanded = 0;
+  for (const line of text.replace(/^\uFEFF/, "").split(/\r\n?|\n/)) {
+    const matches = [...line.matchAll(/\[(\d{1,5}):(\d{1,2}(?:\.\d{1,3})?)\]/g)];
+    if (!matches.length) continue;
+    const content = line.replace(/\[[^\[\]]*\]/g, "").trim();
+    const plain = content.replace(LRC_WORD_TAG, "").trim();
+    if (!plain) {
+      if (line.trim() === matches[0][0]) {
+        const stop = lrcTime(matches[0], offset);
+        if (stop > 0 && stop < duration) breaks.add(stop);
+      }
+      continue;
+    }
+    total += matches.length * (Array.from(plain).length + 1);
+    expanded += matches.length * content.length;
+    if (expanded > 100000) throw new Error("LRC 展开后含时间标签最多 100000 字。");
+    if (total - 1 > 10000) throw new Error("LRC 展开后歌词最多 10000 字。");
+    const base = lrcTime(matches[0]);
+    for (const match of matches) {
+      const start = lrcTime(match, offset);
+      rows.push({ start, text: content, shift: Math.round((start - base) * 1000) / 1000 });
+    }
+  }
   if (!rows.length)
     throw new Error("没有找到 LRC 时间标签，例如 [00:12.50]歌词。");
-  if (
-    rows.some(
-      (row, i) =>
-        row.start >= duration || (i > 0 && row.start === rows[i - 1].start),
-    )
-  )
+  if (breaks.size) {
+    for (const row of rows) breaks.delete(row.start);
+    for (const start of breaks) rows.push({ start, text: "", shift: 0 });
+  }
+  rows.sort((a, b) => a.start - b.start);
+  if (rows.some((row, i) => row.start < 0 || row.start >= duration || (i > 0 && row.start === rows[i - 1].start)))
     throw new Error("LRC 包含重复或超出视频时长的时间，请先修正。");
-  return rows.map((row, i) => ({
-    start: row.start,
-    end: rows[i + 1]?.start ?? duration,
-    tokens: parseNotation(row.text),
-    reviewed: false,
-  }));
+  const cues = rows.flatMap((row, i) => row.text ? [lrcCue(row.start, rows[i + 1]?.start ?? duration, row.text, row.shift)] : []);
+  validateCues(cues, duration);
+  return cues;
 }

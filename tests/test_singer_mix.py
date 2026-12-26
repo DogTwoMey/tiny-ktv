@@ -23,6 +23,27 @@ def test_role_windows_preserve_gaps_and_shared_overlaps():
     assert singer_gain_windows(project, "female", solo) == [(0, 2, 0), (2, 4, .4), (4, 8, 0)]
 
 
+def test_mapped_singer_shares_the_physical_stem_for_solo_and_gain():
+    project = {"duration": 6, "singer_analysis": {"stem_by_singer": {"male-1": "female"}}, "cues": [
+        {"start": 1, "end": 3, "role": "male", "singer_id": "male-1"},
+        {"start": 2, "end": 4, "role": "female", "singer_id": "female-1"},
+        {"start": 4, "end": 5, "role": "male", "singer_id": "male-2"},
+    ]}
+    mix = MixSettings(singer_gains={"male-1": .3})
+    assert singer_gain_windows(project, "female", mix) == [(1, 2, .3)]
+    assert singer_gain_windows(project, "male", mix) == []
+    solo = mix.model_copy(update={"singer_solo": ["male-1"]})
+    assert singer_gain_windows(project, "female", solo) == [(0, 1, 0), (1, 3, .3), (3, 6, 0)]
+    assert singer_gain_windows(project, "male", solo) == []
+
+
+@pytest.mark.parametrize("mapping", [None, ["male-1"], {"male-1": "vocals"}, {"male-1": "female"}])
+def test_invalid_or_unavailable_stem_uses_the_cue_role(mapping):
+    project = {"duration": 4, "stems": {"male": "male.wav"}, "singer_analysis": {"stem_by_singer": mapping},
+               "cues": [{"start": 1, "end": 2, "role": "male", "singer_id": "male-1"}]}
+    assert singer_gain_windows(project, "male", MixSettings(singer_solo=["male-1"])) == [(0, 1, 0), (2, 4, 0)]
+
+
 def test_removed_solo_identity_does_not_silence_remaining_singers():
     project = {"duration": 4, "cues": [
         {"start": 1, "end": 2, "role": "female", "singer_id": "female-2"},
@@ -57,17 +78,21 @@ def test_export_applies_role_gain_on_source_clock_before_tempo(tmp_path, start, 
     assert .95 < amplitude(.7) / amplitude(3.3) < 1.05
 
 
-def test_daw_stems_preserve_audio_while_mix_applies_role_controls(tmp_path):
+@pytest.mark.parametrize("role", ["female", "male"])
+def test_daw_stems_preserve_audio_while_mix_applies_role_controls(tmp_path, role):
     rate = 48000
     signal = .1 * np.sin(2 * np.pi * 440 * np.arange(2 * rate) / rate)
     sf.write(tmp_path / "female.wav", signal, rate, subtype="FLOAT")
+    solo = f"{role}-2"
     project = {"title": "Role mix", "duration": 2, "audio": "female.wav",
                "stems": {"female": "female.wav"}, "cues": [
         {"start": 0, "end": 1, "role": "female", "singer_id": "female-1"},
-        {"start": 1, "end": 2, "role": "female", "singer_id": "female-2"},
+        {"start": 1, "end": 2, "role": role, "singer_id": solo},
     ]}
+    if role == "male":
+        project["singer_analysis"] = {"stem_by_singer": {solo: "female"}}
     mix = MixSettings(quality="standard", gains={"female": 0},
-                      singer_gains={"female-1": 0}, singer_solo=["female-2"])
+                      singer_solo=[solo])
     bundle = export_daw_bundle(project, tmp_path, tmp_path / "stems.zip", mix)
     with zipfile.ZipFile(bundle) as archive:
         stem, _ = sf.read(io.BytesIO(archive.read("female.wav")))

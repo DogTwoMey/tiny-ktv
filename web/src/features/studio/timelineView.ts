@@ -145,6 +145,11 @@ export function mergeSinger(project: Project, source: string, target: string): P
   const next = assignCueRole(project, indices, role, target);
   next.singers = { ...next.singers };
   delete next.singers[source];
+  if (project.singer_analysis?.stem_by_singer?.[source]) {
+    const routes = { ...project.singer_analysis.stem_by_singer };
+    delete routes[source];
+    next.singer_analysis = { ...project.singer_analysis, stem_by_singer: routes };
+  }
   refreshSingerNames(next);
   const mix = project.mix_settings;
   if (mix) {

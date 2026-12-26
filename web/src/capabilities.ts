@@ -25,7 +25,7 @@ export interface OperationContext {
   isCurrent?: () => boolean;
 }
 
-type ModelLookup = { check: "retry" | "align" | "gender" | "voices" | "references"; target: string };
+type ModelLookup = { check: "retry" | "align" | "align-words" | "gender" | "voices" | "references"; target: string };
 export type Preflight = (input: OperationRequest[] | ModelLookup, context?: OperationContext) => Promise<boolean>;
 
 export interface ModelItem {
@@ -45,6 +45,9 @@ export interface ModelItem {
   group?: string;
   runtime_ready?: boolean;
   download_available: boolean;
+  noncommercial_accepted?: boolean;
+  license_revision?: string;
+  alignment_default?: boolean;
 }
 
 export interface CapabilitiesSnapshot {
@@ -84,10 +87,23 @@ export const blockerLabels: Record<string, string> = {
   unavailable: "此功能暂不可用，请检查运行环境。",
 };
 
+export async function setHyperSyncConsent(model: ModelItem, noncommercial: boolean) {
+  if (model.id !== "hypersync" || !model.license_revision) throw new Error("请刷新状态后重新确认 HyperSync 许可。");
+  await post("/models/hypersync/consent", { noncommercial, revision: model.license_revision });
+  if (noncommercial) await post("/models/hypersync/download");
+}
+
 export function modelPlan(snapshot: CapabilitiesSnapshot, requests: OperationRequest[]) {
-  const blockers = operationBlockers(snapshot.operations, requests).filter((item) => item.code !== "unverified_weights");
+  const hyperSync = snapshot.models.some((model) => model.id === "hypersync" && model.alignment_default);
+  const requirements = requests.map((request) =>
+    hyperSync && request.id === "align" && ["turbo", "small", "large-v3"].includes(request.model_id ?? "")
+      ? { ...request, model_id: "hypersync" }
+      : request,
+  );
+  const blockers = operationBlockers(snapshot.operations, requirements).filter((item) => item.code !== "unverified_weights");
   const models = snapshot.models.filter((model) =>
-    model.download_available && blockers.some((item) => item.code === "missing_weights" && item.model_id === model.id),
+    model.download_available && (model.id !== "hypersync" || model.noncommercial_accepted === true) &&
+    blockers.some((item) => item.code === "missing_weights" && item.model_id === model.id),
   );
   const active = snapshot.models.find((model) => model.id === snapshot.active);
   return { blockers, models, active, canDownload: models.length > 0 && models.length === blockers.length };

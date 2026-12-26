@@ -214,7 +214,8 @@ export default function Player({
   const [unplayable, setUnplayable] = useState<{ key: string; ids: string[] }>();
   const failedIds = new Set(unplayable?.key === trackKey ? unplayable.ids : []);
   const stems = catalog?.key === trackKey ? catalog.stems.map(stem => ({ ...stem, available: stem.available && !failedIds.has(stem.id) })) : [];
-  const singerTracks = useMemo(() => singerTracksForProject(project), [project?.cues, project?.mix_settings]);
+  const singerTracks = useMemo(() => singerTracksForProject(project),
+    [project?.cues, project?.mix_settings, project?.stems, project?.singer_analysis?.stem_by_singer]);
   const recipeKey = mixRecipe ? JSON.stringify({ gains: mixRecipe.gains, singer_gains: mixRecipe.singer_gains || {}, singer_solo: mixRecipe.singer_solo || [] }) : "";
   const tracks = useMemo(() => {
     if (trackSelection?.key !== trackKey) return [];
@@ -571,8 +572,9 @@ export default function Player({
   const trackRows: TrackRow[] = stems.filter(stem => stem.available || ["source", "instrumental", "male", "female", "harmony"].includes(stem.id)).map(stem => {
     const state = tracks.find(track => track.id === stem.id);
     const children = tracks.filter(track => track.parentId === stem.id);
-    const segments = children.length && project
-      ? project.cues.filter(cue => !isHarmonyCue(cue) && (cue.role === stem.id && !!cue.singer_id || cue.role === "duet")).map(cue => ({ start: cue.start, end: cue.end,
+    const singerIds = children.length ? new Set(children.map(child => child.singerId)) : null;
+    const segments = singerIds && project
+      ? project.cues.filter(cue => !isHarmonyCue(cue) && (cue.singer_id && singerIds.has(cue.singer_id) || cue.role === "duet")).map(cue => ({ start: cue.start, end: cue.end,
           label: singerLabel(cue, project), color: singerTimelineColor(cue, project) }))
       : stem.id === "harmony" && project?.cues.some(isHarmonyCue)
         ? project.cues.filter(isHarmonyCue).map(cue => ({ start: cue.start, end: cue.end, label: `和声 · ${cueText(cue)}`, color: HARMONY_TIMELINE_COLOR }))

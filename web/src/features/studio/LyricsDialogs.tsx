@@ -19,10 +19,15 @@ import {
 import { FileUploadOutlined, SearchRounded } from "@mui/icons-material";
 import { api, post, put } from "../../api";
 import type { Preflight } from "../../capabilities";
-import { isHarmonyCue, parseLrc, reflowCues, roleLabels, singerTimelineColor, timingWarning } from "../../lyrics";
 import {
+  confirmCue, cueNeedsReview, cueText, isHarmonyCue, needsTimingReview, parseLrc, reflowCues, roleLabels, singerTimelineColor,
+} from "../../lyrics";
+import {
+  candidateLyrics,
+  lrcLimit,
   lyricCandidates,
   normalizeLyricSongTitle,
+  plainLyricsLimit,
   wrapLyrics,
   type LyricSearchResult,
 } from "../../lyricSearch";
@@ -42,7 +47,7 @@ interface Props {
   busy: string;
   error: string;
   importOpen: boolean;
-  alignDialogOpen: boolean;
+  alignScope: AlignScope | null;
   singerDialogOpen: boolean;
   styleDialogOpen: boolean;
   reflowText: string | null;
@@ -50,23 +55,19 @@ interface Props {
   setError: (error: string) => void;
   setMessage: (message: string) => void;
   setImportOpen: (open: boolean) => void;
-  setAlignDialogOpen: (open: boolean) => void;
+  setAlignScope: (scope: AlignScope | null) => void;
   setSingerDialogOpen: (open: boolean) => void;
   setStyleDialogOpen: (open: boolean) => void;
   setReflowText: (text: string | null) => void;
   persistEdits: () => Promise<Project>;
   commitProject: (next: Project, nextSelected?: number, recordUndo?: boolean) => void;
-  onReplaceServerProject: (saved: Project) => void;
+  onReplaceServerProject: (saved: Project, selected?: number) => void;
   onJob: (job: Job) => void;
   onOpenSettings: () => void;
   preflight: Preflight;
 }
 
-type AlignScope = "all" | "uncertain" | "current" | "role";
-
-export function needsTimingReview(cue: Cue) {
-  return ["时间待打点", "对齐待试听", "逐字待校"].includes(timingWarning(cue));
-}
+export type AlignScope = "all" | "uncertain" | "current" | "role" | "words";
 
 export async function submitLyrics(
   { asset, project, selected, preflight, persistEdits, onReplaceServerProject, onJob, activeJob }: Pick<
@@ -80,30 +81,48 @@ export async function submitLyrics(
   if (reference && !text) throw new Error("请先填写歌词。");
   const lrc = text && /\[\d+:\d/.test(text) ? parseLrc(text, project.duration) : null;
   if (scope) {
-    if (!(await preflight({ check: "align", target: asset.id }, {
+    if (!(await preflight({ check: scope === "words" ? "align-words" : "align", target: asset.id }, {
       label: "AI 自动打轴", assetId: asset.id, revision: project.revision,
     }))) return;
   }
   const saved = await persistEdits();
+  if (scope === "words") {
+    const cue = saved.cues[selected];
+    const target = project.cues[selected];
+    if (!cue || !target || cue.start !== target.start || cue.end !== target.end || cueText(cue) !== cueText(target)) {
+      throw new Error("所选歌词或起止时间已改变，请重新确认。");
+    }
+    let confirmed = saved;
+    if (cueNeedsReview(cue) || cue.alignment?.uncertain) {
+      confirmed = await put<Project>(`/assets/${asset.id}/edits`, {
+        revision: saved.revision,
+        cues: saved.cues.map((c, i) => i === selected ? confirmCue(c) : c),
+      });
+      onReplaceServerProject(confirmed, selected);
+    }
+    onJob(await post<Job>(`/assets/${asset.id}/align`, {
+      indices: [selected], words_only: true, revision: confirmed.revision,
+    }));
+    return;
+  }
+  let current = saved;
   if (reference && text) {
-    const imported = lrc
-      ? await put<Project>(`/assets/${asset.id}/edits`, {
-          revision: saved.revision, cues: lrc, reference, lyrics_search: null,
-        })
-      : await post<Project>(`/assets/${asset.id}/lyrics`, { text, reference, trust_master: trusted });
-    onReplaceServerProject(imported);
+    current = await post<Project>(`/assets/${asset.id}/lyrics`, {
+      text, reference, trust_master: trusted, revision: saved.revision, format: lrc ? "lrc" : "txt",
+    });
+    onReplaceServerProject(current);
   }
   if (!scope) return;
   const options =
     scope === "current"
       ? { indices: [selected] }
       : scope === "role"
-        ? { role: saved.cues[selected]?.role || "lead" }
+        ? { role: current.cues[selected]?.role || "lead" }
         : scope === "uncertain"
-          ? { indices: saved.cues.flatMap((item, i) => needsTimingReview(item) ? [i] : []) }
+          ? { indices: current.cues.flatMap((item, i) => needsTimingReview(item) ? [i] : []) }
           : {};
   if ("indices" in options && !options.indices?.length) throw new Error("所选范围内没有需要重新打轴的歌词。");
-  onJob(await post<Job>(`/assets/${asset.id}/align`, { ...options, trust_master: trusted }));
+  onJob(await post<Job>(`/assets/${asset.id}/align`, { ...options, trust_master: trusted, revision: current.revision }));
 }
 
 export default function LyricsDialogs(props: Props) {
@@ -119,7 +138,7 @@ export default function LyricsDialogs(props: Props) {
     busy,
     error,
     importOpen,
-    alignDialogOpen,
+    alignScope,
     singerDialogOpen,
     styleDialogOpen,
     reflowText,
@@ -127,7 +146,7 @@ export default function LyricsDialogs(props: Props) {
     setError,
     setMessage,
     setImportOpen,
-    setAlignDialogOpen,
+    setAlignScope,
     setSingerDialogOpen,
     setStyleDialogOpen,
     setReflowText,
@@ -143,18 +162,19 @@ export default function LyricsDialogs(props: Props) {
     return source === "video" && capabilities.ai?.vision !== false ? "video" : "paste";
   });
   const [lineLimit, setLineLimit] = useState(14);
-  const [songQuery, setSongQuery] = useState(() => project.reference?.song || normalizeLyricSongTitle(asset.title));
-  const [artistQuery, setArtistQuery] = useState(() => project.reference?.artist || asset.artist || "");
+  const [songQuery, setSongQuery] = useState(() => project.reference?.song || project.song || normalizeLyricSongTitle(asset.title));
+  const [artistQuery, setArtistQuery] = useState(() => project.reference?.artist || project.artist || asset.artist || "");
   const [versionQuery, setVersionQuery] = useState("");
   const [chosenCandidate, setChosenCandidate] = useState<number | null>(null);
   const [searchResult, setSearchResult] = useState<{ query: string; result: LyricSearchResult }>();
   const [drafts, setDrafts] = useState<Record<string, { text: string; reviewed: boolean }>>({});
-  const query = { song: songQuery.trim(), artist: artistQuery.trim(), version: versionQuery.trim() };
+  const query = { song: songQuery.trim(), artist: artistQuery.trim(), version: versionQuery.trim(), duration: project.duration };
   const result = searchResult?.query === JSON.stringify(query) ? searchResult.result : undefined;
   const candidates = useMemo(() => result ? lyricCandidates(result) : [], [result]);
   const candidate = importTab === "online" && chosenCandidate !== null ? candidates[chosenCandidate] : undefined;
-  const draftKey = candidate ? JSON.stringify([candidate.song, candidate.artist, candidate.version, candidate.text]) : importTab;
-  const importText = drafts[draftKey]?.text ?? candidate?.text ?? "";
+  const originalText = useMemo(() => candidate ? candidateLyrics(candidate, project.duration) : "", [candidate, project.duration]);
+  const draftKey = candidate ? JSON.stringify([candidate.song, candidate.artist, candidate.version, originalText]) : importTab;
+  const importText = drafts[draftKey]?.text ?? originalText;
   const trustMaster = drafts[draftKey]?.reviewed ?? false;
   const setDraft = (text: string, reviewed = false) => {
     setDrafts((prev) => ({ ...prev, [draftKey]: { text, reviewed } }));
@@ -162,16 +182,16 @@ export default function LyricsDialogs(props: Props) {
   };
   const hasEditor = importTab === "paste" || Boolean(candidate);
   const isLrc = /\[\d+:\d/.test(importText);
-  const canImport = hasEditor && Boolean(importText.trim()) && !busy && !activeJob;
+  const importLimit = isLrc ? lrcLimit : plainLyricsLimit;
+  const canImport = hasEditor && Boolean(importText.trim()) && importText.length <= importLimit && !busy && !activeJob;
   const canAlign = capabilities.ai?.alignment !== false;
   const replacing = project.cues.length > 0;
-  const [alignScope, setAlignScope] = useState<AlignScope>("all");
+  const wordsOnly = alignScope === "words";
   const [alignTrusted, setAlignTrusted] = useState(project.reference?.reviewed === true);
   const uncertainCount = useMemo(() => project.cues.filter(needsTimingReview).length, [project.cues]);
 
   useEffect(() => {
     setAlignTrusted(project.reference?.reviewed === true);
-    setAlignScope("all");
   }, [project.reference?.text, project.reference?.reviewed]);
 
   const [singerMode, setSingerMode] = useState<Settings["singer_mode"] | "references">("gender");
@@ -246,6 +266,7 @@ export default function LyricsDialogs(props: Props) {
     const reference: LyricReference = {
       ...(candidate && {
         song: candidate.song, artist: candidate.artist, version: candidate.version,
+        ...(candidate.synced_lrc === importText && { timing: "synced_lrc" as const }),
         retrieved_text: candidate.text, provider: result?.provider || "search", retrieved_at: result?.retrieved_at || "",
       }),
       text: importText.trim(),
@@ -262,7 +283,6 @@ export default function LyricsDialogs(props: Props) {
         onReplaceServerProject: (saved) => {
           props.onReplaceServerProject(saved);
           imported = true;
-          setAlignScope("all");
           setAlignTrusted(saved.reference?.reviewed === true);
           if (!autoAlign) {
             setMessage(isLrc
@@ -275,7 +295,7 @@ export default function LyricsDialogs(props: Props) {
     } catch (cause) {
       if (imported) {
         setImportOpen(false);
-        setAlignDialogOpen(true);
+        setAlignScope("all");
         setError(`歌词已保存。请查看任务状态，若打轴未启动可在此重试。${(cause as Error).message}`);
       } else {
         setError((cause as Error).message);
@@ -301,13 +321,13 @@ export default function LyricsDialogs(props: Props) {
   };
 
   const handleRunAlign = async () => {
-    if (busy || activeJob) return;
+    if (busy || activeJob || !alignScope) return;
     setBusy("align");
     setError("");
     try {
       await submitLyrics({ ...props, onJob: (job) => {
         onJob(job);
-        setAlignDialogOpen(false);
+        setAlignScope(null);
       } }, { scope: alignScope, trusted: alignTrusted });
     } catch (cause) {
       setError((cause as Error).message);
@@ -421,6 +441,9 @@ export default function LyricsDialogs(props: Props) {
                             {idx + 1}. {cand.song || query.song} {cand.artist && `· ${cand.artist}`} {cand.version && `（${cand.version}）`}
                           </Typography>
                           <Typography variant="body2" color="text.secondary" noWrap>
+                            {cand.duration && <>{Math.round(cand.duration)} 秒 · </>}
+                            {cand.synced_lrc && cand.duration && Math.abs(cand.duration - project.duration) <= 2 &&
+                              (/<\d+:\d/.test(cand.synced_lrc) ? "带词时间 · " : "带行时间 · ")}
                             {cand.text.split(/\r?\n/).slice(0, 2).join(" / ")}
                           </Typography>
                         </div>
@@ -489,6 +512,8 @@ export default function LyricsDialogs(props: Props) {
                   label={candidate ? "预览与校对" : "歌词文本"}
                   placeholder="粘贴歌词或 LRC…"
                   value={importText}
+                  error={importText.length > importLimit}
+                  helperText={importText.length > importLimit ? "歌词最多 " + importLimit + " 字" : undefined}
                   disabled={Boolean(busy)}
                   onChange={(e) => setDraft(e.target.value)}
                 />
@@ -582,7 +607,7 @@ export default function LyricsDialogs(props: Props) {
       </Dialog>
 
       {/* AI Forced Alignment */}
-      <Dialog open={alignDialogOpen} onClose={() => !busy && setAlignDialogOpen(false)} maxWidth="xs" fullWidth>
+      <Dialog open={Boolean(alignScope)} onClose={() => !busy && setAlignScope(null)} maxWidth="xs" fullWidth>
         <DialogTitle>AI 自动打轴</DialogTitle>
         <DialogContent>
           {error && (
@@ -591,38 +616,49 @@ export default function LyricsDialogs(props: Props) {
             </Alert>
           )}
           <Stack spacing={2} sx={{ pt: 1 }}>
-            <Typography variant="body2" color="text.secondary">
-              按本地演唱音频重新生成所选范围的时间轴。完成后可试听并逐句确认。
-            </Typography>
+            {wordsOnly && cue ? (
+              <Alert severity={cue.words?.length ? "warning" : "info"} sx={{ overflowWrap: "anywhere" }}>
+                第 {selected + 1} 句：{cueText(cue)}<br />
+                固定 {cue.start.toFixed(3)}–{cue.end.toFixed(3)} 秒，只为本句生成逐字时间。
+                {cue.words?.length ? "成功后将替换本句已有的逐字时间和色块。" : ""}
+              </Alert>
+            ) : (
+              <Typography variant="body2" color="text.secondary">
+                先按演唱音频对齐，再根据前后句的位置补打仍需核对的歌词。
+              </Typography>
+            )}
             {!canAlign && <Alert severity="warning">主机缺少自动打轴组件，可使用「按键打轴」。</Alert>}
             <TextField
               select
               size="small"
               disabled={Boolean(busy)}
               label="打轴范围"
-              value={alignScope}
+              value={alignScope ?? "all"}
               onChange={(e) => setAlignScope(e.target.value as typeof alignScope)}
             >
               <MenuItem value="all">全曲（{project.cues.length} 句）</MenuItem>
               <MenuItem value="uncertain" disabled={!uncertainCount}>仅时间轴待核对（{uncertainCount} 句）</MenuItem>
-              <MenuItem value="current" disabled={!cue}>仅当前选中的第 {selected + 1} 句</MenuItem>
+              <MenuItem value="current" disabled={!cue}>第 {selected + 1} 句 · 重新对齐整句</MenuItem>
+              <MenuItem value="words" disabled={!cue}>第 {selected + 1} 句 · 固定起止，逐字打点</MenuItem>
               <MenuItem value="role" disabled={!cue}>仅当前角色（{roleLabels[cue?.role || "lead"]}）</MenuItem>
             </TextField>
-            <FormControlLabel
-              control={<Checkbox disabled={Boolean(busy)} checked={alignTrusted} onChange={(_, v) => setAlignTrusted(v)} />}
-              label="已核对文字和演唱顺序"
-            />
+            {!wordsOnly && (
+              <FormControlLabel
+                control={<Checkbox disabled={Boolean(busy)} checked={alignTrusted} onChange={(_, v) => setAlignTrusted(v)} />}
+                label="已核对文字和演唱顺序"
+              />
+            )}
           </Stack>
         </DialogContent>
         <DialogActions>
-          <Button disabled={Boolean(busy)} onClick={() => setAlignDialogOpen(false)}>
+          <Button disabled={Boolean(busy)} onClick={() => setAlignScope(null)}>
             取消
           </Button>
           <Button variant="contained"
             disabled={Boolean(busy || activeJob) || !canAlign || !project.cues.length ||
-              (alignScope === "uncertain" && !uncertainCount) || (["role", "current"].includes(alignScope) && !cue)}
+              (alignScope === "uncertain" && !uncertainCount) || (!cue && (wordsOnly || alignScope === "role" || alignScope === "current"))}
             onClick={() => void handleRunAlign()}>
-            {busy === "align" ? "正在准备…" : "开始打轴"}
+            {busy === "align" ? "正在准备…" : wordsOnly ? "确认并逐字打点" : "开始打轴"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -648,7 +684,7 @@ export default function LyricsDialogs(props: Props) {
                     onClick={() => {
                       setSingerDialogOpen(false);
                       if (project.cues.length === 0) setImportOpen(true);
-                      else setAlignDialogOpen(true);
+                      else setAlignScope("all");
                     }}
                   >
                     {project.cues.length === 0 ? "去导入歌词" : "去自动打轴"}
@@ -666,13 +702,14 @@ export default function LyricsDialogs(props: Props) {
                   select
                   size="small"
                   label="演唱方式"
+                  helperText={singerMode === "voices" ? "自动区分独唱和合唱，保留已标注的角色。若多人共用一轨，可为每人标一句独唱，再标一句合唱后重试。" : undefined}
                   value={singerMode}
                   onChange={(e) => setSingerMode(e.target.value as typeof singerMode)}
                   fullWidth
                 >
                   <MenuItem value="off">单人演唱（不区分男女声）</MenuItem>
                   <MenuItem value="gender">区分男声 / 女声 / 合唱</MenuItem>
-                  <MenuItem value="voices">区分同性别多名演唱者（推荐 · 3D-Speaker）</MenuItem>
+                  <MenuItem value="voices">按音色区分多名演唱者（3D-Speaker）</MenuItem>
                   <MenuItem value="references">多参考声纹库匹配（3D-Speaker）</MenuItem>
                 </TextField>
                 <Button

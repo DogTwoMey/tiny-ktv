@@ -20,7 +20,7 @@ import {
 } from "@mui/icons-material";
 import { post, uploadBinary } from "../../api";
 import type { OperationRequest, Preflight } from "../../capabilities";
-import { normalizeLyricSongTitle } from "../../lyricSearch";
+import { lrcLimit, normalizeLyricSongTitle, plainLyricsLimit } from "../../lyricSearch";
 import { rememberLyricsSource } from "../../preferences";
 import {
   LANGUAGE_OPTIONS,
@@ -55,6 +55,8 @@ export default function QuickCreateCard({
   const [options, setOptions] = useState(() => creationDefaults(settings, capabilities));
   const touched = useRef(new Set<keyof typeof options>());
   const [lyricsText, setLyricsText] = useState("");
+  const isLrc = /\[\d+:\d/.test(lyricsText);
+  const lyricsLimit = isLrc ? lrcLimit : plainLyricsLimit;
   const [lyricsSong, setLyricsSong] = useState("");
   const [lyricsArtist, setLyricsArtist] = useState("");
   const [advanced, setAdvanced] = useState(false);
@@ -83,6 +85,13 @@ export default function QuickCreateCard({
     choose("lyrics", source);
   };
 
+  const choosePage = (media: Resolved, number: number) => {
+    const part = media.pages.find((item) => item.page === number);
+    setPage(number);
+    setLyricsSong(part?.song || media.song || normalizeLyricSongTitle(media.title));
+    setLyricsArtist(part?.artist ?? media.artist ?? "");
+  };
+
   const resolveLink = async (input: string) => {
     const trimmed = input.trim();
     if (!trimmed || !remoteReady) return;
@@ -94,9 +103,7 @@ export default function QuickCreateCard({
       if (seq !== resolveSeq.current) return;
       setResolved(result);
       setUpload(undefined);
-      setPage(result.selected_page || result.pages[0]?.page || 1);
-      setLyricsSong(result.song || normalizeLyricSongTitle(result.title));
-      setLyricsArtist(result.artist || "");
+      choosePage(result, result.selected_page || result.pages[0]?.page || 1);
     } catch (cause) {
       if (seq === resolveSeq.current) setError((cause as Error).message);
     } finally {
@@ -122,13 +129,13 @@ export default function QuickCreateCard({
     setBusy("upload");
     setError("");
     try {
-      const result = await uploadBinary(selected, selected.name);
+      const result = await uploadBinary<{ id: string; title: string; song?: string; artist?: string }>(selected, selected.name);
       setUpload({ ...result, audioOnly: /\.(wav|flac|mp3|m4a|ogg|opus|aac)$/i.test(selected.name) });
       setPage(1);
       setResolved(undefined);
       setText("");
-      setLyricsSong(normalizeLyricSongTitle(result.title));
-      setLyricsArtist("");
+      setLyricsSong(result.song || normalizeLyricSongTitle(result.title));
+      setLyricsArtist(result.artist || "");
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
@@ -151,6 +158,8 @@ export default function QuickCreateCard({
       }
       if (lyrics === "transcribe") {
         requirements.push({ id: "transcribe", model_id: model });
+      } else if (canAutoAlign && touched.current.has("model")) {
+        requirements.push({ id: "align", model_id: model });
       }
       if (singerMode === "voices" && canSplitSingers) {
         requirements.push({ id: "singers", model_id: "3dspeaker-timbre" });
@@ -162,7 +171,7 @@ export default function QuickCreateCard({
         mode,
         lyrics_source: lyrics,
         ...(lyrics === "import"
-          ? { lyrics_text: lyricsText, lyrics_format: /\[\d+:\d/.test(lyricsText) ? "lrc" : "txt" }
+          ? { lyrics_text: lyricsText, lyrics_format: isLrc ? "lrc" : "txt" }
           : {}),
         ...(resolved ? { resolved_title: resolved.title.slice(0, 200) } : {}),
         ...(lyrics === "online" ? { lyrics_song: lyricsSong.trim(), lyrics_artist: lyricsArtist.trim() } : {}),
@@ -189,13 +198,17 @@ export default function QuickCreateCard({
 
   const hasSource = Boolean(resolved || upload);
   const canSplitSingers = options.lyrics !== "none" && (options.mode !== "none" || options.lyrics === "transcribe");
+  const canAutoAlign = capabilities.ai?.alignment !== false && (
+    options.lyrics === "online" || options.lyrics === "video" ||
+    (options.lyrics === "import" && options.mode !== "none" && !isLrc)
+  );
   const ocrBlocked = upload?.audioOnly ? "当前素材是音频，请选择其他歌词来源。"
     : capabilities.ai?.vision === false ? "需要安装画面识别组件，请选择其他歌词来源。" : "";
   const canSubmit =
     !busy &&
     hasSource &&
     (options.lyrics !== "online" || (Boolean(lyricsSong.trim()) && lyricsSong.trim().length <= 200 && lyricsArtist.trim().length <= 100)) &&
-    (options.lyrics !== "import" || (Boolean(lyricsText.trim()) && lyricsText.length <= 10000)) &&
+    (options.lyrics !== "import" || (Boolean(lyricsText.trim()) && lyricsText.length <= lyricsLimit)) &&
     (options.lyrics !== "video" || !ocrBlocked);
 
   const providerHint = availableProviders.length === 1 ? availableProviders[0].placeholder : undefined;
@@ -340,7 +353,7 @@ export default function QuickCreateCard({
                   size="small"
                   label="选择分集"
                   value={page}
-                  onChange={(event) => setPage(Number(event.target.value))}
+                  onChange={(event) => choosePage(resolved, Number(event.target.value))}
                   sx={{ minWidth: 180 }}
                 >
                   {resolved.pages.map((item) => (
@@ -412,7 +425,7 @@ export default function QuickCreateCard({
                     onClick={() => chooseLyrics("import")}
                   >
                     <strong>导入 LRC / TXT</strong>
-                    <span>保留 LRC 时间轴，纯文本可在工作台对齐</span>
+                    <span>保留 LRC 时间轴，分轨时用已缓存模型对齐纯文本</span>
                   </button>
                   <button
                     type="button"
@@ -469,8 +482,8 @@ export default function QuickCreateCard({
                   value={lyricsText}
                   onChange={(event) => setLyricsText(event.target.value)}
                   slotProps={{ htmlInput: { "aria-label": "歌词文本" } }}
-                  error={lyricsText.length > 10000}
-                  helperText={`${lyricsText.length} / 10000 字${lyricsText.length > 10000 ? "，请缩短后再制作" : ""}`}
+                  error={lyricsText.length > lyricsLimit}
+                  helperText={`${lyricsText.length} / ${lyricsLimit} 字${lyricsText.length > lyricsLimit ? "，请缩短后再制作" : ""}`}
                 />
                 <input
                   ref={lyricInput}
@@ -542,11 +555,12 @@ export default function QuickCreateCard({
                     </MenuItem>
                   ))}
                 </TextField>
-                {options.lyrics === "transcribe" && (
+                {(options.lyrics === "transcribe" || canAutoAlign) && (
                   <TextField
                     select
                     size="small"
-                    label="识别精度"
+                    label={canAutoAlign ? "Whisper 模型" : "识别精度"}
+                    helperText={canAutoAlign ? "启用 HyperSync 后优先用它为已有歌词打轴，Whisper 用于回退。" : undefined}
                     value={options.model}
                     onChange={(event) => choose("model", event.target.value as typeof options.model)}
                   >
@@ -565,7 +579,7 @@ export default function QuickCreateCard({
                 >
                   <MenuItem value="gender">自动区分男声 / 女声声部</MenuItem>
                   <MenuItem value="off">单人主唱（不拆分男女声）</MenuItem>
-                  <MenuItem value="voices">区分同性别多名演唱者（音色识别）</MenuItem>
+                  <MenuItem value="voices">按音色区分多名演唱者</MenuItem>
                 </TextField>
               </div>
             </Collapse>

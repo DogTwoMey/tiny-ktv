@@ -58,34 +58,6 @@ def test_operation_readiness_combines_environment_and_selected_weights():
     assert timbre_ops["singers", "3dspeaker-timbre"]["blockers"] == [{"code": "missing_weights", "model_id": "3dspeaker-timbre"}]
 
 
-def test_singer_identity_readiness_checks_cache_and_configured_interpreter(tmp_path, monkeypatch):
-    checkpoint = tmp_path / "models/singer-identity/byol/model.ts"
-    monkeypatch.delenv("BILIKTV_SINGER_IDENTITY_ROOT", raising=False)
-    monkeypatch.delenv("BILIKTV_SINGER_IDENTITY_PYTHON", raising=False)
-    monkeypatch.setattr(models, "model_path", lambda _name: checkpoint)
-    monkeypatch.setattr(models.importlib.util, "find_spec", lambda _name: object())
-    assert models.identity_status()["runtime_ready"] is False
-    checkpoint.parent.mkdir(parents=True)
-    checkpoint.write_bytes(b"file-presence-fixture")
-    assert models.identity_status()["runtime_ready"] is True
-
-    ext_ckpt = tmp_path / "ext/model.ts"
-    ext_ckpt.parent.mkdir(parents=True)
-    ext_ckpt.write_bytes(b"fixture")
-    monkeypatch.setenv("BILIKTV_SINGER_IDENTITY_ROOT", str(ext_ckpt.parent))
-    monkeypatch.setenv("BILIKTV_SINGER_IDENTITY_PYTHON", "fixture-python")
-    seen = []
-
-    def check(command, **options):
-        seen.append(command)
-        assert options["timeout"] == 3
-        return models.subprocess.CompletedProcess(command, 0, stdout="True\n")
-
-    monkeypatch.setattr(models.subprocess, "run", check)
-    assert models.identity_status()["runtime_ready"] is True
-    assert seen[0][0] == "fixture-python"
-
-
 def test_timbre_model_readiness_checks_onnx_files_and_dependencies(tmp_path, monkeypatch):
     monkeypatch.setattr(models, "MODEL_ROOT", tmp_path / "empty-root")
     monkeypatch.setattr(models, "model_path", lambda name: tmp_path / "cache" / name)

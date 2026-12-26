@@ -21,6 +21,7 @@ jaraco-context==6.1.2
 jaraco-functools==4.6.0
 jeepney==0.9.0 ; sys_platform == 'linux'
 keyring==25.7.0
+korean-romanizer==0.28.0
 more-itertools==11.1.0
 numpy==2.5.3
 pillow==12.3.0

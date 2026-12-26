@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Chip, LinearProgress, Stack, Typography } from "@mui/material";
+import {
+  Alert, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle,
+  FormControlLabel, LinearProgress, Stack, Typography,
+} from "@mui/material";
 import { CheckCircleOutlineRounded, CloudDownloadOutlined, PauseCircleOutlineRounded } from "@mui/icons-material";
 import { api, del, post } from "../../api";
-import { blockerLabels, type CapabilitiesSnapshot, type ModelItem, type ModelPlan } from "../../capabilities";
+import { blockerLabels, setHyperSyncConsent, type CapabilitiesSnapshot, type ModelItem, type ModelPlan } from "../../capabilities";
 
 const stageLabels: Record<string, string> = {
   waiting: "等待连接",
@@ -76,6 +79,7 @@ export default function RuntimePanel({ preferredModel = "turbo" }: { preferredMo
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [showExtensions, setShowExtensions] = useState(false);
+  const [consent, setConsent] = useState<{ model: ModelItem; checked: boolean }>();
 
   const load = async () => {
     try {
@@ -97,76 +101,102 @@ export default function RuntimePanel({ preferredModel = "turbo" }: { preferredMo
     return () => clearInterval(timer);
   }, [data?.active]);
 
-  const toggleDownload = async (model: ModelItem, cancel = false) => {
+  const updateModel = async (model: ModelItem, action: "download" | "pause" | "confirm" | "revoke") => {
+    setConsent(undefined);
     setBusy(true);
     setError("");
     try {
       const path = `/models/${encodeURIComponent(model.id)}/download`;
-      if (cancel) await del(path);
-      else await post(path);
+      if (action === "pause") await del(path);
+      else if (action === "download") await post(path);
+      else await setHyperSyncConsent(model, action === "confirm");
       await load();
     } catch (cause) {
+      await load();
       setError((cause as Error).message);
     } finally {
       setBusy(false);
     }
   };
 
-  const primaryIds = new Set(["vocal", "gender", "3dspeaker-timbre", "turbo", "small", "large-v3"]);
+  const primaryIds = new Set(["vocal", "gender", "3dspeaker-timbre", "hypersync", "turbo", "small", "large-v3"]);
   const primaryModels = (data?.models || []).filter((item) => primaryIds.has(item.id));
   const extensionModels = (data?.models || []).filter((item) => !primaryIds.has(item.id));
 
   const renderModelCard = (model: ModelItem) => {
     const running = model.status === "running" || data?.active === model.id;
-    const ready = model.installed === true || model.status === "builtin" || model.runtime_ready === true;
-    const highlighted = model.id === preferredModel;
+    const hyperSync = model.id === "hypersync";
+    const installed = model.installed === true || model.status === "builtin" || (!hyperSync && model.runtime_ready === true);
+    const ready = installed && (!hyperSync || model.alignment_default);
+    const status = running ? model.stage : !ready && model.status === "ready" ? "cached" : model.status;
+    const defaultLabel = model.alignment_default ? "默认打轴" : model.id === preferredModel ? "默认听写" : "";
 
     return (
-      <div key={model.id} className={`model-card ${highlighted ? "focused" : ""}`}>
+      <div key={model.id} className={`model-card ${defaultLabel ? "focused" : ""}`}>
         <div className="model-card-main">
           <div>
             <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
               <Typography variant="subtitle1">{model.label}</Typography>
-              {model.id === preferredModel && <Chip size="small" label="当前默认" color="primary" variant="outlined" />}
+              {defaultLabel && <Chip size="small" label={defaultLabel} color="primary" variant="outlined" />}
               <Chip
                 size="small"
                 color={ready ? "success" : running ? "primary" : "default"}
                 icon={ready ? <CheckCircleOutlineRounded /> : undefined}
-                label={stageLabels[running ? model.stage : model.status] || (ready ? "已就绪" : "未下载")}
+                label={stageLabels[status] || (ready ? "已就绪" : "未下载")}
                 variant={ready ? "filled" : "outlined"}
               />
             </Stack>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
               {model.description}
+              {hyperSync && "听写、单句、和声及打轴回退使用 Whisper。"}
             </Typography>
             <Typography variant="caption" color="text.secondary">
               {model.source} · {formatBytes(model.expected_bytes)}
+              {hyperSync && ` · CC BY-NC-SA 4.0 · ${model.noncommercial_accepted ? "已确认非商用" : "仅限非商用"}`}
               {model.partial_bytes > 0 && !running ? ` · 已缓存 ${formatBytes(model.partial_bytes)} 可断点续传` : ""}
             </Typography>
           </div>
-          <div className="model-card-actions">
+          <Stack className="model-card-actions" spacing={0.5}>
             {running ? (
               <Button
                 variant="outlined"
                 color="warning"
                 startIcon={<PauseCircleOutlineRounded />}
                 disabled={busy || model.stage === "cancelling"}
-                onClick={() => void toggleDownload(model, true)}
+                onClick={() => void updateModel(model, "pause")}
               >
                 暂停
               </Button>
+            ) : hyperSync && !model.noncommercial_accepted ? (
+              <Button
+                variant="contained"
+                disabled={busy || !!data?.active || !model.license_revision}
+                onClick={() => setConsent({ model, checked: false })}
+              >
+                {installed ? "确认用途并启用" : "确认用途并下载"}
+              </Button>
             ) : model.download_available ? (
               <Button
-                variant={ready ? "outlined" : "contained"}
+                variant={installed ? "outlined" : "contained"}
                 startIcon={<CloudDownloadOutlined />}
                 disabled={busy || !!data?.active}
-                onClick={() => void toggleDownload(model)}
+                onClick={() => void updateModel(model, "download")}
               >
-                {model.status === "failed" ? "重试下载" : model.partial_bytes > 0 && !ready ? "继续下载" : ready ? "重新校验" : "一键下载"}
+                {model.status === "failed" ? "重试下载" : model.partial_bytes > 0 && !installed ? "继续下载" : installed ? "重新校验" : "一键下载"}
               </Button>
             ) : null}
-          </div>
+            {hyperSync && model.noncommercial_accepted && (
+              <Button size="small" disabled={busy} onClick={() => void updateModel(model, "revoke")}>
+                撤回确认
+              </Button>
+            )}
+          </Stack>
         </div>
+        {hyperSync && model.runtime_ready === false && (
+          <Alert severity="info" sx={{ mt: 1 }}>
+            本机缺少 HyperSync 运行组件，当前使用 Whisper 打轴。{!installed && "可先下载模型，"}请在安装组件后刷新状态。
+          </Alert>
+        )}
         {running && <ModelProgress model={model} />}
         {model.error && model.status === "failed" && (
           <Alert severity="warning" sx={{ mt: 1 }}>
@@ -223,6 +253,37 @@ export default function RuntimePanel({ preferredModel = "turbo" }: { preferredMo
             </div>
           )}
         </>
+      )}
+      {consent && (
+        <Dialog open onClose={() => setConsent(undefined)} fullWidth maxWidth="sm">
+          <DialogTitle>{consent.model.label} 非商用声明</DialogTitle>
+          <DialogContent>
+            <Stack spacing={1.5}>
+              <Typography>
+                HyperAGI 发布的模型权重采用 CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享）许可，仅限非商业研究、评估及个人用途。
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                {consent.model.installed ? "将重新校验本机缓存。" : `模型大小约 ${formatBytes(consent.model.expected_bytes)}。`}
+                模型就绪后，有原词的歌曲默认用 HyperSync 打轴。确认仅对本机生效，可随时撤回。撤回会保留缓存，后续打轴改用 Whisper。
+              </Typography>
+              <Typography variant="body2">模型按现状提供，打轴结果可能有误，请在使用前核对。</Typography>
+              <FormControlLabel
+                control={<Checkbox checked={consent.checked} onChange={(_, checked) => setConsent({ ...consent, checked })} />}
+                label="我确认使用此模型不涉及商业用途，并已自行核实音视频和歌词的使用权限。"
+              />
+            </Stack>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setConsent(undefined)}>取消</Button>
+            <Button
+              variant="contained"
+              disabled={!consent.checked || busy}
+              onClick={() => void updateModel(consent.model, "confirm")}
+            >
+              {consent.model.installed ? "确认并校验" : "确认并下载"}
+            </Button>
+          </DialogActions>
+        </Dialog>
       )}
     </section>
   );

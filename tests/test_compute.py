@@ -5,19 +5,25 @@ from biliktv.media.separate import select_device, verify_model_device
 torch = pytest.importorskip("torch")
 
 
-def test_selected_role_model_runs_both_stages_for_accompaniment(tmp_path, monkeypatch):
+def test_separation_runs_only_the_models_needed_for_each_input(tmp_path, monkeypatch):
     import json
     import numpy as np
     import soundfile as sf
     from biliktv.media import separate as worker
     source = tmp_path / "source.wav"
-    sf.write(source, np.zeros((100, 2)), 44100, subtype="FLOAT")
-    for name in (worker.VOCAL_MODEL, worker.GENDER_MODEL):
+    sf.write(source, np.full((100, 2), .2), 44100, subtype="FLOAT")
+    for name in (worker.VOCAL_MODEL, worker.GENDER_MODEL, worker.KARAOKE_MODEL):
         (tmp_path / name).write_bytes(b"model")
     loaded = []
     prepared = []
 
     class Separator:
+        model_instance = SimpleNamespace(
+            sample_rate=44100, primary_stem_name="Instrumental", secondary_stem_name="Vocals",
+            prepare_mix=lambda source: sf.read(source, dtype="float32")[0].T,
+            demix=lambda mix: mix * .25, compensate=1,
+        )
+
         def load_model(self, model_filename):
             loaded.append(model_filename)
 
@@ -36,6 +42,16 @@ def test_selected_role_model_runs_both_stages_for_accompaniment(tmp_path, monkey
     assert receipt["model_id"] == "gender" and len(receipt["stages"]) == 2
     assert (tmp_path / "male.wav").is_file() and (tmp_path / "female.wav").is_file()
     assert sf.info(tmp_path / "processed.wav").frames == 100
+
+    np.testing.assert_allclose(sf.read(tmp_path / "instrumental.wav")[0], .05)
+    np.testing.assert_allclose(sf.read(tmp_path / "vocals.wav")[0], .15)
+    loaded.clear()
+    worker.separate(tmp_path / "vocals.wav", tmp_path, "singers")
+    assert loaded == [worker.GENDER_MODEL] and prepared[-1] == "singers"
+    loaded.clear()
+    worker.separate(tmp_path / "vocals.wav", tmp_path, "backing")
+    assert loaded == [worker.KARAOKE_MODEL]
+    assert sf.info(tmp_path / "harmony.wav").frames == 100
 
 
 def test_gpu_first_and_unavailable_cpu(monkeypatch):

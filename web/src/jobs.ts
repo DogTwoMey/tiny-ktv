@@ -1,4 +1,4 @@
-import { isHarmonyCue } from "./lyrics";
+import { alignmentHighlight, isHarmonyCue, needsTimingReview } from "./lyrics";
 import type { Asset, Job, Project } from "./types";
 import type { WorkspaceRoute } from "./workspace";
 
@@ -50,6 +50,10 @@ export function describeCompletedEditorJob(
     if (job.title.includes("参考身份匹配") && project.singer_identity) {
       return { text: "参考声纹匹配已完成，角色结果已同步。", severity: "success" };
     }
+    const unmatched = project.singer_analysis?.unmatched ?? 0;
+    if (unmatched > 0) {
+      return { text: "有 " + unmatched + " 句尚未确定歌手。请试听这些句子，标注独唱或合唱后可重新识别。", severity: "info" };
+    }
     if (assigned > 0) {
       return {
         text: `演唱者角色识别已完成：已自动着色 ${assigned} 句歌词${roleCount > 0 ? `（共 ${roleCount} 个角色）` : ""}。`,
@@ -68,10 +72,28 @@ export function describeCompletedEditorJob(
     };
   }
   if (job.operation === "align") {
-    const alignedCount = project.cues.filter((c) => !c.alignment?.estimated).length;
+    if (job.word_timing_index !== undefined) {
+      return { text: `第 ${job.word_timing_index + 1} 句逐字打点已完成，起止时间已保留。可试听并微调色块。`, severity: "success" };
+    }
+    const regions = project.alignment?.regions;
+    const indices = Array.isArray(regions) && regions.every((r) => Array.isArray(r?.indices))
+      ? regions.flatMap((r) => r.indices) : [];
+    const processed = indices.every((i) => Number.isInteger(i) && project.cues[i]) ? new Set(indices).size : 0;
+    const scope = processed ? `，本次处理 ${processed} 句` : "";
+    const remaining = project.cues.filter(needsTimingReview);
+    const pendingWords = remaining.filter((c) => !alignmentHighlight(c)).length;
+    const pending = remaining.length;
+    const detail = pendingWords ? `，其中 ${pendingWords} 句逐字待校` : "";
+    const review = pending ? `全曲仍有 ${pending} 句时间轴待核对${detail}。` : "";
+    const recovered = project.alignment?.second_pass_repaired;
+    const backing = project.alignment?.harmony_words_aligned;
+    const extra = [
+      typeof recovered === "number" && recovered > 0 ? `第二轮补打了 ${recovered} 句。` : "",
+      typeof backing === "number" && backing > 0 ? `和声逐字打点完成 ${backing} 句。` : "",
+    ].join("");
     return {
-      text: `AI 歌词打轴已完成：已对齐 ${alignedCount} / ${project.cues.length} 句歌词时间轴。`,
-      severity: "success",
+      text: `AI 歌词打轴已完成${scope}。${review}${extra}`,
+      severity: pending ? "warning" : "success",
     };
   }
   return { text: `后台处理已完成：${job.title}`, severity: "success" };

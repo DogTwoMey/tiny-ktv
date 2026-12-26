@@ -77,6 +77,7 @@ it("deduplicates a reverse selection across lanes and merges a whole singer with
       "male-2": { display_name: "阿明", color: "#123456" },
       "male-3": { display_name: "男声 3" },
     },
+    singer_analysis: { assigned: 5, stem_by_singer: { "male-3": "female", "male-2": "female" } },
     mix_settings: { ...DEFAULT_MIX_SETTINGS, singer_gains: { "male-3": 0, "male-2": .8 }, singer_solo: ["male-3"] },
     cues: [1, 2, 3, 1, 3].map((n, start) => ({
       start, end: start + 1, role: "male", singer_id: `male-${n}`, role_source: "auto", singer_score: .7,
@@ -93,6 +94,8 @@ it("deduplicates a reverse selection across lanes and merges a whole singer with
   const merged = mergeSinger(project, "male-3", "male-2");
   expect(merged.cues.map(c => c.singer_id)).toEqual(["male-1", "male-2", "male-2", "male-1", "male-2"]);
   expect(merged.singers).toEqual({ "male-1": project.singers!["male-1"], "male-2": project.singers!["male-2"] });
+  expect(merged.singer_analysis).toEqual({ assigned: 5, stem_by_singer: { "male-2": "female" } });
+  expect(project.singer_analysis?.stem_by_singer?.["male-3"]).toBe("female");
   expect(merged.mix_settings?.singer_gains).toEqual({ "male-2": .8 });
   expect(merged.mix_settings?.singer_solo).toEqual([]);
   expect(project.mix_settings?.singer_gains?.["male-3"]).toBe(0);

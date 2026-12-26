@@ -181,6 +181,29 @@ it("groups recognized singers under their gender and keeps separate lyric interv
   expect(grouped[0]).toMatchObject({ parentId: "female", singerId: "female-1", gain: 1, muted: false, segments: [{ start: 1, end: 2 }, { start: 4, end: 5 }] });
 });
 
+it("uses the physical stem for shared singer controls without changing the singer IDs", () => {
+  const cues = [
+    { start: 1, end: 3, role: "male" as const, singer_id: "male-1", tokens: [], reviewed: false },
+    { start: 2, end: 4, role: "female" as const, singer_id: "female-1", tokens: [], reviewed: false },
+    { start: 4, end: 5, role: "male" as const, singer_id: "male-2", tokens: [], reviewed: false },
+  ];
+  const project = { cues, singer_analysis: { stem_by_singer: { "male-1": "female" as const } } };
+  expect(singerTracksForProject({ ...project, cues: [cues[0]] })).toMatchObject([{ singerId: "male-1", parentId: "female" }]);
+  const singers = singerTracksForProject(project);
+  expect(singers.map(track => [track.singerId, track.parentId])).toEqual([["male-1", "female"], ["female-1", "female"]]);
+  const parents = ["male", "female"].map(id => ({ id, gain: 1, muted: false, solo: false }));
+  const mix: TrackMixState[] = [...parents, { ...singers[0], gain: .3 }, singers[1]];
+  expect(effectiveTrackVolumes(mix, 1, 1)).toEqual({ male: 1, female: .3 });
+  expect(effectiveTrackVolumes(mix, 1, 2)).toEqual({ male: 1, female: 1 });
+  const solo = mix.map(track => track.singerId === "male-1" ? { ...track, solo: true } : track);
+  expect(effectiveTrackVolumes(solo, 1, 2)).toEqual({ male: 0, female: .3 });
+  expect(effectiveTrackVolumes(solo, 1, 3)).toEqual({ male: 0, female: 0 });
+  expect(exportTrackGains(solo, ["male", "female"])).toEqual({ female: 0 });
+  expect(exportSingerMix(solo)).toEqual({ singerGains: { "male-1": .3, "female-1": 0 }, singerSolo: ["male-1"] });
+  const fallback = singerTracksForProject({ ...project, stems: { male: "male.wav" } });
+  expect(fallback.map(track => track.parentId)).toEqual(["male", "male"]);
+});
+
 it("applies child gain once to the shared stem and preserves gaps, overlaps and unassigned voices", () => {
   expect(effectiveTrackVolumes(singerTracks, 1, 1)).toEqual({ instrumental: 1, female: .8 });
   expect(effectiveTrackVolumes(singerTracks, 1, 2).female).toBeCloseTo(.24);

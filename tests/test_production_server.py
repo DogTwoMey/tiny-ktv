@@ -96,6 +96,72 @@ def test_scoped_output_clock_media_rebinding_and_revocation(studio_client, monke
     assert client.get(endpoint + "/media", headers=anonymous).status_code == 404
 
 
+def test_count_in_respects_meter_and_leaves_original_project_intact(studio_client):
+    client, studio, identifier, folder = studio_client
+    endpoint = f"/api/assets/{identifier}"
+    project = json.loads((folder / "project.json").read_text("utf-8"))
+    project["bpm"] = 120
+    project["cues"][0]["words"] = [{"text": "La", "start": .2, "end": 1.5}]
+    save_project(folder / "project.json", project)
+    info = client.get(endpoint + "/production").json()
+    assert info["bpm"] == 120
+    mix = {"quality": "standard", "tempo": 1.25, "sample_rate": 44100}
+    bars = {"mode": "bars", "beats_per_bar": 3, "beat_unit": 8, "bars": 1, "extra_beats": 1}
+    request = {"mix": mix, "count_in": bars, "revision": info["revision"]}
+    video = finish(studio, client.post(endpoint + "/produce", json={**request, "format": "video", "burn_subtitles": True}))
+    assert video["production"]["count_in"] == {**bars, "bpm": 120, "metronome": True}
+    with av.open(video["path"]) as media:
+        assert media.duration / 1e6 == pytest.approx(2.4, abs=.05)
+        frames = list(media.decode(video=0))
+        assert frames[-1].time == pytest.approx(2.36, abs=.05)
+        intro, song = [min(frames, key=lambda frame: abs(frame.time - t)).to_ndarray(format="rgb24") for t in (.1, 1.2)]
+        assert (intro[:, :, 1] > 160).sum() > 40
+        assert song[0, 0, 2] > 230 and intro[0, 0, 2] < 100
+    ticket = client.post("/api/output", json={"asset_id": video["id"], "overlay": True}).json()["ticket"]
+    state = client.get(f"/api/output/{ticket}/state", headers={"Authorization": ""}).json()
+    assert state["count_in_seconds"] == pytest.approx(.8)
+    assert state["project"]["duration"] == pytest.approx(2.4)
+    cue = state["project"]["cues"][0]
+    assert cue["start"] == cue["words"][0]["start"] == pytest.approx(.96)
+    audio = finish(studio, client.post(endpoint + "/produce", json={**request, "format": "audio"}))
+    samples, rate = sf.read(audio["path"])
+    assert len(samples) == round(2.4 * rate)
+    beats = samples[:round(.8 * rate), 0].reshape(4, -1)
+    assert (abs(beats[:, :round(.01 * rate)]).max(axis=1) > .15).all()
+    assert not beats[:, round(.03 * rate):].any()
+    assert (beats[0] == beats[3]).all() and (beats[0] != beats[1]).any()
+    plain = finish(studio, client.post(endpoint + "/produce", json={"mix": mix, "format": "audio"}))
+    assert (samples[round(.8 * rate):] == sf.read(plain["path"])[0]).all()
+    assert studio.project(identifier)["revision"] == info["revision"]
+
+
+def test_fixed_preparation_is_silent_and_independent_of_tempo(studio_client):
+    client, studio, identifier, _ = studio_client
+    endpoint = f"/api/assets/{identifier}/produce"
+    request = {"mix": {"quality": "standard", "tempo": 1.25}, "count_in": {"mode": "seconds", "seconds": 1.2}}
+    audio = finish(studio, client.post(endpoint, json={**request, "format": "audio"}))
+    samples, rate = sf.read(audio["path"])
+    assert len(samples) == round(2.8 * rate)
+    assert not samples[:round(1.2 * rate)].any()
+    assert samples[round(1.2 * rate):].any()
+    video = finish(studio, client.post(endpoint, json={**request, "format": "video"}))
+    with av.open(video["path"]) as media:
+        assert media.duration / 1e6 == pytest.approx(2.8, abs=.05)
+        first = next(media.decode(video=0)).to_ndarray(format="rgb24")
+        assert first[:, :, 1].max() > 200
+
+
+def test_invalid_count_in_rejected_before_job(studio_client):
+    client, studio, identifier, _ = studio_client
+    endpoint = f"/api/assets/{identifier}/produce"
+    bars = {"mode": "bars", "bpm": 120, "bars": 1, "beats_per_bar": 4, "beat_unit": 4}
+    for invalid in ({"mode": "seconds", "seconds": 0}, {**bars, "bpm": 0}, {**bars, "beat_unit": 3},
+                    {**bars, "bars": 0}, {**bars, "extra_beats": 4}, {**bars, "bars": 16, "bpm": 40}):
+        assert client.post(endpoint, json={"format": "video", "count_in": invalid}).status_code == 400
+    assert client.post(endpoint, json={"format": "stems", "count_in": bars}).status_code == 400
+    assert not studio.records("job")
+
+
 def test_audio_video_and_preview_exports_use_saved_media(studio_client):
     client, studio, identifier, _ = studio_client
     endpoint = f"/api/assets/{identifier}"
@@ -339,6 +405,7 @@ def test_separate_with_split_voices_chains_multi_singer_identification_in_single
             return result
 
         monkeypatch.setattr("biliktv.media.production.separate_project", fake_separate_project)
+        monkeypatch.setattr("biliktv.media.timbre.ensure_timbre_models", lambda **_kwargs: True)
         monkeypatch.setattr("biliktv.media.singers.identify_singers", fake_identify_singers)
 
         job = studio.separate(identifier, parsed.mode, parsed.quality, parsed.model_id, parsed.split_voices)
@@ -370,6 +437,7 @@ def test_project_and_retry_model_requirements_are_read_only(studio_client):
     assert required("align") == [align, {"id": "separate", "model_id": "vocal"}]
     shutil.copyfile(folder / "audio.wav", folder / "vocals.wav")
     assert required("align") == [align]
+    assert required("align-words") == [{"id": "align-whisper", "model_id": "turbo"}]
     assert required("voices") == [gender, timbre]
     studio.put("recipe", {"id": "create", "operation": "generate", "request": {"singer_mode": "voices", "model": "small"}})
     assert required("retry", "create") == [gender, {"id": "transcribe", "model_id": "small"}, timbre]

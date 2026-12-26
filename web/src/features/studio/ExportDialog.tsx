@@ -29,6 +29,7 @@ import {
 } from "@mui/icons-material";
 import { api, downloadSubtitles, post, put } from "../../api";
 import type { Preflight } from "../../capabilities";
+import CountInControls, { DEFAULT_COUNT_IN, prepareCountIn } from "../CountInControls";
 import ExportList from "../ExportList";
 import { projectExports } from "../../jobs";
 import { DEFAULT_MIX_SETTINGS, type Asset, type Job, type MixSettings, type Project, type StudioTab } from "../../types";
@@ -119,6 +120,7 @@ export default function ExportDialog({
   const [rubberbandReady, setRubberbandReady] = useState(true);
   const [showResults, setShowResults] = useState(startOnResults);
   const [changes, setChanges] = useState<Partial<MixSettings>>({});
+  const [countInDraft, setCountInDraft] = useState(DEFAULT_COUNT_IN);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -131,6 +133,7 @@ export default function ExportDialog({
   useEffect(() => {
     if (!open) return;
     setChanges({});
+    setCountInDraft(DEFAULT_COUNT_IN);
     setShowResults(startOnResults);
     setError("");
     setMessage("");
@@ -151,6 +154,7 @@ export default function ExportDialog({
     quality: rubberbandReady ? DEFAULT_MIX_SETTINGS.quality : "standard",
   };
   const mix = { ...baseMix, ...changes };
+  const countIn = format === "video" || format === "audio" ? prepareCountIn(countInDraft, project.bpm, mix) : undefined;
   const hasGains = !project.mix_settings || Object.keys(project.mix_settings.gains).length > 0;
   const activeExportJob = jobs.find(
     (job) =>
@@ -217,10 +221,13 @@ export default function ExportDialog({
         onProjectChange(current);
         setChanges({});
       }
+      const lead = countIn && prepareCountIn(countInDraft, current.bpm, current.mix_settings || baseMix);
+      if (lead?.error) throw new Error(lead.error.message);
       const job = await post<Job>(`/assets/${asset.id}/produce`, {
         revision: current.revision,
         format,
         ...(current.mix_settings ? { mix: current.mix_settings } : {}),
+        ...(lead?.value && { count_in: lead.value }),
         burn_subtitles: format === "video" && burn && current.cues.length > 0,
       });
       setTrackedJobId(job.id);
@@ -330,6 +337,8 @@ export default function ExportDialog({
                   )}
                 </Stack>
               )}
+
+              {countIn && <CountInControls settings={countIn} onChange={setCountInDraft} disabled={busy} />}
 
               {format !== "project" && !hasGains && (
                 <Alert severity="warning">
@@ -479,7 +488,7 @@ export default function ExportDialog({
           <Button
             variant="contained"
             startIcon={busy || pendingExportJob ? <CircularProgress size={18} color="inherit" /> : <DownloadRounded />}
-            disabled={busy || Boolean(pendingExportJob) || (format !== "project" && !hasGains)}
+            disabled={busy || !!pendingExportJob || !!countIn?.error || (format !== "project" && !hasGains)}
             onClick={() => void handleExport()}
           >
             {pendingExportJob ? "后台导出中…" : busy ? "正在提交…" : "导出 " + selectedFormat?.short}

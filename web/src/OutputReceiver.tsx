@@ -13,6 +13,7 @@ export interface OutputState extends PlaybackClock {
   updated_at: number;
   media_revision?: string;
   presentation_warning?: string;
+  count_in_seconds?: number;
 }
 
 // Advance receiver playback only within the active sender heartbeat window.
@@ -149,7 +150,7 @@ export default function OutputReceiver() {
           onError={() => setError("接收端不能播放此媒体，请检查浏览器编码支持。")}
         />
       )}
-      {state?.project && (
+      {state?.project && time >= (state.count_in_seconds ?? 0) && (
         <LyricOverlay
           project={state.project}
           settings={state.settings}

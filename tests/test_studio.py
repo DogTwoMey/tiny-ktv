@@ -322,7 +322,8 @@ def test_online_lyrics_uses_assigned_song_and_artist(workspace, monkeypatch):
     monkeypatch.setattr(studio, "preview", lambda *_: None)
     monkeypatch.setattr("biliktv.lyrics.lyrics_api.load_config", lambda: {})
 
-    def search(_config, song, artist, check):
+    def search(_config, song, artist, check, *, duration):
+        assert duration == 4
         assert (song, artist) == ("布虎记", "Vsinger六人")
         check()
         return {"status": "not_found", "sources": []}
@@ -360,6 +361,7 @@ def test_voice_analysis_runs_after_gender_project_is_ready(workspace, monkeypatc
 
     monkeypatch.setattr("biliktv.media.downkyi.bridge_available", lambda: True)
     monkeypatch.setattr("biliktv.core.studio.make_ktv", make_project)
+    monkeypatch.setattr("biliktv.media.timbre.ensure_timbre_models", lambda **_kwargs: True)
     monkeypatch.setattr("biliktv.media.singers.identify_singers", analyze)
     monkeypatch.setattr(studio, "require_ai", lambda *_: None)
     monkeypatch.setattr(studio, "preview", lambda *_: None)
@@ -440,7 +442,8 @@ def test_online_lyrics_create_keeps_editable_project_without_local_asr(workspace
     monkeypatch.setattr(studio, "require_ai", lambda *_: pytest.fail("在线歌词请求触发本地 AI 环境"))
     monkeypatch.setattr("biliktv.lyrics.alignment.alignment_model_cached", lambda *_: False)
     monkeypatch.setattr("biliktv.lyrics.lyrics_api.load_config", lambda: {})
-    def search(_config, song, artist, check):
+    def search(_config, song, artist, check, *, duration):
+        assert duration == 4
         assert song == "春风" and artist == ""
         check()
         return found
@@ -485,6 +488,163 @@ def test_online_lyrics_auto_aligns_with_cached_model_without_local_transcription
     assert [(cue["start"], cue["end"]) for cue in created["cues"]] == [(1, 2), (2, 3)]
 
 
+def test_online_timing_uses_matching_recording_before_voice_assignment(workspace, monkeypatch):
+    from biliktv.core.preferences import JobRequest
+
+    _, studio, _, path = workspace
+    studio.put("upload", {"id": "recording", "path": str(path.parent / "source.mp4"), "title": "テスト"})
+    target = path.parent / "recording.json"
+    for name in ("male", "female"):
+        (path.parent / f"{name}.wav").touch()
+    project = {**sample_project(), "cues": [], "stems": {"male": "male.wav", "female": "female.wav"}}
+    save_project(target, project)
+    candidate = {"song": "テスト", "artist": "A", "status": "lyrics_found", "text": "君が\nその日まで",
+                 "duration": 4, "synced_lrc": "[00:00.20]君が\n[00:02.50]その日まで",
+                 "sources": [{"title": "来源", "url": "https://example.org/song"}]}
+    found = {"candidates": [{**candidate, "duration": 42, "artist": "B"}, candidate]}
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", lambda *_a, **_k: target)
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.load_config", lambda: {})
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.search_reference", lambda *_a, **_k: found)
+    monkeypatch.setattr(studio, "ai_dependencies", lambda: {"separation": True, "alignment": False})
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    seen = []
+    monkeypatch.setattr("biliktv.media.singers.identify_singers", lambda p, _m, _f, mode: seen.append(mode) or p)
+    job = studio.generate(JobRequest(upload_id="recording", mode="all", lyrics_source="online"))
+    completed = wait_job(studio, job["id"])
+    assert completed["status"] == "completed", completed
+    result = studio.project(completed["asset_id"])
+    assert seen == ["gender"]
+    assert result["reference"]["timing"] == "synced_lrc"
+    assert result["reference"]["artist"] == "A" and result["language"] == "ja"
+    assert [c["start"] for c in result["cues"]] == [.2, 2.5]
+    assert result["cues"][0]["tokens"][0]["ruby"] == "きみ"
+
+
+def test_word_sync_import_survives_save_and_rejects_stale_times(workspace):
+    client, studio, identifier, _ = workspace
+    body = {"revision": studio.project(identifier)["revision"], "format": "lrc",
+            "text": "[00:01]<00:01>晨<00:01.182>光<00:01.755>"}
+    response = client.post(f"/api/assets/{identifier}/lyrics", json=body)
+    assert response.status_code == 200, response.text
+    project = studio.project(identifier)
+    cue, = project["cues"]
+    assert cue["word_timing_source"] == "synced_lrc"
+    assert cue["words"] == [{"text": "晨", "start": 1, "end": 1.182},
+                            {"text": "光", "start": 1.182, "end": 1.755}]
+    cue["words"][1]["start"] = .5
+    with pytest.raises(ValueError, match="逐字时间"):
+        studio.save(identifier, project)
+
+
+def test_online_search_overlaps_separation_and_keeps_exact_times(workspace, monkeypatch):
+    from biliktv.core.preferences import JobRequest
+
+    _, studio, _, path = workspace
+    studio.put("upload", {"id": "prefetch", "path": str(path.parent / "source.mp4"), "title": "录像"})
+    seen = []
+    started = threading.Event()
+
+    def search(title, artist, *, check, duration):
+        seen.append((title, artist, duration))
+        started.set()
+        check()
+        return {"status": "lyrics_found", "text": "晨光", "duration": duration,
+                "synced_lrc": "[00:01]<00:01>晨<00:01.182>光<00:01.755>",
+                "sources": [{"title": "词", "url": "https://example.org"}]}
+
+    def create(*_, on_media_ready, **kwargs):
+        fields = {"title": "临时名", "song": "清晨", "artist": "一号"}
+        on_media_ready(fields, 4)
+        assert started.wait(3)
+        target = path.parent / "parallel.json"
+        save_project(target, {**sample_project(), **fields, "cues": []})
+        return target
+
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", create)
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.lrclib_reference", search)
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.load_config", lambda: {})
+    monkeypatch.setattr(studio, "ai_dependencies", lambda: {"separation": True, "alignment": True})
+    monkeypatch.setattr("biliktv.lyrics.alignment.alignment_model_cached", lambda *_: pytest.fail("不应加载模型"))
+    monkeypatch.setattr(studio, "preview", lambda *_: None)
+    job = studio.generate(JobRequest(upload_id="prefetch", mode="all", lyrics_source="online"))
+    result = wait_job(studio, job["id"])
+    assert result["status"] == "completed", result
+    assert seen == [("清晨", "一号", 4)]
+    cue, = studio.project(result["asset_id"])["cues"]
+    assert cue["words"][1]["start"] == 1.182 and cue["word_timing_source"] == "synced_lrc"
+
+
+def test_separation_failure_stops_preloaded_search_without_provider(workspace, monkeypatch):
+    from biliktv.core.config import Cancelled
+    from biliktv.core.preferences import JobRequest
+
+    _, studio, _, path = workspace
+    studio.put("upload", {"id": "failed-source", "path": str(path.parent / "source.mp4"), "title": "本地"})
+    started, failed, stopped = threading.Event(), threading.Event(), threading.Event()
+    def lookup(*args, check, **kwargs):
+        started.set()
+        assert failed.wait(3)
+        with pytest.raises(Cancelled):
+            check()
+        stopped.set()
+        return None
+    def create(*args, on_media_ready, **kwargs):
+        on_media_ready({"title": "录音"}, 4)
+        assert started.wait(3)
+        raise ValueError("分离中断")
+    monkeypatch.setattr(studio, "ai_dependencies", lambda: {"separation": True})
+    monkeypatch.setattr("biliktv.core.studio.make_ktv", create)
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.lrclib_reference", lookup)
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.search_reference", lambda *_a, **_k: pytest.fail("多余的搜词请求"))
+    job = studio.generate(JobRequest(upload_id="failed-source", mode="all", lyrics_source="online"))
+    result = wait_job(studio, job["id"])
+    failed.set()
+    assert stopped.wait(3)
+    assert result["status"] == "failed" and result["error"] == "分离中断"
+
+
+def test_workbench_lrc_checks_revision_and_annotates_auto_language(workspace):
+    client, studio, identifier, path = workspace
+    save_project(path, {**sample_project(), "cues": [], "language_auto": True})
+    revision = studio.project(identifier)["revision"]
+    url = f"/api/assets/{identifier}/lyrics"
+    body = {"revision": revision, "format": "lrc", "text": "[00:01]한국어"}
+    response = client.post(url, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["language"] == "ko"
+    [cue] = response.json()["cues"]
+    assert cue["tokens"] == [{"text": "한국어", "ruby": "hangugeo"}] and cue["start"] == 1
+    assert client.post(url, json={**body, "text": "[00:02]错误"}).status_code == 409
+    assert studio.project(identifier)["cues"] == [cue]
+    next_body = {**body, "revision": response.json()["revision"], "text": "[00:02]君が"}
+    updated = client.post(url, json=next_body).json()
+    assert updated["language"] == "ja" and updated["language_auto"]
+    assert updated["cues"][0]["tokens"][0]["ruby"] == "きみ"
+
+
+def test_singer_job_reuses_existing_vocal_track(workspace, monkeypatch):
+    _, studio, identifier, path = workspace
+    vocals = path.parent / "prior.wav"
+    vocals.write_bytes(b"existing")
+    save_project(path, {**sample_project(), "stems": {"vocals": vocals.name, "source": "audio.wav"}})
+    seen = []
+
+    def separate(_runner, command, **_kwargs):
+        source, work, mode, _quality = command
+        seen.append((source, mode))
+        for name in ("male", "female"):
+            (work / f"{name}.wav").touch()
+
+    monkeypatch.setattr("biliktv.core.studio.separator_command", lambda *args: args)
+    monkeypatch.setattr("biliktv.core.studio.Runner.run", separate)
+    monkeypatch.setattr("biliktv.media.singers.identify_singers", lambda p, *_args: p)
+    monkeypatch.setattr(studio, "ai_dependencies", lambda: {"separation": True})
+    job = wait_job(studio, studio.identify_singers(identifier)["id"])
+    assert job["status"] == "completed", job
+    assert seen == [(vocals, "singers")]
+    assert studio.project(identifier)["stems"]["vocals"] == vocals.name and vocals.read_bytes() == b"existing"
+
+
 def test_online_voice_analysis_starts_from_aligned_gender_project(workspace, monkeypatch):
     from biliktv.core.preferences import JobRequest
 
@@ -514,9 +674,10 @@ def test_online_voice_analysis_starts_from_aligned_gender_project(workspace, mon
 
     monkeypatch.setattr("biliktv.core.studio.make_ktv", make_project)
     monkeypatch.setattr("biliktv.lyrics.lyrics_api.load_config", lambda: {})
-    monkeypatch.setattr("biliktv.lyrics.lyrics_api.search_reference", lambda *_args, **_kwargs: {"status": "lyrics_found", "text": "春风", "sources": []})
+    monkeypatch.setattr("biliktv.lyrics.lyrics_api.search_reference", lambda *_args, **_kwargs: {"status": "lyrics_found", "text": "春风", "sources": [{"title": "来源", "url": "https://example.org"}]})
     monkeypatch.setattr("biliktv.lyrics.alignment.alignment_model_cached", lambda *_: True)
     monkeypatch.setattr("biliktv.lyrics.alignment.align_project", align)
+    monkeypatch.setattr("biliktv.media.timbre.ensure_timbre_models", lambda **_kwargs: True)
     monkeypatch.setattr("biliktv.media.singers.identify_singers", analyze)
     monkeypatch.setattr(studio, "ai_dependencies", lambda: {"separation": True, "alignment": True})
     monkeypatch.setattr(studio, "preview", lambda *_: None)
@@ -676,6 +837,52 @@ def test_inserted_and_deleted_lines_preserve_unchanged_acoustic_timing(workspace
     removed = client.put(endpoint, json=inserted)
     assert removed.status_code == 200
     assert removed.json()["cues"] == original["cues"]
+
+
+def test_confirmed_word_suggestion_allows_concurrent_edits_and_keeps_review(workspace, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from biliktv.lyrics import alignment
+
+    client, studio, identifier, path = workspace
+    project = load_project(path)
+    words = project["cues"][0].pop("words")
+    project["cues"][0]["tokens"] = [{"text": "明日", "ruby": "あした"}]
+    words[0]["text"], words[1]["text"] = "明", "日"
+    save_project(path, project)
+    endpoint = f"/api/assets/{identifier}/word-timing"
+    request = {"index": 0, "revision": studio.project(identifier)["revision"]}
+    started, release = threading.Event(), threading.Event()
+
+    def predict(draft, folder, runner, **options):
+        assert options == {"indices": [0], "words_only": True, "separate_source": False}
+        started.set()
+        assert release.wait(timeout=5)
+        draft["cues"][0].update(words=words, word_timing_source="aligned")
+        draft["cues"][0]["tokens"][0]["ruby"] = "あす"
+        return draft
+
+    monkeypatch.setattr(studio, "require_ai", lambda *_: None)
+    monkeypatch.setattr(alignment, "align_project", predict)
+    monkeypatch.setattr(alignment, "whisper_model_cached", lambda _: False)
+    assert client.post(endpoint, json=request).status_code == 400
+    assert not started.is_set()
+    monkeypatch.setattr(alignment, "whisper_model_cached", lambda _: True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, endpoint, json=request)
+        try:
+            assert started.wait(timeout=3)
+            assert not studio.asset_busy(identifier)
+            saved = studio.edit_project(identifier, {"revision": request["revision"], "title": "Edited"})
+        finally:
+            release.set()
+        response = pending.result(timeout=5)
+    assert response.status_code == 200 and response.json()["words"] == words
+    assert studio.project(identifier) == saved and not studio.runners
+    assert client.post(endpoint, json=request).status_code == 409
+    result = studio.edit_project(identifier, {"revision": saved["revision"], "cues": [response.json()]})
+    assert result["title"] == "Edited" and result["cues"][0]["reviewed"]
+    assert result["cues"][0]["tokens"][0]["ruby"] == "あす"
+    assert client.post(endpoint, json={"index": 0, "revision": result["revision"]}).status_code == 400
 
 
 def test_editing_word_intervals_requires_review(workspace):
@@ -860,6 +1067,64 @@ def test_alignment_scope_is_forwarded_and_persisted_for_retry(workspace, monkeyp
     assert captured == [{"indices": [0], "role": "lead"}]
     assert studio.get("recipe", response.json()["id"])["options"] == captured[0]
     assert client.post(f"/api/assets/{identifier}/align", json={"indices": [-1]}).status_code == 422
+
+
+@pytest.mark.parametrize("silent", [True, False])
+def test_single_line_timing_keeps_confirmed_range_and_other_cues(workspace, monkeypatch, silent):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from biliktv.lyrics import alignment
+
+    client, studio, identifier, path = workspace
+    data = load_project(path)
+    line = data["cues"][0]
+    line.update(role="female", role_source="manual", word_timing_source="manual", timing_blocks=line["words"])
+    data["cues"].insert(0, {"start": .1, "end": .4, "tokens": [{"text": "朝", "ruby": "zhao"}], "reviewed": True})
+    save_project(path, data)
+    (path.parent / "female.wav").touch()
+    endpoint = f"/api/assets/{identifier}/align"
+    request = {"words_only": True, "indices": [1], "revision": studio.project(identifier)["revision"]}
+    monkeypatch.setattr(studio, "require_ai", lambda *_: None)
+    for invalid in ({"indices": [0, 1]}, {"role": "female"}, {"indices": [2]}):
+        assert client.post(endpoint, json={**request, **invalid}).status_code == 400
+    assert client.post(endpoint, json={**request, "revision": "old"}).status_code == 409
+
+    def ffmpeg(self, *args):
+        assert args[1].name == "female.wav" and args[3:6] == ("0.5", "-t", "3.0")
+        args[-1].touch()
+
+    def run(self, command, **kwargs):
+        assert command[-1] == "--words-only"
+        alignment.main(command[-4:])
+
+    def align(clip, text, **kwargs):
+        assert text == "春\n风" and len(clip) == 48000
+        return SimpleNamespace(to_dict=lambda: {"segments": [{"words": [
+            {"word": "春", "start": .1, "end": .6, "probability": .9},
+            {"word": "风", "start": .8, "end": 2.6, "probability": .9}]}]})
+
+    monkeypatch.setattr(alignment.Runner, "ffmpeg", ffmpeg)
+    monkeypatch.setattr(alignment.Runner, "run", run)
+    monkeypatch.setattr(alignment, "_audio_bpm", lambda *_: 124.5)
+    monkeypatch.setattr(alignment, "prepare_model", lambda _: ("fixture", "hash"))
+    monkeypatch.setattr("biliktv.media.separate.select_device", lambda: ("cpu", ""))
+    monkeypatch.setitem(sys.modules, "stable_whisper", SimpleNamespace(load_model=lambda *a, **kw: SimpleNamespace(align=align)))
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_audio=lambda _: np.full(48000, 0. if silent else .2)))
+    response = client.post(endpoint, json=request)
+    assert response.status_code == 202
+    job = wait_job(studio, response.json()["id"])
+    assert studio.get("recipe", job["id"])["options"] == request
+    assert job["word_timing_index"] == 1
+    if silent:
+        assert job["status"] == "failed" and "逐字" in job["error"]
+        assert load_project(path) == data
+    else:
+        assert job["status"] == "completed", job.get("error")
+        line.pop("timing_blocks")
+        line.update(words=[{"text": "春", "start": .6, "end": 1.1}, {"text": "风", "start": 1.3, "end": 3.1}],
+                    word_timing_source="aligned", alignment={"uncertain": False, "probability": .9})
+        assert load_project(path) == {**data, "bpm": 124.5}
 
 
 def test_alignment_without_ai_dependencies_is_rejected_before_queueing(workspace, monkeypatch):

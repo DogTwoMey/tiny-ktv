@@ -23,6 +23,6 @@ Release verification aligns these exact lines on CUDA and CPU, and verifies that
 
 Boundaries use amplitude threshold 0.001 on the synthesized source. Full release verification checks default Mandarin transcription, mother-text forced alignment, and alignment after adding one second of leading silence, with maximum onset/offset error below 0.35 seconds on this fixture. This bound is a regression criterion for controlled speech, not a universal song-accuracy promise.
 
-## Kana verification audio
+## Japanese reading fixture
 
-`kana.wav` is the self-authored phrase「あしたへすすもう」synthesized locally with Windows SAPI, Microsoft Haruka Desktop, and resampled to 16 kHz mono. The test lyric intentionally assigns「未来」the dictionary reading「みらい」. The acoustic checker must recognize the opening「あした」and flag disagreement while preserving the saved reading for human review. This is a smoke test of acoustic evidence, not a song-recognition accuracy benchmark; particle and vowel errors are permitted.
+`kana.wav` is the self-authored phrase「あしたへすすもう」synthesized locally with Windows SAPI, Microsoft Haruka Desktop, and resampled to 16 kHz mono. Use the opening to compare the dictionary reading「みらい」of「未来」with the alternative「あした」. This speech sample is for manual comparison, not a song-accuracy benchmark.

@@ -96,6 +96,10 @@ it("summarizes terminal singer and alignment jobs truthfully from reloaded proje
     asset_id: "song",
   };
 
+  expect(describeCompletedEditorJob(singerJob, {
+    ...baseProject, singer_analysis: { assigned: 2, unmatched: 1 },
+  }).text).toContain("1 句尚未确定歌手");
+
   expect(
     describeCompletedEditorJob(singerJob, {
       ...baseProject,
@@ -127,7 +131,23 @@ it("summarizes terminal singer and alignment jobs truthfully from reloaded proje
       },
     ),
   ).toEqual({
-    text: "AI 歌词打轴已完成：已对齐 1 / 2 句歌词时间轴。",
-    severity: "success",
+    text: "AI 歌词打轴已完成。全曲仍有 1 句时间轴待核对。",
+    severity: "warning",
   });
+
+  const job = { ...singerJob, operation: "align" };
+  const indices = [2, 8, 13, 41, 50];
+  const affected = { ...baseProject,
+    alignment: { regions: indices.map((i) => ({ indices: [i] })) },
+    cues: Array.from({ length: 64 }, (_, i) => ({
+      ...baseProject.cues[0], alignment: indices.includes(i) ? { word_detail: "unavailable" } : undefined,
+    })),
+  };
+  expect(describeCompletedEditorJob(job, affected)).toEqual({
+    text: "AI 歌词打轴已完成，本次处理 5 句。全曲仍有 5 句时间轴待核对，其中 5 句逐字待校。",
+    severity: "warning",
+  });
+  expect(describeCompletedEditorJob(job, {
+    ...affected, cues: affected.cues.map((c) => ({ ...c, alignment: undefined })),
+  })).toEqual({ text: "AI 歌词打轴已完成，本次处理 5 句。", severity: "success" });
 });

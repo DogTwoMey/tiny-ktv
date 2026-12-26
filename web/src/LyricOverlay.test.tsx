@@ -75,25 +75,33 @@ it("hides automatic solo names on both KTV lines but retains custom names", () =
   expect(frame().match(/阿明/g)).toHaveLength(2);
 });
 
-it("previews the opening line at singing size and starts the sweep only on cue", () => {
+it("counts down to the opening lyric and shows its singer, reading and sweep on cue", () => {
   const project: Project = {
-    version: 1, title: "Intro", language: "zh", video: "v", audio: "a", duration: 10, key: 0,
+    version: 1, title: "Intro", language: "zh", video: "v", audio: "a", duration: 25, key: 0,
     subtitle_style: { mode: "sweep", font_size: 52, color: "#FFD54F", bottom: 110, next_line: true, countdown: true },
-    cues: [{ start: 6, end: 8, tokens: [{ text: "首句", ruby: "读音" }], reviewed: true }],
+    singers: { "female-1": { display_name: "小雨" } },
+    cues: [
+      { start: 19, end: 21, role: "female", singer_id: "female-1", tokens: [{ text: "首句", ruby: "读音" }], reviewed: true },
+      { start: 22, end: 24, tokens: [{ text: "下一句", ruby: "" }], reviewed: true },
+    ],
   };
   const frame = (time: number) => renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={time} />);
-  expect(frame(0)).toContain("current-lyric singer-lead lyric-side-left");
-  expect(frame(0)).toContain("首句");
+  for (const time of [0, 16, 18.99]) {
+    expect(frame(time)).not.toMatch(/首句|读音|小雨|下一句|next-lyric|timed-word/);
+  }
   expect(frame(0)).not.toContain("lyric-countdown");
-  expect(frame(3)).toContain("● ● ●");
-  expect(frame(4)).toContain("● ●</span>");
-  expect(frame(5)).toContain("●</span>");
-  expect(frame(5)).toContain("<rt>读音</rt>");
-  expect(frame(5)).not.toContain("timed-word");
-  expect(frame(6)).toContain("timed-word");
-  expect(frame(6)).not.toContain("lyric-countdown");
+  expect(frame(16)).toContain("● ● ●");
+  expect(frame(17)).toContain("● ●</span>");
+  expect(frame(18)).toContain("●</span>");
+  const start = frame(19);
+  expect(start).toContain("首句");
+  expect(start).toContain("小雨");
+  expect(start).toContain("<rt>读音</rt>");
+  expect(start).toContain("timed-word");
+  expect(start).toContain("下一句");
+  expect(start).not.toContain("lyric-countdown");
   project.subtitle_style!.countdown = false;
-  expect(frame(4)).not.toContain("lyric-countdown");
+  expect(frame(18)).not.toMatch(/lyric-countdown|首句|小雨/);
   project.subtitle_style!.countdown = true;
   project.cues[0].start = 0.1;
   expect(frame(0).match(/●/g)).toHaveLength(3);
@@ -158,6 +166,30 @@ it("uses export defaults for projects without a stored lyric style", () => {
   expect(frame).toContain("ktv-split");
   expect(frame).not.toContain("timed-word");
   expect(frame).not.toContain("next-lyric");
+});
+
+it("sweeps confirmed line-only lyrics across tokens without replacing real word timing", () => {
+  const project: Project = {
+    version: 1, title: "Progress", language: "en", video: "v", audio: "a", duration: 10, key: 0,
+    subtitle_style: { mode: "karaoke", font_size: 48, color: "#8FB6C6", bottom: 110, next_line: true, countdown: true },
+    cues: [{ start: 2, end: 6, reviewed: true, tokens: [{ text: "Go, ", ruby: "" }, { text: "up", ruby: "读" }] }],
+  };
+  const frame = (time: number) => renderToStaticMarkup(<LyricOverlay project={project} settings={defaults} time={time} />);
+  expect(frame(1)).not.toContain("timed-word");
+  const middle = frame(4.5);
+  expect(middle).toContain('--fill:100%">o, </span>');
+  expect(middle).toContain('--fill:50%">u</span>');
+  expect(middle).toContain('--fill:0%">p</span><rt>读</rt>');
+  const line = project.cues[0];
+  expect(line.words).toBeUndefined();
+  line.alignment = { estimated: true };
+  expect(frame(4.5)).not.toContain("timed-word");
+  delete line.alignment;
+  line.timing_blocks = [{ text: "Go, ", start: 2, end: 3 }, { text: "up", start: 5, end: 6 }];
+  expect(frame(4.5)).toContain('--fill:0%">up</span>');
+  line.words = [{ text: "Go, ", start: 2, end: 3 }, { text: "up", start: 4, end: 6 }];
+  expect(frame(4.5)).toContain('--fill:25%">up</span>');
+  expect(frame(5.5)).toContain('--fill:75%">up</span>');
 });
 
 it("renders saved Japanese readings during karaoke playback in a mixed-language project", () => {

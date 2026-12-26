@@ -137,6 +137,37 @@ def test_keep_project_retains_source_and_can_reopen_without_lyrics(tmp_path, mon
     assert describe(path)["can_separate"]
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_media_ready_exposes_only_lyric_metadata_before_separation(tmp_path, monkeypatch, cancel):
+    from types import SimpleNamespace
+    from biliktv.media.pipeline import make_ktv
+
+    runner = Runner()
+    video = tmp_path / "source.mp4"
+    runner.ffmpeg("-f", "lavfi", "-i", "color=size=160x90:rate=10:duration=1.5",
+                  "-f", "lavfi", "-i", "anullsrc=duration=2", "-c:v", "libx264", "-c:a", "aac", video)
+    meta = {"title": "Original", "song": "Track", "artist": "Singer"}
+    source = SimpleNamespace(acquire=lambda *_: {**meta, "video": video, "audio": video, "duration": 3})
+    monkeypatch.setattr("biliktv.media.pipeline.DATA_ROOT", tmp_path)
+    calls = []
+
+    def ready(fields, duration):
+        calls.append((fields, duration))
+        if cancel:
+            runner.cancelled.set()
+
+    def separate(*_):
+        assert calls == [(meta, 1.5)]
+        raise RuntimeError("separator stopped")
+
+    monkeypatch.setattr("biliktv.media.pipeline.separator_command", separate)
+    with pytest.raises(Cancelled if cancel else RuntimeError, match="已取消" if cancel else "separator stopped"):
+        make_ktv(1, "all", 0, tmp_path / "projects", lambda _: None, runner, source_provider=source,
+                 subtitle_options={"source": "online", "singer_mode": "off"}, on_media_ready=ready)
+    assert calls == [(meta, 1.5)]
+    assert not list((tmp_path / ".work").iterdir())
+
+
 def test_preview_starts_at_requested_source_position_and_preserves_beats(tmp_path):
     project = fixture_project(tmp_path, 4)
     settings = MixSettings(tempo=.5, bpm=120, beat_offset=.2, click=True)
@@ -159,7 +190,10 @@ def test_reseparation_preserves_custom_tracks_and_prior_files(tmp_path):
             for name in ("instrumental", "vocals", "male", "female", "processed"):
                 shutil.copy2(tmp_path / "audio.wav", work / f"{name}.wav")
             (work / "inference.json").write_text(json.dumps({"device": "cuda", "stages": []}))
+    project["singer_analysis"] = {"assigned": 2, "stem_by_singer": {"male-1": "female"}}
     updated = separate_project(project, tmp_path, "male", SeparatorRunner())
+    assert updated["singer_analysis"] == {"assigned": 2}
+    assert project["singer_analysis"]["stem_by_singer"] == {"male-1": "female"}
     assert updated["stems"]["drums"] == "voice.wav"
     assert (tmp_path / updated["audio"]).is_file()
     assert project["audio"] == "audio.wav" and (tmp_path / project["audio"]).read_bytes() == before
@@ -175,10 +209,12 @@ def test_reseparation_preserves_custom_tracks_and_prior_files(tmp_path):
                 shutil.copy2(tmp_path / "audio.wav", work / f"{name}.wav")
             (work / "inference.json").write_text(json.dumps({"device": "cuda", "split_harmony": True, "stages": []}))
 
+    updated["singer_analysis"]["stem_by_singer"] = {"male-1": "female"}
     with_harmony = separate_project(updated, tmp_path, "harmony", HarmonySeparatorRunner(), model_id="karaoke", split_harmony=True)
     assert "harmony" in with_harmony["stems"]
     assert (tmp_path / with_harmony["stems"]["harmony"]).is_file()
     assert with_harmony["stems"]["male"] == updated["stems"]["male"]
+    assert with_harmony["singer_analysis"] == updated["singer_analysis"]
 
 
 def test_video_export_with_tempo_uses_transformed_audio_and_timeline(tmp_path):
@@ -214,9 +250,9 @@ def test_studio_production_retimes_duet_lyrics_and_twelve_second_media_once(tmp_
     save_project(path, project)
     snapshots = []
     original_writer = subtitles.write_ass
-    def write_ass(snapshot, target):
+    def write_ass(snapshot, target, **options):
         snapshots.append(snapshot)
-        return original_writer(snapshot, target)
+        return original_writer(snapshot, target, **options)
     monkeypatch.setattr(subtitles, "write_ass", write_ass)
     studio = Studio(tmp_path / "studio")
     try:

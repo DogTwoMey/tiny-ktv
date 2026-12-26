@@ -21,23 +21,29 @@ const lastVolume = new WeakMap<HTMLAudioElement, number>();
 const startTicket = new WeakMap<HTMLAudioElement, object>();
 const rateCorrections = new WeakMap<HTMLAudioElement, number>();
 
-// Group identified singers into controls over their gender stem's lyric intervals.
-export function singerTracksForProject(project?: Pick<Project, "cues" | "singer_mode" | "mix_settings"> | null): TrackMixState[] {
+export function singerTracksForProject(
+  project?: Pick<Project, "cues" | "singer_mode" | "mix_settings" | "singer_analysis" | "stems"> | null,
+): TrackMixState[] {
+  const routes = project?.singer_analysis?.stem_by_singer;
   const singers = new Map<string, TrackMixState>();
   for (const cue of project?.cues || []) {
     if (!cue.singer_id || (cue.role !== "male" && cue.role !== "female") || cue.end <= cue.start) continue;
     const id = `singer:${cue.singer_id}`;
+    const mapped = routes?.[cue.singer_id];
+    const parentId = (mapped === "male" || mapped === "female") && (!project?.stems || mapped in project.stems)
+      ? mapped : cue.role;
     let singer = singers.get(id);
     if (!singer) {
-      singer = { id, parentId: cue.role, singerId: cue.singer_id, segments: [], gain: 1, muted: false, solo: false };
+      singer = { id, parentId, singerId: cue.singer_id, segments: [], gain: 1, muted: false, solo: false };
       singers.set(id, singer);
     }
-    if (singer.parentId === cue.role) singer.segments!.push({ start: cue.start, end: cue.end });
+    if (singer.parentId === parentId) singer.segments!.push({ start: cue.start, end: cue.end });
   }
   const tracks = [...singers.values()];
   const mix = project?.mix_settings;
   // NOTE: A saved time-gated gain or solo cannot be folded into a whole-stem volume without changing playback.
   return tracks.filter(track =>
+    routes?.[track.singerId!] === track.parentId ||
     tracks.some(other => other !== track && other.parentId === track.parentId) ||
     (mix?.singer_gains?.[track.singerId!] ?? 1) !== 1 || mix?.singer_solo?.includes(track.singerId!),
   );

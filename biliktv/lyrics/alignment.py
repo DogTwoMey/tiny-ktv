@@ -1,7 +1,9 @@
 """Local forced alignment of approved lyric text against original vocals."""
+from collections import Counter
 import copy
 import json
 import math
+import re
 from statistics import median
 from pathlib import Path
 import sys
@@ -9,7 +11,8 @@ import tempfile
 import time
 import numpy as np
 from ..core.config import Runner, alignment_command, media_environment, separator_command
-from ..core.models import CATALOG, model_path, prepare
+from ..core.models import CATALOG, hypersync_directory, model_path, prepare
+from .ruby import refine_readings
 from .subtitles import (
     MODELS,
     ROLES,
@@ -22,6 +25,7 @@ from .subtitles import (
     save_project,
     strip_harmony_markup,
     validate,
+    validate_words,
 )
 
 ALIGN_OPTIONS = {"original_split": True, "token_step": 400, "verbose": None, "vad": False,
@@ -30,6 +34,7 @@ ALIGN_OPTIONS = {"original_split": True, "token_step": 400, "verbose": None, "va
 CHARACTER_REFINE_LIMIT = 64
 CHARACTER_REFINE_SECONDS = 360
 TRUSTED_LYRIC_PROBABILITY = .15
+LONG_GAP_SECONDS_PER_LINE = 12.
 
 
 def timing_quality(words, minimum_probability=.35):
@@ -47,12 +52,68 @@ def timing_quality(words, minimum_probability=.35):
     return {"uncertain": bool(uncertain), "probability": round(float(probability), 3)}
 
 
+def _japanese_line(text, language):
+    return bool(re.search(r"[ぁ-ゖァ-ヺ]", text) or language == "ja" and re.search(r"[\u3400-\u9fff]", text))
+
+
+def _character_tokenizer(model, language):
+    from whisper.tokenizer import get_tokenizer
+
+    # NOTE: The shared tokenizer must keep its normal BPE for transcription and retries.
+    base = get_tokenizer(multilingual=True, num_languages=model.num_languages, language=language)
+    tokenizer = copy.copy(base)
+
+    def encode(text):
+        parts = re.split(r"( ?[ぁ-ゖァ-ヺー\u3400-\u9fff])", text)
+        return [token for part in parts if part for token in base.encode(part)]
+
+    tokenizer.encode = encode
+    return tokenizer
+
+
+def _japanese_tokens(model, units):
+    from whisper.tokenizer import get_tokenizer
+
+    # NOTE: Encoding each glyph separately prevents BPE merges without inserting pauses between kana.
+    tokenizer = get_tokenizer(multilingual=True, num_languages=model.num_languages, language="ja")
+    tokens = tokenizer.encode(" " + units[0])
+    for char in units[1:]:
+        tokens.extend(tokenizer.encode(char))
+    return tokens
+
+
 def character_timing_ready(text, source_words):
-    """Check that every Chinese character has its own acoustic interval."""
-    if not any("\u3400" <= char <= "\u9fff" for char in text):
+    if not re.search(r"[ぁ-ゖァ-ヺ\u3400-\u9fff]", text):
         return True
-    return bool(source_words) and all(sum(char.isalnum() for char in word.get("word", "")) <= 1
-                                      for word in source_words)
+    return bool(source_words) and all(
+        not re.search(r"[ぁ-ゖァ-ヺ\u3400-\u9fff]", word) or sum(char.isalnum() for char in word) <= 1
+        for word in (item.get("word", "") for item in source_words)
+    )
+
+
+def has_detailed_timing(cue):
+    if not cue.get("words"):
+        return False
+    if cue.get("word_timing_source") == "manual" or cue.get("timing_blocks"):
+        return True
+    for word in cue["words"]:
+        text = word["text"].strip()
+        if (not character_timing_ready(text, [{"word": text}])
+                or len(re.findall(r"[^\W_]+(?:['’\-][^\W_]+)*", text)) > 1):
+            return False
+    return True
+
+
+def _apply_word_timing(cue, source_words, language, *, trusted=False):
+    text = cue_text(cue)
+    words = aligned_words(cue, source_words) if trusted or not cue["alignment"]["uncertain"] else []
+    if language == "zh" or _japanese_line(text, language):
+        if not words or not character_timing_ready(text, source_words):
+            cue["alignment"]["word_detail"] = "unavailable"
+            if language == "zh":
+                return
+    if words:
+        cue["words"] = words
 
 
 def _character_words_acceptable(text, cue, words, minimum_probability):
@@ -67,16 +128,33 @@ def _character_words_acceptable(text, cue, words, minimum_probability):
     return False
 
 
-def refine_character_segments(model, source, segments, language, minimum_probability=.35):
+def _line_words(model, clip, query, language, offset, original_split):
+    aligned = model.align(clip, query, language=language,
+                          **{**ALIGN_OPTIONS, "original_split": original_split, "token_step": 100})
+    if aligned is None:
+        return []
+    return [
+        {
+            **word,
+            "word": word["word"].strip() if not original_split else word["word"],
+            "start": round(float(word["start"]) + offset, 3),
+            "end": round(float(word["end"]) + offset, 3),
+        }
+        for item in aligned.to_dict().get("segments", [])
+        for word in item.get("words", [])
+        if original_split or word.get("word", "").strip()
+    ]
+
+
+def refine_character_segments(model, source, segments, language, minimum_probability=.35, *, audio=None):
     """Try short, bounded Chinese character alignment using the loaded model."""
     if language != "zh" or not hasattr(model, "align"):
         return segments, 0
     import whisper
-    audio, attempted, refined, seconds = None, 0, 0, 0
-    audio_duration = None
+    attempted = refined = seconds = 0
     for seg_idx, segment in enumerate(segments):
         text = segment.get("text", "").strip()
-        if not any("\u3400" <= char <= "\u9fff" for char in text):
+        if _japanese_line(text, language) or not any("\u3400" <= char <= "\u9fff" for char in text):
             continue
         units = [char for char in text if not char.isspace()]
         start, end = float(segment["start"]), float(segment["end"])
@@ -90,12 +168,12 @@ def refine_character_segments(model, source, segments, language, minimum_probabi
             continue
         if audio is None:
             audio = whisper.load_audio(str(source))
-            audio_duration = len(audio) / 16000.0 if len(audio) else end + 1.0
+        audio_duration = len(audio) / 16000.0
         clip = audio[max(0, round(start * 16000)):round(end * 16000)]
         if len(clip) < 320:
             continue
         prev_end = float(segments[seg_idx - 1]["end"]) if seg_idx > 0 else 0.0
-        next_start = float(segments[seg_idx + 1]["start"]) if seg_idx + 1 < len(segments) else max(end, float(audio_duration or end))
+        next_start = float(segments[seg_idx + 1]["start"]) if seg_idx + 1 < len(segments) else max(end, audio_duration)
         matched_words = None
         for sep, orig_split in (("\n", True), (" ", False)):
             if attempted >= CHARACTER_REFINE_LIMIT:
@@ -104,23 +182,11 @@ def refine_character_segments(model, source, segments, language, minimum_probabi
             if orig_split:
                 seconds += length
             try:
-                aligned = model.align(clip, sep.join(units), language=language,
-                                      **{**ALIGN_OPTIONS, "original_split": orig_split, "token_step": 100})
+                words = _line_words(model, clip, sep.join(units), language, start, orig_split)
             except (ValueError, RuntimeError):
                 continue
-            if aligned is None:
+            if not words:
                 continue
-            words = [
-                {
-                    **word,
-                    "word": word["word"].strip() if not orig_split and word["word"].strip() else word["word"],
-                    "start": round(float(word["start"]) + start, 3),
-                    "end": round(float(word["end"]) + start, 3),
-                }
-                for item in aligned.to_dict().get("segments", [])
-                for word in item.get("words", [])
-                if orig_split or word.get("word", "").strip()
-            ]
             local_segs = [
                 {"start": prev_end, "end": prev_end, "words": []},
                 {"start": start, "end": end, "text": text, "words": words},
@@ -141,8 +207,18 @@ def refine_character_segments(model, source, segments, language, minimum_probabi
     return segments, refined
 
 
+def singing_region(project):
+    cues = project.get("cues") or []
+    return (12 <= project.get("duration", 0) <= 360
+            and sum(ch.isalnum() for c in cues for ch in cue_text(c)) <= 1800
+            and any(not is_harmony_cue(c) for c in cues))
+
+
 def alignment_model_cached(project):
-    """Check the selected alignment weight without starting a download."""
+    return (singing_region(project) and hypersync_directory() is not None) or whisper_model_cached(project)
+
+
+def whisper_model_cached(project):
     from ..core.models import CATALOG, model_path, sha256
     generator = project.get("generator")
     name = project.get("transcription_model") or (generator.get("model", "turbo") if isinstance(generator, dict) else "turbo")
@@ -304,12 +380,12 @@ def _find_silence_valleys(audio, start, end, quiet_thr, min_frames=5, hop=0.04):
     return valleys
 
 
-def repair_leading_outliers(model, source, segments, language):
+def repair_leading_outliers(model, source, segments, language, audio=None, active_thr=None):
     """Re-align lines whose leading words latched onto interlude noise across a silence gap."""
     if not hasattr(model, "align"):
         return segments, 0
     import whisper
-    result, repairs, audio, active_thr = copy.deepcopy(segments), 0, None, None
+    result, repairs = copy.deepcopy(segments), 0
     for seg_idx, segment in enumerate(result):
         words = [w for w in segment.get("words", []) if any(c.isalnum() for c in w["word"])]
         if len(words) < 3:
@@ -405,12 +481,12 @@ def repair_leading_outliers(model, source, segments, language):
     return result, repairs
 
 
-def repair_trailing_outliers(model, source, segments, language):
+def repair_trailing_outliers(model, source, segments, language, audio=None, active_thr=None):
     """Recheck a low-confidence final word stranded across a long instrumental gap."""
     if not hasattr(model, "align"):
         return segments, 0
     import whisper
-    result, repairs, audio, active_thr = copy.deepcopy(segments), 0, None, None
+    result, repairs = copy.deepcopy(segments), 0
     for segment in result:
         words = [w for w in segment.get("words", []) if any(c.isalnum() for c in w["word"])]
         if len(words) < 3:
@@ -489,6 +565,20 @@ def prepare_model(model_name: str = "turbo") -> tuple[Path, str]:
     return model_path(name), digest
 
 
+def _load_timing_model(name, path, device):
+    import stable_whisper
+
+    model = stable_whisper.load_model(str(path), device=device)
+    # NOTE: Whisper only installs its tuned timing heads for named loads; our verified local path skips them.
+    if hasattr(model, "set_alignment_heads"):
+        import whisper
+        model.set_alignment_heads(whisper._ALIGNMENT_HEADS[name])
+    if str(device).split(":")[0] == "cuda":
+        # NOTE: stable-ts supplies FP32 mels; Whisper selects the entire encoder's compute dtype from this input.
+        model.encoder.register_forward_pre_hook(lambda _, inputs: (inputs[0].half(),))
+    return model
+
+
 # Transcribe unshifted vocals while retaining reliable acoustic word timings.
 def transcribe(source, target, model_name: str = "turbo", language: str | None = None) -> None:
     import soundfile as sf
@@ -499,9 +589,10 @@ def transcribe(source, target, model_name: str = "turbo", language: str | None =
     device, fallback = select_device()
     target_model, digest = prepare_model(model_name)
     started = time.perf_counter()
-    model = stable_whisper.load_model(str(target_model), device=device)
+    model = _load_timing_model(model_name, target_model, device)
+    audio = whisper.load_audio(str(source)) if Path(source).is_file() else None
     result = model.transcribe(
-        str(source),
+        audio if audio is not None else str(source),
         language=language,
         task="transcribe",
         verbose=False,
@@ -514,7 +605,7 @@ def transcribe(source, target, model_name: str = "turbo", language: str | None =
         regroup=False,
     ).to_dict()
     duration = sf.info(source).duration
-    segments, refined = refine_character_segments(model, source, result["segments"], result["language"])
+    segments, refined = refine_character_segments(model, source, result["segments"], result["language"], audio=audio)
     cues = []
     previous = 0.0
     for segment in segments:
@@ -528,14 +619,13 @@ def transcribe(source, target, model_name: str = "turbo", language: str | None =
                 "reviewed": False,
                 "alignment": timing_quality(segment.get("words", [])),
             }
-            if not cue["alignment"]["uncertain"]:
-                words = aligned_words(cue, segment.get("words", []))
-                if words and (result["language"] != "zh" or character_timing_ready(text, segment.get("words", []))):
-                    cue["words"] = words
-            if result["language"] == "zh" and "words" not in cue:
-                cue["alignment"]["word_detail"] = "unavailable"
+            _apply_word_timing(cue, segment.get("words", []), result["language"])
             cues.append(cue)
             previous = end
+    supplemented = _supplement_timing(model, source, cues, result["language"], duration, audio,
+                                      _audio_activity_threshold(audio))
+    if any(t.get("ruby") for cue in cues for t in cue["tokens"]):
+        refine_readings(model, cues, result["language"], audio)
     Path(target).write_text(
         json.dumps(
             {
@@ -548,6 +638,7 @@ def transcribe(source, target, model_name: str = "turbo", language: str | None =
                     "timing": "stable-ts",
                     "timing_version": stable_whisper.__version__,
                     "character_refined": refined,
+                    "second_pass_repaired": supplemented,
                     "model_sha256": digest,
                     "device": device.type,
                     "fallback_reason": fallback,
@@ -579,6 +670,18 @@ def _has_severe_word_gap(acoustic):
     return max(lengths) > gap_limit or any(b["start"] - a["end"] > gap_limit for a, b in zip(acoustic, acoustic[1:]))
 
 
+def _set_estimated_span(cue, start, end, next_cue, audio, active_thr):
+    if end - start > LONG_GAP_SECONDS_PER_LINE:
+        start, end = _trim_silent_edges(audio, start, end, active_thr)
+        if end - start > LONG_GAP_SECONDS_PER_LINE:
+            if next_cue:
+                span = min(10., max(2., next_cue["end"] - next_cue["start"]))
+                start = round(end - span, 3)
+            else:
+                end = round(start + 10., 3)
+    cue.update(start=start, end=end)
+
+
 def apply_alignment(project, segments, *, audio=None, active_thr=None):
     """Keep every reference line, marking missing timings as provisional."""
     result = copy.deepcopy(project)
@@ -599,10 +702,8 @@ def apply_alignment(project, segments, *, audio=None, active_thr=None):
         cue.pop("timing_blocks", None)
         cue.pop("word_timing_source", None)
         cue.update(reviewed=False, alignment=timing_quality(segment.get("words", [])))
-        if project["language"] == "zh" and not character_timing_ready(cue_text(cue), segment.get("words", [])):
-            cue["alignment"]["word_detail"] = "unavailable"
-        acoustic = [word for word in segment.get("words", []) if any(char.isalnum() for char in word["word"])]
         text = cue_text(cue)
+        acoustic = [word for word in segment.get("words", []) if any(char.isalnum() for char in word["word"])]
         characters = sum(char.isalnum() for char in text)
         length = end - start
         credible = (not acoustic or cue["alignment"]["probability"] >= minimum_probability)
@@ -610,45 +711,36 @@ def apply_alignment(project, segments, *, audio=None, active_thr=None):
             timed_characters = sum(sum(char.isalnum() for char in word["word"]) for word in acoustic
                                    if word["end"] > word["start"])
             credible = credible and timed_characters >= characters / 2
-        if cue["alignment"]["probability"] < .35:
-            if trusted and acoustic and _has_severe_word_gap(acoustic):
-                credible = False
-            # NOTE: Reject low-confidence tokens hallucinated inside silent intros or interludes.
-            if credible and audio is not None and active_thr is not None and end > start:
-                seg_rms = _window_rms(audio, start, end)
-                if len(seg_rms) and float(np.max(seg_rms, initial=0.0)) < active_thr * 0.5:
-                    credible = False
+        low_confidence = cue["alignment"]["probability"] < .35
+        if low_confidence and trusted and acoustic and _has_severe_word_gap(acoustic):
+            credible = False
         credible = credible and _credible_duration(project["language"], text, length)
+        if credible and audio is not None and active_thr is not None:
+            # NOTE: Text confidence alone can place repeated choruses entirely inside a silent interlude.
+            floor = active_thr * (.5 if low_confidence else .05)
+            credible = float(np.max(_window_rms(audio, start, end), initial=0.0)) >= floor
         # NOTE: Reserve space for unlocated lines between acoustic anchors.
         if (credible and length >= .02 - 1e-6 and start >= boundary + .02 * (index - previous - 1)
                 and end <= project["duration"] - .02 * (len(segments) - index - 1)):
             cue.update(start=start, end=end)
-            if not cue["alignment"]["uncertain"] or trusted:
-                words = aligned_words(cue, segment.get("words", []))
-                if words and "word_detail" not in cue["alignment"]:
-                    cue["words"] = words
-                    cue["word_timing_source"] = "aligned"
-                elif project["language"] == "zh":
-                    cue["alignment"]["word_detail"] = "unavailable"
+            _apply_word_timing(cue, segment.get("words", []), project["language"], trusted=trusted)
+            if cue.get("words"):
+                cue["word_timing_source"] = "aligned"
             anchors.append((index, end))
         else:
             cue["alignment"].update(uncertain=True, estimated=True)
-            if project["language"] == "zh":
+            if project["language"] == "zh" or _japanese_line(text, project["language"]):
                 cue["alignment"]["word_detail"] = "unavailable"
-        if project["language"] == "zh" and "words" not in cue:
-            cue["alignment"]["word_detail"] = "unavailable"
     anchors.append((len(segments), project["duration"]))
     for (left, start), (right, _) in zip(anchors, anchors[1:]):
-        end = result["cues"][right]["start"] if right < len(segments) else project["duration"]
+        next_cue = result["cues"][right] if right < len(segments) else None
+        end = next_cue["start"] if next_cue else project["duration"]
         count = right - left - 1
         for offset in range(count):
             cue = result["cues"][left + offset + 1]
             slot_start = round(start + (end - start) * offset / count, 3)
             slot_end = round(start + (end - start) * (offset + 1) / count, 3)
-            # NOTE: Prevent trailing unanchored cues from stretching across multi-minute gaps to the end of the file.
-            if right == len(segments) and slot_end - slot_start > 12.:
-                slot_end = round(slot_start + 10., 3)
-            cue.update(start=slot_start, end=slot_end)
+            _set_estimated_span(cue, slot_start, slot_end, next_cue, audio, active_thr)
     validate(result)
     return result
 
@@ -667,43 +759,53 @@ def _shift_segments(segments, offset):
     return shifted
 
 
-def align_with_retry(model, source, project):
+def align_with_retry(model, source, project, audio=None, active_thr=None):
     """Retry collapsed timings with a shorter context and keep the better pass."""
     best, best_score, error = None, None, None
     text = "\n".join(cue_text(c) for c in project["cues"])
-    can_repair = hasattr(model, "align") and Path(str(source)).is_file()
-    audio, active_thr, lead_offset = None, None, 0.0
-    if can_repair:
+    language = project["language"]
+    if audio is None and Path(source).is_file():
         import whisper
         audio = whisper.load_audio(str(source))
         active_thr = _audio_activity_threshold(audio)
-        lead_offset = _detect_leading_vocal_offset(audio, active_thr)
-    for step in (ALIGN_OPTIONS["token_step"], 100):
+    lead_offset = _detect_leading_vocal_offset(audio, active_thr)
+    clipped_tail = False
+    for step, pad_tail in ((ALIGN_OPTIONS["token_step"], False), (100, False), (100, True)):
+        if pad_tail and (best is not None or not clipped_tail):
+            break
+        options = {**ALIGN_OPTIONS, "language": language, "token_step": step}
+        if step == ALIGN_OPTIONS["token_step"] and language in ("zh", "ja") and hasattr(model, "num_languages"):
+            options["tokenizer"] = _character_tokenizer(model, language)
         # NOTE: Trim multi-second silent intros so Whisper's initial 30s window lands on actual singing.
-        if lead_offset > 0:
-            aligned = model.align(audio[round(lead_offset * 16000):], text, language=project["language"],
-                                  **{**ALIGN_OPTIONS, "token_step": step})
-            segments = _shift_segments(aligned.to_dict()["segments"], lead_offset) if aligned is not None else None
-            if segments is None:
-                aligned = model.align(str(source), text, language=project["language"],
-                                      **{**ALIGN_OPTIONS, "token_step": step})
-                segments = aligned.to_dict()["segments"] if aligned is not None else None
-        else:
-            aligned = model.align(str(source), text, language=project["language"],
-                                  **{**ALIGN_OPTIONS, "token_step": step})
+        clip = audio[round(lead_offset * 16000):] if audio is not None else str(source)
+        if pad_tail:
+            # NOTE: stable-ts can repeat the preceding token at zero duration when a clip ends mid-phoneme.
+            clip = np.pad(clip, (0, round(.4 * 16000)))
+        aligned = model.align(clip, text, **options)
+        segments = _shift_segments(aligned.to_dict()["segments"], lead_offset) if aligned is not None else None
+        if segments is None and lead_offset and not pad_tail:
+            aligned = model.align(audio, text, **options)
             segments = aligned.to_dict()["segments"] if aligned is not None else None
         if segments is None:
             continue
-        if can_repair:
-            segments, _ = repair_leading_outliers(model, source, segments, project["language"])
-            segments, _ = repair_trailing_outliers(model, source, segments, project["language"])
+        if pad_tail:
+            limit = min(project["duration"], len(audio) / 16000)
+            if any(item["end"] > limit for seg in segments for item in [seg, *seg.get("words", [])]):
+                continue
+        if audio is not None:
+            segments, _ = repair_leading_outliers(model, source, segments, language, audio, active_thr)
+            segments, _ = repair_trailing_outliers(model, source, segments, language, audio, active_thr)
         try:
             draft = apply_alignment(project, segments, audio=audio, active_thr=active_thr)
         except ValueError as caught:
             error = caught
+            if audio is not None and segments and segments[-1].get("words"):
+                last = segments[-1]["words"][-1]
+                clipped_tail |= last["start"] == last["end"] and abs(last["end"] - len(audio) / 16000) <= .02
             continue
         score = (sum(bool(c["alignment"].get("estimated")) for c in draft["cues"]),
-                 sum(c["alignment"]["uncertain"] for c in draft["cues"]))
+                 sum(c["alignment"]["uncertain"] for c in draft["cues"]),
+                 sum(not has_detailed_timing(c) for c in draft["cues"]))
         if best_score is None or score < best_score:
             best, best_score = (segments, step), score
         if not score[0] or (len(project["cues"]) >= 12 and score[0] <= max(2, len(project["cues"]) // 20)):
@@ -713,33 +815,90 @@ def align_with_retry(model, source, project):
     return best
 
 
-def repair_missing_segments(model, source, project, segments):
+def _retry_displaced_tail(model, project, segments, draft, missing, audio, active_thr):
+    count = len(segments)
+    if (active_thr is None or audio is None or count < 6
+            or not {count - 1, count - 2} <= missing):
+        return None
+    rows = draft["cues"]
+    for first in range(count - 3, max(2, count - 25), -1):
+        previous = rows[first - 3:first]
+        if any(row["alignment"]["uncertain"] for row in previous):
+            continue
+        start = previous[-1]["end"]
+        gap = rows[first]["start"] - start
+        if gap < 4:
+            continue
+        energy = _window_rms(audio, start, start + gap)
+        if not energy.size or np.mean(energy >= active_thr) < .55:
+            continue
+        # NOTE: A repeated vocal figure can pull the final lines one chorus late, past the last usable anchor.
+        steps = [b["start"] - a["start"] for a, b in zip(previous, previous[1:])]
+        width = [sum(c.isalnum() for c in cue_text(row)) for row in rows[first - 3:]]
+        if min(width) == 0 or max(width) > 2 * min(width) or max(steps) > 1.3 * min(steps):
+            continue
+        end = min(project["duration"], start + (count - first + 1) * median(steps))
+        if not 1 < end - start <= 30:
+            continue
+        clip = audio[round(start * 16000):round(end * 16000)]
+        query = "\n".join(cue_text(c) for c in rows[first:])
+        language = project["language"]
+        options = {**ALIGN_OPTIONS, "language": language}
+        if language in ("zh", "ja") and hasattr(model, "num_languages"):
+            options["tokenizer"] = _character_tokenizer(model, language)
+        try:
+            aligned = model.align(clip, query, **options)
+            if aligned is None:
+                return None
+            candidate = segments[:first] + _shift_segments(aligned.to_dict()["segments"], start)
+            checked = apply_alignment(project, candidate, audio=audio, active_thr=active_thr)
+        except ValueError:
+            return None
+        remaining = {i for i, c in enumerate(checked["cues"]) if c["alignment"].get("estimated")}
+        if (remaining < missing and len(missing - remaining) >= 2
+                and checked["cues"][first]["start"] - start < min(2., gap / 2)
+                and all(rows[i]["alignment"]["uncertain"] or not checked["cues"][i]["alignment"]["uncertain"]
+                        for i in range(first, count))):
+            return candidate, checked, remaining
+        return None
+
+
+def repair_missing_segments(model, source, project, segments, audio=None, active_thr=None):
     if not segments or not hasattr(model, "align"):
         return segments, 0
     import whisper
     result = copy.deepcopy(segments)
-    draft = apply_alignment(project, result)
+    draft = apply_alignment(project, result, audio=audio, active_thr=active_thr)
     trusted = (project.get("reference") or {}).get("reviewed") is True
-    audio, active_thr = None, None
-    if any(cue["alignment"]["uncertain"] for cue in draft["cues"]):
+    if audio is None and any(cue["alignment"]["uncertain"] for cue in draft["cues"]):
         audio = whisper.load_audio(str(source))
         active_thr = _audio_activity_threshold(audio)
         if active_thr is not None:
             draft = apply_alignment(project, result, audio=audio, active_thr=active_thr)
-    missing = [bool(cue["alignment"].get("estimated")) for cue in draft["cues"]]
+    missing = {i for i, cue in enumerate(draft["cues"]) if cue["alignment"].get("estimated")}
+    initial_count = len(missing)
+    retried = _retry_displaced_tail(model, project, result, draft, missing, audio, active_thr)
+    if retried is not None:
+        result, draft, missing = retried
     index, attempted, seconds = 0, 0, 0
-    while index < len(result):
-        if not missing[index]:
+    while index < len(result) and missing:
+        if index not in missing:
             index += 1
             continue
         left = index
-        while index < len(result) and missing[index]:
+        while index in missing:
             index += 1
         right = index
         # NOTE: Interpolated times can miss the sung phrase; only acoustic anchors bound the retry.
         start = draft["cues"][left - 1]["end"] if left else 0
         end = draft["cues"][right]["start"] if right < len(result) else project["duration"]
         windows = [(left, right, start, end)]
+        gap_limit = LONG_GAP_SECONDS_PER_LINE * (right - left)
+        long_gap = right < len(result) and end - start > gap_limit
+        if long_gap:
+            # NOTE: The next onset can clip the missing phrase after an interlude.
+            context_end = draft["cues"][right]["end"]
+            windows.insert(0, (left, right + 1, max(start, context_end - gap_limit), context_end))
         if trusted:
             context_left, context_right = max(0, left - 1), min(len(result), right + 2)
             context_start = draft["cues"][context_left - 1]["end"] if context_left else 0
@@ -749,8 +908,7 @@ def repair_missing_segments(model, source, project, segments):
                 windows.append((left, context_right, max(start, context_end - tail_span), context_end))
             windows.append((context_left, context_right, context_start, context_end))
         for first, last, start, end in windows:
-            if all(not cue["alignment"].get("estimated")
-                   for cue in apply_alignment(project, result, audio=audio, active_thr=active_thr)["cues"][left:right]):
+            if missing.isdisjoint(range(left, right)):
                 break
             texts = [cue_text(cue) for cue in project["cues"][first:last]]
             units = [[char for char in text if not char.isspace()] for text in texts]
@@ -784,51 +942,138 @@ def repair_missing_segments(model, source, project, segments):
                     candidates = grouped
                 if len(candidates) != last - first:
                     continue
-                candidate = copy.deepcopy(result)
-                for offset, segment in enumerate(candidates, first):
-                    for item in [segment, *segment.get("words", [])]:
-                        item.update(start=round(float(item["start"]) + start, 3),
-                                    end=round(float(item["end"]) + start, 3))
-                    candidate[offset] = segment
+                candidate = result.copy()
+                candidate[first:last] = _shift_segments(candidates, start)
+                # NOTE: Context helps locate the missing phrase but should move only an anchor clipping it.
+                if first < left and candidate[left]["start"] >= result[left - 1]["end"]:
+                    candidate[first:left] = result[first:left]
+                if last > right:
+                    stop = right + int(candidate[right - 1]["end"] > result[right]["start"])
+                    candidate[stop:last] = result[stop:last]
                 try:
                     checked = apply_alignment(project, candidate, audio=audio, active_thr=active_thr)
                 except ValueError:
                     continue
-                current = apply_alignment(project, result, audio=audio, active_thr=active_thr)
-                before = [bool(cue["alignment"].get("estimated")) for cue in current["cues"][first:last]]
-                after = [bool(cue["alignment"].get("estimated")) for cue in checked["cues"][first:last]]
-                if trusted and (sum(after) >= sum(before) or any(b and not a for a, b in zip(before, after))):
+                before, after = draft["cues"], checked["cues"]
+                if any(
+                    candidate[i] is not result[i] and (
+                        ((long_gap or not before[i]["alignment"]["uncertain"]) and after[i]["alignment"]["uncertain"])
+                        or after[i]["alignment"]["probability"] < before[i]["alignment"]["probability"]
+                        or (before[i].get("words") and not after[i].get("words"))
+                        or (long_gap and after[i]["end"] > before[i]["end"])
+                    )
+                    for i in range(first, last) if i not in missing
+                ):
                     continue
-                for offset in range(first, last):
-                    if trusted or (current["cues"][offset]["alignment"].get("estimated")
-                                   and not checked["cues"][offset]["alignment"].get("estimated")):
-                        result[offset] = candidate[offset]
-                if all(not cue["alignment"].get("estimated")
-                       for cue in apply_alignment(project, result, audio=audio, active_thr=active_thr)["cues"][left:right]):
+                new_missing = {i for i, cue in enumerate(after) if cue["alignment"].get("estimated")}
+                if not new_missing < missing:
+                    continue
+                result, draft, missing = candidate, checked, new_missing
+                if missing.isdisjoint(range(left, right)):
                     break
-    recovered = sum(missing) - sum(bool(cue["alignment"].get("estimated"))
-                                   for cue in apply_alignment(project, result, audio=audio, active_thr=active_thr)["cues"])
-    return result, recovered
+    return result, initial_count - len(missing)
 
 
-def _align_harmony_runs(model, source, project, primary_cues, harmony_flags):
+# region Independent vocal lanes
+def _refine_lead_entries(segments, flags, vocals, backing, language):
+    if vocals is None or len(segments) != flags.count(False):
+        return 0
+    size = min(len(vocals), len(backing))
+    vocals, backing = vocals[:size], backing[:size]
+    duration = size / 16000
+    mix_rms = _window_rms(vocals, 0., duration)
+    backing_rms = _window_rms(backing, 0., duration)
+    active = backing_rms >= .015
+    if not np.any(active):
+        return 0
+    # NOTE: The separator normalizes its outputs independently. Backing-dominant frames give the relative gain.
+    gain = np.clip(np.percentile(mix_rms[active] / backing_rms[active], 10), .5, 2.)
+    lead = vocals - float(gain) * backing
+    threshold = _audio_activity_threshold(lead)
+    if threshold is None:
+        return 0
+    refined = 0
+    primary = iter(segments)
+    for i, harmony in enumerate(flags):
+        if harmony:
+            continue
+        segment = next(primary)
+        if not i or not flags[i - 1] or not segment.get("words"):
+            continue
+        start, end = float(segment["start"]), float(segment["end"])
+        if not .6 <= end - start <= 30:
+            continue
+        onset, _ = _trim_silent_edges(lead, start, end, threshold, min_trim=.35, preroll=0)
+        if not .35 <= onset - start <= 2.5 or not _credible_duration(language, segment["text"], end - onset):
+            continue
+        # NOTE: Only trim a prefix cancelled by the backing stem, not a quiet main vocal.
+        mix = _window_rms(vocals, start, onset)
+        residual = _window_rms(lead, start, onset)
+        if not len(mix) or np.mean((mix >= threshold) & (residual < .2 * mix)) < .8:
+            continue
+        candidate = copy.deepcopy(segment)
+        candidate["start"] = onset
+        for word in candidate["words"]:
+            word.update(start=max(onset, word["start"]), end=max(onset, word["end"]))
+        repaired, _ = repair_instant_words([{"end": onset}, candidate], end)
+        words = repaired[1]["words"]
+        if not timing_quality(words)["uncertain"] and aligned_words(
+            {"start": onset, "end": end, "tokens": [{"text": segment["text"]}]}, words
+        ):
+            segment.update(start=onset, words=words)
+            refined += 1
+    return refined
+
+
+def _align_backing_run(model, audio, threshold, cues, indices, language, start, end, weight):
+    span = _detect_gap_vocal_span(audio, start, end, threshold, weight)
+    if span is None:
+        return {}
+    a, b = span
+    # NOTE: A preceding held note can bleed into the backing stem across the entire search boundary.
+    if (len(indices) == 1 and a == start and b < end - .2
+            and np.any(_window_rms(audio, a - .2, a) >= threshold)):
+        a = max(a, round(b - max(1.9, weight), 3))
+    group = [cues[i] for i in indices]
+    cuts = _voiced_cuts(audio, threshold, group, a, b)
+    staged = {}
+    for i, left, right in zip(indices, cuts, cuts[1:]):
+        if not .25 <= right - left <= 30:
+            return {}
+        try:
+            match = _align_line_words(model, audio, threshold, cues[i], language, left, right, anchored=False)
+        except RuntimeError:
+            return {}
+        if not match:
+            return {}
+        words, quality = match
+        onset, offset = words[0]["start"], words[-1]["end"]
+        if not _credible_duration(language, strip_harmony_markup(cue_text(cues[i])), offset - onset):
+            return {}
+        if right - offset <= .8 and right < end - .2:
+            words[-1]["end"] = offset = right
+        cue = _prepare_harmony_cue(cues[i], onset, offset, quality["probability"], uncertain=False)
+        cue.update(words=words, word_timing_source="aligned")
+        staged[i] = cue
+    return staged
+
+
+def _align_harmony_runs(model, source, project, primary_cues, harmony_flags, backing=None, audio=None, active_thr=None):
     """Align harmony runs on their independent lane with acoustic vocal-tail disappearance."""
     all_cues = project["cues"]
     overrides = {}
     if not hasattr(model, "align"):
         return overrides
     trusted = (project.get("reference") or {}).get("reviewed") is True
-    audio = None
-    active_thr = None
-    audio_checked = False
+    backing_thr = _audio_activity_threshold(backing)
+    attempted = 0
 
     def ensure_audio():
-        nonlocal audio, active_thr, audio_checked
-        if not audio_checked:
+        nonlocal audio, active_thr
+        if audio is None:
             import whisper
             audio = whisper.load_audio(str(source))
             active_thr = _audio_activity_threshold(audio)
-            audio_checked = True
         return audio, active_thr
 
     p_cursor = 0
@@ -864,6 +1109,20 @@ def _align_harmony_runs(model, source, project, primary_cues, harmony_flags):
             else project["language"]
         )
 
+        if (backing_thr is not None and attempted + len(run_indices) <= CHARACTER_REFINE_LIMIT
+                and all(len(text) <= 160 for text in texts)):
+            attempted += len(run_indices)
+            lower = max(last_harmony_end, left_cue["start"] if left_cue else 0.,
+                        min(gap_start, round(gap_end - .6 * weight_sum, 3)))
+            upper = min(float(project["duration"]), right_cue["end"] if right_cue else gap_end,
+                        gap_end + min(3., max(1.5, weight_sum)))
+            staged = _align_backing_run(model, backing, backing_thr, all_cues, run_indices, lang,
+                                        lower, upper, weight_sum)
+            if staged:
+                overrides.update(staged)
+                last_harmony_end = staged[run_indices[-1]]["end"]
+                continue
+
         # Pass 1: try free inter-cue gap via Whisper alignment, then trim trailing silence.
         if 1.0 <= gap_end - free_start <= 45:
             wav, thr = ensure_audio()
@@ -886,7 +1145,9 @@ def _align_harmony_runs(model, source, project, primary_cues, harmony_flags):
                             e = _trim_vocal_tail(wav, s, e, thr)
                         chars = max(1, sum(c.isalnum() for c in txt))
                         if prob >= 0.38 and 0.25 <= e - s <= max(4.8, 0.55 * chars) and s >= cursor and e <= gap_end:
-                            staged[line_idx] = _prepare_harmony_cue(all_cues[line_idx], s, e, prob, uncertain=bool(prob < 0.62))
+                            staged[line_idx] = _prepare_harmony_cue(
+                                all_cues[line_idx], s, e, prob, uncertain=bool(prob < 0.62), segment=seg, offset=free_start
+                            )
                             cursor = e
                         else:
                             staged.clear()
@@ -969,7 +1230,9 @@ def _align_harmony_runs(model, source, project, primary_cues, harmony_flags):
                             and ((trusted and prob >= 0.02) or has_vocal)
                         )
                         if (prob >= min_harm_prob or released_lead) and 0.25 <= e - s <= max(4.8, 0.55 * chars) and s >= cursor and e <= r_start:
-                            staged[line_idx] = _prepare_harmony_cue(all_cues[line_idx], s, e, prob, uncertain=bool(prob < 0.55))
+                            staged[line_idx] = _prepare_harmony_cue(
+                                all_cues[line_idx], s, e, prob, uncertain=bool(prob < 0.55), segment=seg
+                            )
                             cursor = e
                         else:
                             staged.clear()
@@ -977,15 +1240,6 @@ def _align_harmony_runs(model, source, project, primary_cues, harmony_flags):
                     if len(staged) == len(run_indices):
                         overrides.update(staged)
                         last_harmony_end = cursor
-                        right_cue.pop("words", None)
-                        right_cue.pop("timing_blocks", None)
-                        right_cue.pop("word_timing_source", None)
-                        right_cue.update(start=r_start, end=r_end, alignment=r_qual)
-                        if not r_qual["uncertain"] or trusted:
-                            r_words = aligned_words(right_cue, r_seg.get("words", []))
-                            if r_words:
-                                right_cue["words"] = r_words
-                                right_cue["word_timing_source"] = "aligned"
 
         # Pass 3: detect vocal energy endpoint in free interlude gaps (e.g. non-Whisper chants like Swahili).
         if not any(i in overrides for i in run_indices) and 1.0 <= gap_end - free_start <= 45:
@@ -1036,7 +1290,9 @@ def _align_harmony_runs(model, source, project, primary_cues, harmony_flags):
                                 e = _trim_vocal_tail(wav, s, round(min(max_end, float(seg["end"]) + min_start), 3), thr)
                                 chars = max(1, sum(c.isalnum() for c in txt))
                                 if prob >= 0.42 and 0.3 <= e - s <= max(4.5, 0.55 * chars) and s >= cursor and e <= max_end:
-                                    staged[line_idx] = _prepare_harmony_cue(all_cues[line_idx], s, e, prob, uncertain=bool(prob < 0.62))
+                                    staged[line_idx] = _prepare_harmony_cue(
+                                        all_cues[line_idx], s, e, prob, uncertain=bool(prob < 0.62), segment=seg, offset=min_start
+                                    )
                                     cursor = e
                                 else:
                                     staged.clear()
@@ -1059,6 +1315,7 @@ def _align_harmony_runs(model, source, project, primary_cues, harmony_flags):
                                     cursor = e
                             last_harmony_end = cursor
     return overrides
+# endregion
 
 
 def _window_rms(audio, start, end, hop=0.04):
@@ -1192,7 +1449,242 @@ def _detect_tail_cutoff(audio, left_end, min_start, max_end, active_thr, hop=0.0
     return _trim_vocal_tail(audio, min_start, min(max_end, left_end), active_thr, hop=hop)
 
 
-def _prepare_harmony_cue(template, start, end, prob, *, uncertain):
+# region Local lyric timing
+def _restore_markup(words, visible, text):
+    if words and visible != text:
+        offset = visible.rindex(text)
+        words[0]["text"] = visible[:offset] + words[0]["text"]
+        words[-1]["text"] += visible[offset + len(text):]
+
+
+def _align_line_words(model, audio, active_thr, cue, language, start, end, *, anchored):
+    visible = cue_text(cue)
+    text = strip_harmony_markup(visible) if is_harmony_cue(cue) else visible
+    units = "".join(text.split())
+    if active_thr is None or not any(c.isalnum() for c in units):
+        return None
+    clip = audio[round(start * 16000):round(end * 16000)]
+    if len(clip) < 320 or not np.any(_window_rms(audio, start, end) >= active_thr):
+        return None
+    chinese = language == "zh" and any("\u3400" <= c <= "\u9fff" for c in units)
+    japanese = _japanese_line(text, language)
+    if japanese:
+        language = "ja"
+        queries = [(_japanese_tokens(model, units), False)]
+    elif chinese:
+        queries = [("\n".join(units), True), (" ".join(units), False)]
+    else:
+        queries = [(text, False)]
+    minimum = TRUSTED_LYRIC_PROBABILITY if anchored else .35
+    for query, split in queries:
+        try:
+            words = _line_words(model, clip, query, language, start, split)
+        except ValueError:
+            continue
+        if not words or ((chinese or japanese) and not character_timing_ready(text, words)):
+            continue
+        local = [{"end": start}, {"start": start, "end": end, "words": words}]
+        repaired, _ = repair_instant_words(local, end, minimum)
+        words = repaired[1]["words"]
+        quality = timing_quality(words, minimum)
+        if quality["uncertain"] or not 0 <= quality["probability"] <= 1:
+            continue
+        timed = aligned_words({"tokens": [{"text": text}], "start": start, "end": end}, words)
+        if not timed:
+            continue
+        voiced = [w for w in timed if any(c.isalnum() for c in w["text"])]
+        audible = [np.any(_window_rms(audio, w["start"], w["end"]) >= active_thr) for w in voiced]
+        if japanese:
+            # NOTE: A short sokuon can be a silent closure between two voiced syllables.
+            for i in range(1, len(voiced) - 1):
+                w = voiced[i]
+                if (w["text"].strip() in ("っ", "ッ") and audible[i - 1] and audible[i + 1]
+                        and voiced[i + 1]["start"] - voiced[i - 1]["end"] <= .25):
+                    audible[i] = True
+        if sum(audible) < len(voiced) / 2 or (quality["probability"] < .35 and not all(audible)):
+            continue
+        _restore_markup(timed, visible, text)
+        return timed, quality
+    return None
+
+
+def _voiced_cuts(audio, active_thr, group, start, end):
+    if len(group) == 1:
+        return [start, end]
+    hop = .04
+    active = np.flatnonzero(_window_rms(audio, start, end, hop) >= active_thr)
+    if len(active) < 2 * len(group):
+        return []
+    weights = [max(1, sum(c.isalnum() for c in cue_text(item))) for item in group]
+    # NOTE: Split by voiced frames so instrumental gaps do not consume a lyric's share.
+    cuts = [start]
+    for fraction in np.cumsum(weights)[:-1] / sum(weights):
+        pos = min(len(active) - 1, max(1, round(len(active) * fraction)))
+        midpoint = (int(active[pos - 1]) + 1 + int(active[pos])) / 2
+        cut = round(start + midpoint * hop, 3)
+        if cut <= cuts[-1] or cut >= end:
+            return []
+        cuts.append(cut)
+    return [*cuts, end]
+
+
+def _internal_gap(words):
+    return max((b["start"] - a["end"] for a, b in zip(words, words[1:])), default=0.)
+
+
+def _repeated_run(words):
+    if len(words) < 6 or _internal_gap(words) <= 1:
+        return False
+    counts = Counter(w["text"].strip() for w in words)
+    return max(counts.values()) > len(words) / 2
+
+
+def _recheck_compressed(model, cues, language, audio, active_thr):
+    if language not in ("zh", "en") or not hasattr(model, "align"):
+        return 0
+    targets = set()
+    for i, cue in enumerate(cues):
+        flags = cue.get("alignment") or {}
+        words = cue.get("words") or []
+        if (flags.get("source") != "hypersync" or flags.get("uncertain")
+                or _japanese_line(cue_text(cue), language) or len(words) < 2):
+            continue
+        clipped = sum(w["end"] - w["start"] <= .04 for w in words)
+        if clipped >= 2 or _internal_gap(words) > .45:
+            targets.add(i)
+    repaired = 0
+    covered = -1
+    seconds = 0
+    for index in sorted(targets):
+        if index <= covered:
+            continue
+        first, stop = max(0, index - 4), min(len(cues), index + 5)
+        start = max(0., cues[first]["start"] - .45)
+        end = min(len(audio) / 16000, cues[stop - 1]["end"] + .45)
+        if not 1 <= end - start <= 27 or seconds + end - start > 120:
+            continue
+        covered = stop - 1
+        seconds += end - start
+        text = "\n".join(cue_text(c) for c in cues[first:stop])
+        options = {**ALIGN_OPTIONS, "language": language}
+        if language == "zh" and hasattr(model, "num_languages"):
+            options["tokenizer"] = _character_tokenizer(model, language)
+        try:
+            aligned = model.align(audio[round(start * 16000):round(end * 16000)], text, **options)
+            if aligned is None:
+                continue
+            segments = _shift_segments(aligned.to_dict()["segments"], start)
+        except (ValueError, RuntimeError):
+            continue
+        if len(segments) != stop - first:
+            continue
+        for i in range(index, stop):
+            if i not in targets:
+                continue
+            cue = cues[i]
+            raw = segments[i - first].get("words", [])
+            quality = timing_quality(raw, .8 if language == "zh" else .5)
+            if quality["uncertain"] or not quality["probability"] <= 1:
+                continue
+            left = cues[i - 1]["end"] if i else 0.
+            right = cues[i + 1]["start"] if i + 1 < len(cues) else end
+            words = aligned_words({**cue, "start": max(left, start), "end": min(right, end)}, raw)
+            if not words or len(words) != len(cue["words"]) or _internal_gap(words) > .45:
+                continue
+            if (any(w["end"] - w["start"] <= .04 for w in words)
+                    or not _credible_duration(language, cue_text(cue), words[-1]["end"] - words[0]["start"])):
+                continue
+            anchors = sum(abs(a["start"] - b["start"]) <= .2 for a, b in zip(words, cue["words"]))
+            if anchors * 2 < len(words) or not all(
+                    np.any(_window_rms(audio, w["start"], w["end"]) >= active_thr) for w in words):
+                continue
+            cue.update(start=words[0]["start"], end=words[-1]["end"], words=words, alignment=quality)
+            repaired += 1
+    return repaired
+
+
+def _supplement_timing(model, source, cues, language, duration, audio=None, active_thr=None):
+    if not hasattr(model, "align"):
+        return 0
+    recovered = attempted = seconds = 0
+    index = 0
+    while index < len(cues) and attempted < CHARACTER_REFINE_LIMIT:
+        first = index
+        cue = cues[first]
+        flags = cue.get("alignment") or {}
+        index += 1
+        if not (flags.get("uncertain") or flags.get("estimated") or flags.get("word_detail") == "unavailable"):
+            continue
+        if flags.get("source") == "hypersync" and _repeated_run(cue.get("words", [])):
+            continue
+        if audio is None:
+            import whisper
+            audio = whisper.load_audio(str(source))
+            active_thr = _audio_activity_threshold(audio)
+        if active_thr is None:
+            break
+        estimated = flags.get("estimated")
+        if estimated:
+            while index < len(cues) and cues[index]["alignment"].get("estimated"):
+                index += 1
+        left = cues[first - 1] if first else None
+        right = cues[index] if index < len(cues) else None
+        lower = left["end"] if left else 0.
+        upper = right["start"] if right else duration
+        anchored = all(c and not (c.get("alignment") or {}).get("uncertain") for c in (left, right))
+        if estimated:
+            start, end = lower, upper
+        elif flags.get("uncertain"):
+            start, end = max(lower, cue["start"] - .75), min(upper, cue["end"] + .75)
+        else:
+            start, end = cue["start"], cue["end"]
+            if _japanese_line(cue_text(cue), language):
+                anchored = anchored or flags.get("probability", 0) >= .35
+                end = min(upper, end + .4)
+        group = cues[first:index]
+        cuts = _voiced_cuts(audio, active_thr, group, start, end)
+        for item, a, b in zip(group, cuts, cuts[1:]):
+            a, b = _trim_silent_edges(audio, a, b, active_thr, min_trim=.3, preroll=.12, postroll=.12)
+            if not .18 <= b - a <= 30 or len(cue_text(item)) > 160:
+                continue
+            if attempted >= CHARACTER_REFINE_LIMIT or seconds + b - a > CHARACTER_REFINE_SECONDS:
+                break
+            seconds += b - a
+            attempted += 1
+            match = _align_line_words(model, audio, active_thr, item, language, a, b, anchored=anchored)
+            if not match:
+                continue
+            words, quality = match
+            if (flags.get("source") == "hypersync" and not flags.get("uncertain")
+                    and _internal_gap(item.get("words", [])) < .45):
+                merged = _fill_synced_words(item, {**item, "words": words, "alignment": quality})
+                if merged is not item:
+                    item.update(merged)
+                    recovered += 1
+                continue
+            if (item.get("words") and flags.get("word_detail") != "unavailable"
+                    and quality["probability"] < flags.get("probability", 0)):
+                continue
+            if flags.get("uncertain"):
+                onset, offset = words[0]["start"], words[-1]["end"]
+                if not _credible_duration(language, cue_text(item), offset - onset):
+                    continue
+                item.update(start=onset, end=offset)
+            elif words[-1]["end"] > item["end"]:
+                if not np.any(_window_rms(audio, item["end"], words[-1]["end"]) >= active_thr):
+                    continue
+                item["end"] = words[-1]["end"]
+            item.update(words=words, word_timing_source="aligned", alignment=quality)
+            recovered += 1
+        if estimated and any(not item["alignment"].get("estimated") for item in group):
+            for item, a, b in zip(group, cuts, cuts[1:]):
+                if item["alignment"].get("estimated"):
+                    _set_estimated_span(item, a, b, right, audio, active_thr)
+    return recovered
+# endregion
+
+
+def _prepare_harmony_cue(template, start, end, prob, *, uncertain, segment=None, offset=0.):
     """Build an aligned harmony cue while keeping automatic lead-singer gender unassigned."""
     cue_copy = copy.deepcopy(template)
     for field in ("words", "timing_blocks", "word_timing_source"):
@@ -1206,78 +1698,124 @@ def _prepare_harmony_cue(template, start, end, prob, *, uncertain):
         reviewed=False,
         alignment={"uncertain": bool(uncertain), "probability": round(float(prob), 3)},
     )
+    if segment and not uncertain:
+        raw = _shift_segments([segment], offset)[0].get("words", [])
+        visible = cue_text(template)
+        text = strip_harmony_markup(visible)
+        if character_timing_ready(text, raw) and not timing_quality(raw)["uncertain"]:
+            words = aligned_words({**cue_copy, "tokens": [{"text": text}]}, raw)
+            if words:
+                _restore_markup(words, visible, text)
+                cue_copy.update(words=words, word_timing_source="aligned")
     return cue_copy
 
 
-def align_project_cues(model, source, project):
-    """Align regular lyrics first, then place harmony lyrics into non-overlapping gaps."""
+def align_project_cues(model, source, project, *, harmony_source=None, device=None):
+    """Align regular and backing vocals on independent timelines."""
     trusted = (project.get("reference") or {}).get("reviewed") is True
     minimum_probability = TRUSTED_LYRIC_PROBABILITY if trusted else .35
     harmony_flags = [is_harmony_cue(cue) for cue in project["cues"]]
     audio, active_thr = None, None
-    if hasattr(model, "align") and Path(str(source)).is_file():
+    if (model is None or hasattr(model, "align")) and Path(str(source)).is_file():
         import whisper
         audio = whisper.load_audio(str(source))
         active_thr = _audio_activity_threshold(audio)
 
-    if any(harmony_flags) and not all(harmony_flags):
-        primary_project = copy.deepcopy(project)
-        primary_project["cues"] = [copy.deepcopy(c) for c, is_h in zip(project["cues"], harmony_flags) if not is_h]
-        segments, step = align_with_retry(model, source, primary_project)
-        segments, recovered = repair_missing_segments(model, source, primary_project, segments)
-        segments, lead_repairs = repair_leading_outliers(model, source, segments, project["language"])
-        segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
-        segments, _ = repair_instant_words(segments, primary_project["duration"], minimum_probability=minimum_probability)
-        segments, refined = refine_character_segments(model, source, segments, project["language"], minimum_probability)
-        aligned_primary = apply_alignment(primary_project, segments, audio=audio, active_thr=active_thr)
-        overrides = _align_harmony_runs(model, source, project, aligned_primary["cues"], harmony_flags)
-        result = copy.deepcopy(project)
+    mixed = any(harmony_flags) and not all(harmony_flags)
+    primary = project
+    if mixed:
+        primary = {**project, "cues": [c for c, harmony in zip(project["cues"], harmony_flags) if not harmony]}
+    elif harmony_flags and all(harmony_flags):
+        primary = copy.deepcopy(project)
+        for cue in primary["cues"]:
+            text = strip_harmony_markup(cue_text(cue))
+            if text:
+                cue["tokens"] = [{"text": text, "ruby": ""}]
+    backing = None
+    if mixed and harmony_source is not None and hasattr(model, "align"):
+        import whisper
+        try:
+            backing = whisper.load_audio(str(harmony_source))
+            if audio is not None and abs(len(backing) - len(audio)) > 4000:
+                backing = None
+        except (OSError, RuntimeError):
+            backing = None
+    result = None
+    if audio is not None and active_thr and not all(harmony_flags) and singing_region(primary):
+        from .singing import align_singing, dense_lyrics
+
+        result = align_singing(primary, source, getattr(model, "device", device))
+    if result is None:
+        if model is None:
+            raise ValueError("HyperSync 无法可靠对齐本段，请准备 Whisper 后重试。")
+        segments, step = align_with_retry(model, source, primary, audio, active_thr)
+        segments, recovered = repair_missing_segments(model, source, primary, segments, audio, active_thr)
+        lead_repairs = repairs = 0
+        if recovered or audio is None:
+            segments, lead_repairs = repair_leading_outliers(model, source, segments, project["language"], audio, active_thr)
+            segments, repairs = repair_trailing_outliers(model, source, segments, project["language"], audio, active_thr)
+        segments, _ = repair_instant_words(segments, primary["duration"], minimum_probability=minimum_probability)
+        segments, refined = refine_character_segments(model, source, segments, project["language"], minimum_probability,
+                                                      audio=audio)
+        entries = 0
+        if backing is not None:
+            entries = _refine_lead_entries(segments, harmony_flags, audio, backing, project["language"])
+        result = apply_alignment(primary, segments, audio=audio, active_thr=active_thr)
+        engine = "stable-ts"
+    else:
+        step = lead_repairs = repairs = recovered = refined = entries = 0
+        engine = "hypersync"
+        for cue in result["cues"]:
+            a, b = cue["start"], cue["end"]
+            if (not _credible_duration(primary["language"], cue_text(cue), b - a)
+                    or _repeated_run(cue["words"])
+                    or float(np.max(_window_rms(audio, a, b), initial=0.)) < active_thr * .5):
+                cue["alignment"]["uncertain"] = True
+            if not has_detailed_timing(cue):
+                cue["alignment"]["word_detail"] = "unavailable"
+    supplemented = _supplement_timing(model, source, result["cues"], project["language"], project["duration"],
+                                      audio, active_thr)
+    if engine == "hypersync" and dense_lyrics(primary):
+        supplemented += _recheck_compressed(model, result["cues"], project["language"], audio, active_thr)
+    if mixed:
+        overrides = _align_harmony_runs(model, source, project, result["cues"], harmony_flags, backing, audio, active_thr)
         result["cues"] = place_harmony_cues_in_gaps(
-            aligned_primary["cues"],
-            project["cues"],
-            harmony_flags,
-            project["duration"],
-            project["language"],
+            result["cues"], project["cues"], harmony_flags, project["duration"], project["language"],
             aligned_overrides=overrides,
         )
-        validate(result)
-        return result, {
-            "token_step": step,
-            "minimum_probability": minimum_probability,
-            "lead_repairs": lead_repairs,
-            "tail_repairs": repairs,
-            "missing_repairs": recovered,
-            "character_refined": refined,
-            "harmony_isolated": sum(harmony_flags),
-        }
-
-    segments, step = align_with_retry(model, source, project)
-    segments, recovered = repair_missing_segments(model, source, project, segments)
-    segments, lead_repairs = repair_leading_outliers(model, source, segments, project["language"])
-    segments, repairs = repair_trailing_outliers(model, source, segments, project["language"])
-    segments, _ = repair_instant_words(segments, project["duration"], minimum_probability=minimum_probability)
-    segments, refined = refine_character_segments(model, source, segments, project["language"], minimum_probability)
-    result = apply_alignment(project, segments, audio=audio, active_thr=active_thr)
-    if all(harmony_flags):
-        for cue in result["cues"]:
+    elif all(harmony_flags):
+        for cue, original in zip(result["cues"], project["cues"]):
+            _restore_markup(cue.get("words"), cue_text(original), cue_text(cue))
+            cue["tokens"] = copy.deepcopy(original["tokens"])
             if (cue.get("alignment") or {}).get("estimated"):
                 chars = max(1, sum(c.isalnum() for c in strip_harmony_markup(cue_text(cue))))
                 max_len = max(0.6, min(2.2, 0.18 * chars))
                 cue["end"] = round(max(cue["start"] + 0.02, min(cue["end"], cue["start"] + max_len)), 3)
-        validate(result)
+    if model is None:
+        refine_readings(None, result["cues"], project["language"], None)
+    elif mixed:
+        refine_readings(model, [c for c in result["cues"] if not is_harmony_cue(c)], project["language"], audio)
+        refine_readings(model, [c for c in result["cues"] if is_harmony_cue(c)], project["language"], backing)
+    else:
+        refine_readings(model, result["cues"], project["language"], audio)
+    validate(result)
     return result, {
+        "method": engine,
         "token_step": step,
         "minimum_probability": minimum_probability,
         "lead_repairs": lead_repairs,
         "tail_repairs": repairs,
         "missing_repairs": recovered,
         "character_refined": refined,
-        "harmony_isolated": sum(harmony_flags) if all(harmony_flags) else 0,
+        "second_pass_repaired": supplemented,
+        "harmony_isolated": sum(harmony_flags),
+        "lead_entries_refined": entries,
+        "harmony_words_aligned": sum(bool(c.get("words")) for c in result["cues"] if is_harmony_cue(c)),
     }
 
 
-def align_audio(source, project_path, target):
-    """Run Whisper attention alignment in the isolated inference process."""
+def align_audio(source, project_path, target, *, words_only=False, harmony_source=None):
+    """Align provided lyrics in the isolated inference process."""
     import stable_whisper
     from ..media.separate import select_device
     project = load_project(project_path)
@@ -1286,25 +1824,41 @@ def align_audio(source, project_path, target):
     model_name = project.get("transcription_model") or (generator.get("model", "turbo") if isinstance(generator, dict) else "turbo")
     if model_name not in ("small", "turbo", "large-v3"):
         raise ValueError("不支持的歌词对齐模型")
-    weight_path, digest = prepare_model(model_name)
-    model = stable_whisper.load_model(str(weight_path), device=device)
+    standalone = (not words_only and singing_region(project) and hypersync_directory() is not None
+                  and not whisper_model_cached(project))
+    model = None
+    if not standalone:
+        weight_path, digest = prepare_model(model_name)
+        model = _load_timing_model(model_name, weight_path, device)
+    if words_only:
+        import whisper
+        cue, = project["cues"]
+        audio = whisper.load_audio(str(source))
+        active_thr = _audio_activity_threshold(audio)
+        start, end = _trim_silent_edges(audio, cue["start"], cue["end"], active_thr, min_trim=.3, preroll=.12, postroll=.12)
+        match = _align_line_words(model, audio, active_thr, cue, project["language"], start, end, anchored=True)
+        if match is None:
+            raise ValueError("本句逐字时间不可靠")
+        cue["words"], cue["alignment"] = match
+        cue["word_timing_source"] = "aligned"
+        refine_readings(model, [cue], project["language"], audio)
+        save_project(target, project)
+        return
     started = time.perf_counter()
-    result, stats = align_project_cues(model, source, project)
-    result["alignment"] = {"method": "stable-ts", "version": stable_whisper.__version__, "model": model_name,
-                           "model_sha256": digest, "device": device.type, "fallback_reason": fallback,
-                           "token_step": stats["token_step"], "q_levels": 100, "k_size": 3,
+    result, stats = align_project_cues(model, source, project, harmony_source=harmony_source, device=device)
+    settings = {}
+    if model is not None:
+        settings = {"version": stable_whisper.__version__, "model": model_name,
+                    "model_sha256": digest, "q_levels": 100, "k_size": 3}
+    if stats["method"] == "hypersync":
+        settings = {"model": "HyperSync-420M v4", **({"whisper": settings} if settings else {})}
+    result["alignment"] = {**settings, "device": device.type, "fallback_reason": fallback, **stats,
                            "trusted_master": (project.get("reference") or {}).get("reviewed") is True,
-                           "minimum_probability": stats["minimum_probability"],
-                           "lead_repairs": stats["lead_repairs"],
-                           "tail_repairs": stats["tail_repairs"],
-                           "missing_repairs": stats["missing_repairs"],
-                           "character_refined": stats["character_refined"],
-                           "harmony_isolated": stats["harmony_isolated"],
                            "seconds": round(time.perf_counter() - started, 3)}
     save_project(target, result)
 
 
-def _align_region(project, folder, runner, progress, *, source, separated):
+def _align_region(project, folder, runner, progress, *, source, separated, words_only=False, harmony_source=None):
     """Separate original vocals when needed and return an interruptible alignment draft."""
     validate(project)
     if not project["cues"]:
@@ -1320,10 +1874,15 @@ def _align_region(project, folder, runner, progress, *, source, separated):
             runner.run(separator_command(source, work, "all"), env=media_environment())
             source = work / "vocals.wav"
         runner.check()
-        progress("正在本地对齐歌词与人声；完成后请试听核对…")
+        progress("正在已确认的句内逐字打点…" if words_only else "正在对齐歌词，并按前后句补打待核对的歌词…")
         request, target = work / "request.json", work / "aligned.json"
         save_project(request, project)
-        runner.run(alignment_command(source, request, target), env=media_environment())
+        command = alignment_command(source, request, target)
+        if harmony_source is not None:
+            command.extend(["--harmony-source", str(harmony_source)])
+        if words_only:
+            command.append("--words-only")
+        runner.run(command, env=media_environment())
         runner.check()
         if not target.exists():
             raise ValueError("音频与歌词未完整对齐，请核对演唱版本或使用听一遍打点")
@@ -1365,7 +1924,8 @@ def alignment_regions(project, indices=None, role=None):
                     default=0,
                 )
                 after = min(
-                    (c["start"] for i, c in enumerate(cues) if i > run[-1]),
+                    (c["start"] if is_harmony_cue(c) else max(c["end"], cues[run[-1]]["end"])
+                     for i, c in enumerate(cues) if i > run[-1]),
                     default=project["duration"],
                 )
                 start = max(before, cues[run[0]]["start"] - 2.5) if indices is not None else before
@@ -1412,13 +1972,224 @@ def alignment_source(project, folder, role):
     raise ValueError("缺少可用于对齐的原声或人声音轨，请恢复工程媒体")
 
 
+def _backing_tracks(project, folder, work, runner, progress, separate_source, *, words_only):
+    from ..core.models import sha256
+    from ..media.production import stem_paths
+
+    paths = stem_paths(project, folder)
+    if "harmony" in paths or (words_only and not separate_source):
+        return paths.get("harmony"), None
+    try:
+        source, kind = alignment_source(project, folder, "lead")
+    except ValueError:
+        return None, None
+    if kind == "source" and not separate_source:
+        return None, None
+    for name, _, size, digest in CATALOG["karaoke"]["files"]:
+        weight = model_path(name)
+        if not weight.is_file() or weight.stat().st_size != size or sha256(weight, runner.check) != digest:
+            return None, None
+    progress("正在临时分离和声，用于独立打点…")
+    mode = "backing" if kind == "vocals" else "all"
+    try:
+        runner.run(separator_command(source, work, mode, split_harmony=True), env=media_environment())
+    except RuntimeError:
+        progress("和声分离未完成，继续使用完整人声打点…")
+        return None, None
+    backing = work / "harmony.wav"
+    vocals = work / "vocals.wav"
+    return backing if backing.is_file() else None, vocals if vocals.is_file() else None
+
+
+# region Project tempo
+def _onset_bpm(onsets, fps):
+    if len(onsets) < 4 * fps or not np.isfinite(onsets).all():
+        return None
+    pulse = np.convolve(onsets, [1., 2., 1.], mode="same")
+    if pulse.sum() < 8 * pulse.max():
+        return None
+    pulse -= pulse.mean()
+    power = np.dot(pulse, pulse)
+    if power < 1e-8:
+        return None
+    correlation = np.correlate(pulse, pulse, mode="full")[len(pulse) - 1:] / power
+    bpms = np.linspace(40, 240, 2001)
+    lags = 60 * fps * np.arange(1, 7)[:, None] / bpms
+    peaks = np.interp(lags, np.arange(len(correlation)), correlation, right=0)
+    support = np.average(peaks, axis=0, weights=(2, 1, 1, 1, 1, 1))
+    octave_prior = np.exp(-.2 * np.log2(bpms / 145) ** 2)
+    best = np.argmax(support * octave_prior)
+    return round(float(bpms[best]), 1) if support[best] >= .12 else None
+
+
+def _audio_bpm(path, runner):
+    import soundfile as sf
+
+    with sf.SoundFile(path) as audio:
+        rate = audio.samplerate
+        if not 8000 <= rate <= 96000 or audio.channels > 2:
+            return None
+        frames = min(len(audio), rate * 60)
+        audio.seek((len(audio) - frames) // 2)
+        hop = round(rate / 100)
+        window = np.hanning(2 * hop).astype("float32")
+        onsets = []
+        for block in audio.blocks(blocksize=502 * hop, overlap=2 * hop, frames=frames, dtype="float32", always_2d=True):
+            runner.check()
+            if len(block) < 3 * hop:
+                break
+            windows = np.lib.stride_tricks.sliding_window_view(block.mean(axis=1), len(window))[::hop]
+            spectrum = np.log1p(np.abs(np.fft.rfft(windows * window)))
+            onsets.extend(np.maximum(np.diff(spectrum, axis=0), 0).mean(axis=1))
+        return _onset_bpm(onsets, rate / hop)
+
+
+def detect_project_bpm(project, folder, runner, progress):
+    from ..media.production import _project_structure, stem_paths
+
+    if project.get("bpm") is not None:
+        return
+    runner.check()
+    progress("正在估算原曲拍速…")
+    try:
+        # NOTE: First and last grid entries are the file boundaries, not detected beats.
+        beats = (_project_structure(project) or {}).get("beats", [])[1:-1]
+        if len(beats) >= 3:
+            intervals = np.diff(beats)
+            spacing = median(intervals)
+            if .25 <= spacing <= 1.5 and np.all(intervals > 0):
+                project["bpm"] = round(60 / float(spacing), 1)
+                return
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        pass
+    try:
+        stems = {"source": "review.wav", **project.get("stems", {})}
+        paths = stem_paths({**project, "stems": stems}, folder)
+        track = paths.get("instrumental") or paths.get("source") or paths.get("processed")
+        bpm = _audio_bpm(track, runner) if track else None
+    except (OSError, RuntimeError, TypeError, ValueError):
+        bpm = None
+    runner.check()
+    if bpm is not None:
+        project["bpm"] = bpm
+# endregion
+
+
+def get_confirmed_line(project, indices, role):
+    if (role is not None or not isinstance(indices, list) or len(indices) != 1
+            or type(indices[0]) is not int or not 0 <= indices[0] < len(project["cues"])):
+        raise ValueError("逐字打点请选择单句歌词")
+    cue = project["cues"][indices[0]]
+    flags = cue.get("alignment") or {}
+    if cue.get("reviewed") is not True or flags.get("estimated") or flags.get("uncertain"):
+        raise ValueError("请先确认本句起止时间")
+    return cue
+
+
+def _fill_synced_words(original, prediction):
+    if (has_detailed_timing(original) or not has_detailed_timing(prediction)
+            or (prediction.get("alignment") or {}).get("uncertain")):
+        return original
+    supplied = original.get("words") or [dict(text=cue_text(original), start=original["start"], end=original["end"])]
+    fine = prediction["words"]
+    merged = []
+    i = 0
+    for span in supplied:
+        width = len("".join(span["text"].split()))
+        first = i
+        while width > 0 and i < len(fine):
+            width -= len("".join(fine[i]["text"].split()))
+            i += 1
+        if width != 0 or i == first:
+            return original
+        if original.get("words") and first + 1 == i:
+            merged.append(span)
+            continue
+        group = copy.deepcopy(fine[first:i])
+        if group[0]["start"] < span["start"] - .2 or group[-1]["end"] > span["end"] + .2:
+            return original
+        if original.get("words"):
+            if abs(group[0]["start"] - span["start"]) > .25:
+                return original
+            group[0]["start"] = span["start"]
+            group[-1]["end"] = span["end"]
+        else:
+            group[0]["start"] = max(span["start"], group[0]["start"])
+            group[-1]["end"] = min(span["end"], group[-1]["end"])
+        merged.extend(group)
+    cue = {**original, "words": merged, "word_timing_source": "aligned", "alignment": prediction["alignment"],
+           "tokens": prediction["tokens"], "reviewed": False}
+    try:
+        validate_words(cue)
+    except ValueError:
+        return original
+    return cue
+
+
+def restore_synced_lines(original, aligned):
+    if (original.get("reference") or {}).get("format") == "lrc" or any(
+            c.get("word_timing_source") == "synced_lrc" for c in original["cues"]):
+        source, cues = original["cues"], aligned["cues"]
+        if len(source) != len(cues) or any(cue_text(a) != cue_text(b) for a, b in zip(source, cues)):
+            return copy.deepcopy(original)
+        merged = [_fill_synced_words(a, b) for a, b in zip(source, cues)]
+        return {**aligned, "cues": copy.deepcopy(merged)}
+
+    source, cues = original["cues"], aligned["cues"]
+    missing = {i for i, c in enumerate(cues) if (c.get("alignment") or {}).get("estimated")}
+    if not missing or any(c.get("reviewed") or c.get("words") or c.get("timing_blocks") or c.get("alignment")
+                          for c in source):
+        return aligned
+    if len(source) != len(cues) or any(cue_text(a) != cue_text(b) for a, b in zip(source, cues)):
+        return copy.deepcopy(original)
+    offsets = {
+        i: cue["start"] - source[i]["start"] for i, cue in enumerate(cues)
+        if (quality := cue.get("alignment")) and not quality["uncertain"] and not quality.get("estimated")
+        and quality["probability"] >= .35
+    }
+    if len(offsets) < 2:
+        return copy.deepcopy(original)
+    # NOTE: A different intro can shift every line; do not splice absolute LRC times into a shifted performance.
+    shift = median(offsets.values())
+    if abs(shift) > .5 and sum(abs(t - shift) <= .35 for t in offsets.values()) * 3 >= len(cues) * 2:
+        return aligned
+
+    merged = copy.deepcopy(aligned)
+    for first in sorted(missing):
+        if first - 1 in missing:
+            continue
+        right = first + 1
+        while right in missing:
+            right += 1
+        left = first - 1
+        if left not in offsets or right not in offsets:
+            return copy.deepcopy(original)
+        if max(abs(offsets[left]), abs(offsets[right]), abs(offsets[left] - offsets[right])) > .5:
+            return copy.deepcopy(original)
+        if source[first]["start"] < cues[left]["end"]:
+            return copy.deepcopy(original)
+        for i in range(first, right):
+            end = min(source[i]["end"], cues[right]["start"])
+            if end - source[i]["start"] < .18:
+                return copy.deepcopy(original)
+            restored = copy.deepcopy(source[i])
+            restored.update(end=end, alignment={"uncertain": True, "probability": 0., "source": "synced_lrc"})
+            merged["cues"][i] = restored
+    validate(merged)
+    return merged
+
+
 def align_project(project, folder, runner=None, progress=lambda text: None, *, indices=None, role=None,
-                  separate_source=True):
+                  separate_source=True, words_only=False):
     """Align singer regions atomically while preserving every untouched cue."""
     validate(project)
     runner = runner or Runner()
     folder = Path(folder).resolve()
-    regions = alignment_regions(project, indices, role)
+    if words_only:
+        line = get_confirmed_line(project, indices, role)
+        regions = [{"indices": indices, "role": line.get("role", "lead"), "start": line["start"], "end": line["end"]}]
+    else:
+        regions = alignment_regions(project, indices, role)
     cues = project["cues"]
     regular_cues = [cue for cue in cues if not is_harmony_cue(cue)]
     auto_roles_only = (
@@ -1443,30 +2214,75 @@ def align_project(project, folder, runner=None, progress=lambda text: None, *, i
     result, passes = copy.deepcopy(project), []
     with tempfile.TemporaryDirectory(prefix=".alignment-regions-", dir=folder) as temporary:
         work = Path(temporary)
+        backing = vocals = None
+        if any(is_harmony_cue(cues[i]) for region in regions for i in region["indices"]):
+            backing, vocals = _backing_tracks(project, folder, work, runner, progress, separate_source, words_only=words_only)
         for number, region in enumerate(regions):
             runner.check()
             start, end = region["start"], region["end"]
-            source, source_kind = alignment_source(project, folder, region["role"])
-            if start > 0 or end < project["duration"]:
-                clip = work / f"clip-{number}.wav"
-                runner.ffmpeg("-i", source, "-ss", str(start), "-t", str(end - start), "-vn", "-c:a", "pcm_s16le", clip)
-                source = clip
+
+            def clip(track, label):
+                if start == 0 and end == project["duration"]:
+                    return track
+                target = work / f"{label}-{number}.wav"
+                runner.ffmpeg("-i", track, "-ss", str(start), "-t", str(end - start), "-vn", "-c:a", "pcm_s16le", target)
+                return target
+
+            flags = [is_harmony_cue(cues[i]) for i in region["indices"]]
+            harmony_options = {}
+            if backing and all(flags):
+                source, source_kind = backing, "harmony"
+            else:
+                stem = region["role"]
+                routes = project.get("singer_analysis", {}).get("stem_by_singer", {})
+                if routes and stem in ("male", "female"):
+                    tracks = {routes.get(cues[i].get("singer_id"), stem) for i in region["indices"]}
+                    stem = next(iter(tracks)) if len(tracks) == 1 else "lead"
+                source, source_kind = alignment_source(project, folder, stem)
+                if source_kind == "source" and vocals:
+                    source, source_kind = vocals, "vocals"
+                if backing and any(flags):
+                    harmony_options["harmony_source"] = clip(backing, "harmony")
+            source = clip(source, "clip")
             draft = copy.deepcopy(project)
+            draft.pop("practice_bookmarks", None)
             draft["duration"] = round(end - start, 6)
             draft["cues"] = [copy.deepcopy(project["cues"][i]) for i in region["indices"]]
+            if words_only:
+                for field in ("words", "timing_blocks", "word_timing_source"):
+                    draft["cues"][0].pop(field, None)
             for cue in draft["cues"]:
                 cue.update(start=round(cue["start"] - start, 6), end=round(cue["end"] - start, 6))
                 for word in [*cue.get("words", []), *cue.get("timing_blocks", [])]:
                     word.update(start=round(word["start"] - start, 6), end=round(word["end"] - start, 6))
-            label = {"male": "男声", "female": "女声", "vocals": "完整人声", "source": "原声"}[source_kind]
+            label = {"male": "男声", "female": "女声", "vocals": "完整人声", "source": "原声", "harmony": "和声"}[source_kind]
+            if harmony_options:
+                label += " + 和声分轨"
             progress(f"对齐 {number + 1}/{len(regions)} · {label} · {start:.1f}–{end:.1f} 秒")
-            aligned = _align_region(draft, folder, runner, progress, source=source,
-                                    separated=source_kind != "source" or not separate_source)
+            separated = source_kind != "source" or not separate_source
+            if words_only:
+                aligned = _align_region(draft, folder, runner, progress, source=source, separated=separated, words_only=True)
+                runner.check()
+                timed, = aligned["cues"]
+                if cue_text(timed) != cue_text(line) or not timed.get("words"):
+                    raise ValueError("未能获得本句的逐字时间，请试听并调整起止时间")
+                target = result["cues"][indices[0]]
+                target.pop("timing_blocks", None)
+                target.update(tokens=timed["tokens"], words=timed["words"], word_timing_source="aligned",
+                              alignment=timed["alignment"])
+                for word in target["words"]:
+                    word.update(start=round(word["start"] + start, 6), end=round(word["end"] + start, 6))
+                validate(result)
+                return result
+            aligned = _align_region(draft, folder, runner, progress, source=source, separated=separated, **harmony_options)
             runner.check()
             if len(aligned["cues"]) != len(region["indices"]):
                 raise ValueError("局部对齐返回行数不符，工程保留原有内容")
-            for index, cue in zip(region["indices"], aligned["cues"]):
-                if cue_text(cue) != cue_text(project["cues"][index]):
+            # NOTE: Independent lanes can cross in time; match in lyric order within each lane.
+            lanes = {flag: iter([c for c in aligned["cues"] if is_harmony_cue(c) == flag]) for flag in set(flags)}
+            for index, flag in zip(region["indices"], flags):
+                cue = next(lanes[flag], None)
+                if cue is None or cue_text(cue) != cue_text(project["cues"][index]):
                     raise ValueError("局部对齐更改了歌词文本，工程保留原有内容")
                 cue.update(start=round(cue["start"] + start, 6), end=round(cue["end"] + start, 6), reviewed=False)
                 for word in cue.get("words", []):
@@ -1474,7 +2290,12 @@ def align_project(project, folder, runner=None, progress=lambda text: None, *, i
                 result["cues"][index] = cue
             passes.append({**region, "source": source_kind, **aligned.get("alignment", {})})
         result["cues"].sort(key=lambda cue: (cue["start"], 1 if is_harmony_cue(cue) else 0))
-        result["alignment"] = {**(passes[-1] if passes else {}), "regions": passes}
+        result["alignment"] = {**(passes[-1] if passes else {}), "regions": passes,
+                               **{key: sum(region.get(key, 0) for region in passes) for key in
+                                  ("second_pass_repaired", "harmony_words_aligned", "lead_entries_refined")}}
+        if indices is None and role is None and ((project.get("reference") or {}).get("timing") == "synced_lrc"
+                or any(c.get("word_timing_source") == "synced_lrc" for c in cues)):
+            result = restore_synced_lines(project, result)
         if result.get("singer_mode") in ("gender", "voices"):
             from ..media.production import stem_paths
             from ..media.singers import identify_singers
@@ -1482,6 +2303,7 @@ def align_project(project, folder, runner=None, progress=lambda text: None, *, i
             if "male" in paths and "female" in paths:
                 extra = {"vocals_path": paths["vocals"]} if result["singer_mode"] == "voices" and "vocals" in paths else {}
                 result = identify_singers(result, paths["male"], paths["female"], result["singer_mode"], **extra)
+        detect_project_bpm(result, folder, runner, progress)
         validate(result)
     return result
 
@@ -1491,11 +2313,19 @@ def main(args):
     if args and args[0] == "transcribe":
         transcribe(args[1], args[2], args[3], None if args[4] == "auto" else args[4])
         return
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--words-only", action="store_true")
+    parser.add_argument("--harmony-source")
+    options = parser.parse_args(args[3:])
+    words_only = options.words_only
     try:
-        align_audio(*args)
+        align_audio(*args[:3], words_only=words_only, harmony_source=options.harmony_source)
     except ValueError:
+        message = ("未能获得可靠的逐字时间，请试听本句并调整起止时间，或使用色块打点。" if words_only else
+                   "部分歌词未能完整对齐，请核对版本或使用听一遍打点。工程保留原有内容。")
         Path(args[2]).write_text(
-            json.dumps({"alignment_error": "部分歌词未能完整对齐，请核对版本或使用听一遍打点。工程保留原有内容。"}, ensure_ascii=False),
+            json.dumps({"alignment_error": message}, ensure_ascii=False),
             encoding="utf-8",
         )
 

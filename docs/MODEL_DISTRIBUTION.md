@@ -1,23 +1,33 @@
 # 模型下载与离线包
 
-设置页的“本地模型”按能力展示模型。有固定资产清单的模型提供主动下载、缓存校验、进度、取消与重试，并单独显示 Web 推理接入和实验验证状态。仅有资料链接的候选供调研查看。下载在处理主机执行，关闭浏览器后继续；停止工作室会取消任务并保留 `.part` 文件，重新启动后点击“继续下载”。网络请求有超时，取消遇到正在建立连接或等待响应时可能稍后完成。
+设置页的“本地模型”按能力展示模型。可下载的模型支持缓存校验、进度、取消与重试。结构化和声分析与练唱音高扩展在独立环境中准备。下载在处理主机执行，关闭浏览器后继续；停止工作室会取消任务并保留 `.part` 文件，重新启动后点击“继续下载”。网络请求有超时，取消遇到正在建立连接或等待响应时可能稍后完成。
 
 核心环境可提前下载模型，无需先加载 PyTorch。实际执行自动分离、识别、对齐仍需要主机安装 AI 组件。源码运行包使用解压目录中的 `.models`；模型不是手机浏览器缓存。
+
+## HyperSync-420M v4 非商用声明
+
+在 **设置 → 本地模型 → HyperSync-420M v4** 选择“确认用途并下载”。阅读声明，确认用途不涉及商业使用、已自行核实音视频和歌词的使用权限，再勾选并确认。取消不会下载或改变设置。模型按现状提供，请试听核对打轴结果。
+
+HyperAGI 的权重采用 CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享），仅限非商业研究、评估及个人用途。确认记录保存在处理主机用户数据目录的 `.local/hypersync-consent.json`，适用于该主机数据目录中的后续任务。许可版本改变时需要重新确认。撤回会暂停正在进行的权重下载，保留已下载文件；后续打轴恢复使用 Whisper。已生成的字幕保持不变。
+
+- 权重、配置、分词器、模型卡和许可按固定版本逐文件校验，放在 `.models/hypersync-420m-v4/`。模型和确认记录都不随发行包分发。程序不为此权重生成离线分发包。
+- 校验通过且 AI 运行组件齐全后显示“默认打轴”。已有原词、时长 12–360 秒且不超过 1800 个字母或数字类字符（含中日文）的主唱区域优先使用 HyperSync。已有完整逐字时间时直接保留。一般整曲对齐可独立运行；缓存了所选 Whisper 时，组合使用它复核不确定位置、细化分组和辅助注音。
+- 听写、单句逐字补点、独立和声和超出上述范围的区域使用 Whisper。若 HyperSync 无法可靠匹配原文，且主机尚无 Whisper 权重，可先在同页下载 Whisper 再重试。仅安装核心环境时可以预下载，实际推理需要完整 AI 环境。
 
 ## 可准备的资源
 
 | ID | 用途 | 内容 |
 | --- | --- | --- |
 | `vocal` | 人声与伴奏分离 | 约 66.8 MB 权重及固定版本的下载目录、MDX / VR 配置 |
+| `karaoke` | 主唱与和声分离 | 包含 `vocal`，另加约 52.8 MB 的 Karaoke 权重 |
 | `gender` | 男女声分离 | 包含 `vocal`，另加约 527 MB 权重与 RoFormer YAML；已有文件复用 |
 | `3dspeaker-timbre` | 同性别多演唱者音色区分（默认推荐） | 约 99.7 MB 双 ONNX 权重（`ERes2NetV2` + `CAM++`），用于同性别盲聚类与多参考声线匹配 |
 | `small` | 轻量歌词识别与对齐 | Whisper Small，约 484 MB |
-| `turbo` | 默认歌词识别与对齐 | Whisper Turbo，约 1.62 GB |
+| `hypersync` | 非商用确认后优先用于有原词的打轴 | HyperSync-420M v4，约 1.14 GB |
+| `turbo` | 默认歌词听写、局部打点与回退 | Whisper Turbo，约 1.62 GB |
 | `large-v3` | 大型歌词识别与对齐 | Whisper Large v3，约 3.09 GB |
-| `kana` | 原生高级字幕工具的日语声学校验 | 约 632 MB 权重及编码器配置 |
-| `sony-singer-identity` | 多参考声线匹配备选（BYOL） | 约 39.0 MB 44.1 kHz TorchScript 权重 |
 
-界面以 MiB / GiB 显示实际字节数，表格使用十进制 MB / GB。文件清单、主备下载源 URL、字节数和 SHA-256 集中在 `biliktv/core/models.py`。对于托管于 Hugging Face 固定 Commit 的模型（含 `3dspeaker-timbre`、`kana`、`sony-singer-identity`），下载器内置 `huggingface.co` 官方直链与 `hf-mirror.com` 镜像自动故障切换（同时支持通过环境变量 `BILIKTV_HF_ENDPOINT` 指定自定义 HTTPS 镜像前缀），所有候选源均强制执行相同的字节长度与 SHA-256 完整性校验。发布前可执行以下命令一键巡检全部远端下载源可用性：
+界面以 MiB / GiB 显示实际字节数，表格使用十进制 MB / GB。文件清单、主备下载源 URL、字节数和 SHA-256 集中在 `biliktv/core/models.py`。对于固定到特定提交的 3D-Speaker 权重，下载器内置 `huggingface.co` 官方直链与 `hf-mirror.com` 镜像自动故障切换（同时支持通过环境变量 `BILIKTV_HF_ENDPOINT` 指定自定义 HTTPS 镜像前缀），所有候选源均强制执行相同的字节长度与 SHA-256 完整性校验。发布前可执行以下命令检查可用模型的远端下载源（未确认时跳过 HyperSync）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m biliktv.core.models verify-sources
@@ -25,23 +35,9 @@
 
 “已缓存，待校验”只表示文件大小匹配；点击“校验文件”后才核对全部 SHA-256 并显示“已校验”。重启后可重新校验。校验失败时从固定上游重新下载，完整文件只在校验成功后原子替换。界面总缓存大小对共享文件去重，单项大小则包含该功能所需的全部模型与配置。
 
-## 声线研究模型
+## 声部和演唱者
 
-以下配置可在设置页查看来源、许可、资产大小与缓存状态，并按功能选择模型。它们的 Web 角色提取推理入口均待接入；“已做实验验证”表示完成过本地实验，七角色完整分离质量仍待验收。QuarkAudio-UniSE 已于 2026-09-29 完成真实 CUDA 推理，其七／六角色短片段波形保真验证未通过。详见[提瓦特分离实验](TEYVAT_SEPARATION_EXPERIMENT.md)与[布虎记分离实验](BUHU_SEPARATION_EXPERIMENT.md)。
-
-| 功能组 | 工程模型 ID |
-| --- | --- |
-| 参考声线提取 | `usef-tfgridnet-wsj0`、`usef-tfgridnet-wham`、`usef-tfgridnet-whamr`、`ps4`、`wesep-ecapa`、`auk-flash`、`quarkaudio-unise` |
-| 多声线分离 | `unmixx`、`medleyvox`、`mossformer2-ss16k`、`sepformer-libri3mix`、`duet-diffusion` |
-| 声纹匹配 | `campplus`、`eres2netv2`、`wespeaker-cnceleb`、`ecapa-tdnn512` |
-
-页面默认选择多声线分离的 **UNMIXX** 与参考声线提取的 **WeSep ECAPA-BSRNN 官方权重**，下拉选项标注“默认”。依据截至 2026-09-24 的两曲实验，UNMIXX 在已完成共同跨句最终测试的匿名分离模型中表现较好；WeSep 在固定参考身份的两曲验证中整体优于已测试的 USEF 公开权重。两类评分条件分别比较，完整角色分轨均未通过验收。手动选择可切换其他模型；这些默认项用于模型管理页面，Web 推理接入状态单独显示。
-
-声纹模型用于角色身份匹配，输出角色音轨还需要分离流程。WeSep 当前准备的是固定归档，后续适配需要解包；Duet 的公开权重下载需要 Google Drive 确认，主动下载暂不可用，页面单独显示原因，已有完整缓存仍可离线打包迁移。各模型的依赖、采样率和参考音频约定由后续推理适配处理，安装基础 AI 依赖不会自动完成研究模型接入。
-
-API `/api/capabilities` 的 `status`、`installed`、`verified` 只描述文件；`runtime_status` 描述 Web 推理是否接入，`validation_status` 描述实验阶段，`download_available` 控制下载可用性。模型 ID 是固定允许列表，客户端不能指定任意下载地址或缓存路径。研究资产在源码模式使用 `.models`，便携模式优先复用完整随包资产，否则写入用户数据目录的 `.models`。工程配置随源码包一起发布，运行时无需实验目录。
-
-许可信息分别记录代码、权重及依赖模型的限制，不能从 tiny-ktv 的许可推导第三方权重许可。USEF 为 CC-BY-NC-4.0；Quark 的组件包含非商业和相同方式共享条款，且 UniSE 权重许可尚待明确。准备模型文件不会改变这些使用条件。
+识别演唱者时，工作室优先复用已有男女声分轨；只有完整人声时，可直接从人声拆分男女声。按歌词行细分同一声部内的演唱者，或与已确认的参考片段匹配时，两种方式共用 3D-Speaker 双声纹权重。歌手编号标识演唱时段，不能从重叠齐唱中还原每人的独立录音。详见[音色区分](TIMBRE_DIARIZATION.md)和[参考库配置](LOCAL_SONG_ANALYSIS.md)。
 
 ## 独立模型包
 
@@ -52,7 +48,7 @@ API `/api/capabilities` 的 `status`、`installed`、`verified` 只描述文件�
 .\.venv\Scripts\python.exe -m biliktv.core.models pack vocal tiny-ktv-model-vocal.zip
 ```
 
-第二条命令从已校验缓存生成独立 ZIP 和同名 `.sha256`，不会联网补齐文件，不会覆盖已有 ZIP。替换 `vocal` 可以生成其他功能模型包。男女声包已经包含人声分离模型，不必再传一份人声包。
+第二条命令从已校验缓存生成独立 ZIP 和同名 `.sha256`，不会联网补齐文件，不会覆盖已有 ZIP。替换 `vocal` 可以生成其他支持离线打包的模型包。男女声包已经包含人声分离模型，不必再传一份人声包。
 
 将 ZIP 与校验文件复制到离线主机。可以先使用 `Get-FileHash`（Windows）、`shasum -a 256`（macOS）或 `sha256sum`（Linux）核对整个 ZIP，再在目标程序根目录导入：
 
@@ -74,4 +70,4 @@ API `/api/capabilities` 的 `status`、`installed`、`verified` 只描述文件�
 
 ## 验证
 
-`tests/test_model_downloads.py` 使用本地 HTTP 服务器验证 Range 续传、取消、同体积损坏修复、下载互斥、鉴权、无 AI 依赖准备、共享文件去重、状态重启、离线包往返与恶意包拒绝；不需要访问模型上游。真实上游下载与界面验收记录见 `docs/MODEL_VALIDATION.md`。
+`tests/test_model_downloads.py` 使用本地 HTTP 服务器验证 Range 续传、取消、同体积损坏修复、下载互斥、鉴权、无 AI 依赖准备、共享文件去重、状态重启、离线包往返与恶意包拒绝；不需要访问模型上游。

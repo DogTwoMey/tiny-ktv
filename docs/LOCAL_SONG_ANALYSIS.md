@@ -4,30 +4,26 @@
 
 ## 模型准备与验收
 
-设置页“本地模型”分别展示文件下载/校验、Web 推理接入、环境准备与质量验收。和声模型复用独立环境；Sony 唱声身份模型可通过模型下载清单准备。环境准备检查只确认文件及依赖存在；实际推理、目标歌曲识别质量和严格断网运行需要分别验证。
-
-身份 Worker 需要 `numpy`、`soundfile`、`torch` 与 `torchaudio`。完整 AI 环境提供这些依赖；核心运行包需先安装 AI 组件或通过 `BILIKTV_SINGER_IDENTITY_PYTHON` 指定已准备的环境。
-
-Sony BYOL 使用官方 44.1 kHz TorchScript 权重，缓存项为 `singer-identity/byol/model.ts`。源码运行时通常位于 `.models/singer-identity/byol/model.ts`；便携环境由共享模型缓存解析路径。可设置 `BILIKTV_SINGER_IDENTITY_ROOT` 指向包含 `model.ts` 或 `byol/model.ts` 的目录，`BILIKTV_SINGER_IDENTITY_PYTHON` 指定独立解释器。源码根目录可主动准备权重：
+在“设置 → 本地模型”准备 3D-Speaker 音色区分模型，或在源码根目录执行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m biliktv.model_downloads download sony-singer-identity
+.\.venv\Scripts\python.exe -m biliktv.core.models download 3dspeaker-timbre
 ```
 
-代码及权重库分别有 [Sony 仓库 MIT 许可](https://github.com/SonyCSLParis/ssl-singer-identity)和[权重库 MIT 标注](https://huggingface.co/BernardoTorres/singer-identity)。参考音频的使用许可单独记录。结构化和声环境准备见[模型安装](HARMONY_MODEL_INSTALL.md)与[结构化和声](STRUCTURED_HARMONY.md)；ChordMini、ChordFormer、CREMA 的代码、权重与预期用途仍需逐项审查。
+参考身份匹配使用完整 AI 环境中的 NumPy、SoundFile、SciPy、PyTorch、TorchAudio 和 ONNX Runtime。可用 `BILIKTV_SINGER_IDENTITY_PYTHON` 为身份匹配子进程指定独立解释器。参考音频的使用许可单独记录。结构化和声环境准备见[模型安装](HARMONY_MODEL_INSTALL.md)与[结构化和声](STRUCTURED_HARMONY.md)；ChordMini、ChordFormer、CREMA 的代码、权重与预期用途仍需逐项审查。
 
 严格断网验收应在权重和依赖准备完成后，关闭主机外网，使用本地素材实际运行身份匹配、和声分析与导出，并保留任务及模型记录。文件下载成功、本地推理接口或一次联网试运行都不能代替该验收。模型清单中未知费用、审批和离线状态保留为空；本地执行与云端服务分别记录。
 
 ## 多参考身份匹配
 
-1. 在资源库打开工程，确认已有完整人声音轨，校正歌词行的起止时间。
+1. 在曲库打开工程，确认已有完整人声音轨，校正歌词行的起止时间。
 2. 在工程 JSON 所在目录建立 `singer-references/library.json`，复制[参考库示例](examples/singer-library.json)，并将参考音频放入示例的 `audio/` 子目录。
 3. 替换身份标签、音频路径、独唱时间范围、素材来源和许可。相对音频路径从 `library.json` 所在目录解析；Web 模式下，清单与参考音频都须位于工程目录内。
-4. 在歌词编辑器“高级角色分析 → 识别方式”选择“本地多参考身份匹配”，点击“匹配参考身份”。任务完成后重新加载，查看“参考身份候选与待复核时段”。
+4. 在“歌词与打轴 → 更多工具 → 角色与合唱”中，选择“多参考声纹库匹配（3D-Speaker）”，点“开始识别”。
 
 每个身份至少需要两条不同的、人工确认的独唱参考片段，显式填写 `confirmed: true`、`overlap: false`。参考可以来自不同文件，或同一文件的不同时间范围；复制同一参考不会增加证据。过短、静音或无法获得有效特征的片段会被排除。
 
-示例 `threshold: 0.80`、`margin: 0.08` 是未校准的格式示例。应使用独立已知身份、相似声线及未知演唱者样本设定阈值与第一/第二候选差距，保留校准记录。`min_seconds`、`window_seconds`、`min_rms` 控制有效片段、分析窗口和低音量过滤。余弦相似度不是正确概率；`known_identity` 仍是等待复核的身份候选。只有一个可用身份时不存在第二候选，`margin` 不参与判定。
+示例 `threshold: 0.45`、`margin: 0.04` 是未校准的格式示例。应使用独立已知身份、相似声线及未知演唱者样本设定阈值与第一/第二候选差距，保留校准记录。`min_seconds`、`window_seconds`、`min_rms` 控制有效片段、分析窗口和低音量过滤。余弦相似度不是正确概率；`known_identity` 仍是等待复核的身份候选。只有一个可用身份时不存在第二候选，`margin` 不参与判定。
 
 `singer_id` 表示参考库中的唱声身份；`character_id`、`voicebank_id` 是用户提供的映射。模型并未因此证明角色或声库来源，跨歌曲、不同唱法、VOCALOID 及相似声线需要独立质量验收。
 
@@ -38,10 +34,10 @@ Sony BYOL 使用官方 44.1 kHz TorchScript 权重，缓存项为 `singer-identi
 独立调用可使用以下 CLI，将示例路径换成实际文件：
 
 ```powershell
-.\.venv\Scripts\python.exe -m biliktv.singer_identity "D:\Songs\Example\project.json" "D:\Songs\Example\vocals.wav" "D:\Songs\Example\singer-references\library.json" --output "D:\Songs\Example\singer-identity.json"
+.\.venv\Scripts\python.exe -m biliktv.media.singer_identity "D:\Songs\Example\project.json" "D:\Songs\Example\vocals.wav" "D:\Songs\Example\singer-references\library.json" --output "D:\Songs\Example\singer-identity.json"
 ```
 
-该命令输出身份分析 JSON；Web 任务负责把结果绑定到工程修订和人声音轨。输出路径不得覆盖输入工程、模型或参考素材。参考库 `settings.encoder` 可选 `sony-byol`（默认）或 `3dspeaker-fusion`；同性别盲聚类与双声纹模型融合设计及实测见[同性别音色区分与评估](TIMBRE_DIARIZATION.md)。
+该命令默认使用共享缓存，也可用 `--model-root` 指向存放 ONNX 权重的目录。输出 JSON 路径不得覆盖工程、模型或参考素材。参考库 `settings.encoder` 默认使用 `3dspeaker-fusion`，也可指定 `3dspeaker-eres2netv2` 或 `3dspeaker-campplus`。更换编码器后，须用独立样本重新校准 `threshold` 和 `margin`。见[同性别音色区分与评估](TIMBRE_DIARIZATION.md)。
 
 ## 和声、节拍与证据
 
@@ -76,4 +72,4 @@ JSON 保留 `raw_beats`、解码后的 `beats`、`raw_chords`、`decoded_chords`
 
 评测报告给出根音、三和弦、转位、四和弦及过/欠切分指标。该 CLI 接受单份和声 JSON 或含 `analyses` 的接口快照；分析包的规范化 `analysis.json` 使用另一种结构。身份质量另需包含已知/未知身份、相似声线、重叠与跨曲样本的人工对照；文件数量、候选数量或能运行均不构成质量验收。
 
-[MedleyVox 复现权重](https://huggingface.co/Cyru5/MedleyVox)的 CC BY 4.0 标注用于安排许可审查基线；[Beat This!](https://github.com/CPJKU/beat_this#license)明确代码及发布权重 MIT。许可依据、部署接入与歌曲效果分别记录，研究候选见[声线模型研究](VOICE_MODEL_RESEARCH.md)。
+[Beat This!](https://github.com/CPJKU/beat_this#license)明确代码及发布权重 MIT。

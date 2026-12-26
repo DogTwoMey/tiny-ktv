@@ -31,12 +31,14 @@ import {
   TuneRounded,
   UndoRounded,
 } from "@mui/icons-material";
-import { api, put } from "../../api";
+import { api, post, put } from "../../api";
 import type { Preflight } from "../../capabilities";
 import { activeEditorJob, describeCompletedEditorJob } from "../../jobs";
 import {
   activeCues,
   alignmentHighlight,
+  canFillWordTiming,
+  needsTimingReview,
   confirmCue,
   cueNeedsReview,
   cueText,
@@ -50,6 +52,8 @@ import {
   retuneCue,
   roleLabels,
   rolesConflict,
+  sameTimingLine,
+  sameTimingTarget,
   shiftCues,
   singerLabel,
   singerName,
@@ -79,7 +83,7 @@ import {
   songView,
   type EditActions,
 } from "../../workspace";
-import LyricsDialogs, { needsTimingReview } from "./LyricsDialogs";
+import LyricsDialogs, { type AlignScope } from "./LyricsDialogs";
 import LyricOverview from "./LyricOverview";
 import { assignCueRole, nextSinger } from "./timelineView";
 import WordTimingEditor from "./WordTimingEditor";
@@ -134,6 +138,8 @@ export default function LyricsWorkbench({
     return Math.max(0, project.cues.findIndex((c) => c.start <= targetTime && targetTime < c.end));
   });
   const [time, setTime] = useState(initialContext.current.time);
+  const [playing, setPlaying] = useState(false);
+  const [timingLines, setTimingLines] = useState<{ index: number; target: Cue }[]>([]);
   const [seek, setSeek] = useState<{ time: number; key: number }>();
   const [textInput, setTextInput] = useState(() => (project.cues[0] ? notation(project.cues[0]) : ""));
   const [textError, setTextError] = useState("");
@@ -167,7 +173,7 @@ export default function LyricsWorkbench({
 
   // Dialog open triggers
   const [importOpen, setImportOpen] = useState(initialTask === "import" || Boolean(project.lyrics_search));
-  const [alignDialogOpen, setAlignDialogOpen] = useState(false);
+  const [alignScope, setAlignScope] = useState<AlignScope | null>(null);
   const [toolsAnchor, setToolsAnchor] = useState<HTMLElement | null>(null);
   const [singerDialogOpen, setSingerDialogOpen] = useState(false);
   const [styleDialogOpen, setStyleDialogOpen] = useState(false);
@@ -253,7 +259,7 @@ export default function LyricsWorkbench({
       setMessage("后台处理已取消。", "info");
     } else {
       const reason = trackedJob.error || "后台处理失败，请重试。";
-      setError(trackedJob.operation === "align" ? `自动打轴未完成，可在「AI 自动打轴」重试。${reason}` : reason);
+      setError(trackedJob.operation === "align" && trackedJob.word_timing_index === undefined ? `自动打轴未完成，可在「AI 自动打轴」重试。${reason}` : reason);
     }
   }, [trackedJob?.id, trackedJob?.status, asset.id]);
 
@@ -270,14 +276,16 @@ export default function LyricsWorkbench({
     onJob(launched);
   };
 
-  // Sync textInput and inline time drafts whenever selected cue or external project revision changes.
+  const selectedText = cue ? notation(cue) : "";
   useEffect(() => {
-    const current = project.cues[selected];
-    setTextInput(current ? notation(current) : "");
-    setStartDraft(current ? String(Math.round(current.start * 100) / 100) : "");
-    setEndDraft(current ? String(Math.round(current.end * 100) / 100) : "");
+    setTextInput(selectedText);
     setTextError("");
-  }, [selected, cue?.start, cue?.end, project.revision, project.cues.length]);
+  }, [selected, selectedText]);
+
+  useEffect(() => {
+    setStartDraft(cue ? String(Math.round(cue.start * 100) / 100) : "");
+    setEndDraft(cue ? String(Math.round(cue.end * 100) / 100) : "");
+  }, [selected, cue?.start, cue?.end]);
 
   // Keep right-hand cue panel bounded to the video player height so cues scroll instead of stretching the page.
   useEffect(() => {
@@ -506,7 +514,7 @@ export default function LyricsWorkbench({
       setTextInput(notation(target));
       setTextError("");
       if (shouldSeek) {
-        setSeek({ time: target.start, key: Date.now() });
+        setSeek({ time: target.start + settings.lyric_offset, key: Date.now() });
       }
     }
   };
@@ -647,6 +655,10 @@ export default function LyricsWorkbench({
   const timingCount = useMemo(() => project.cues.filter(needsTimingReview).length, [project.cues]);
   const estimatedCount = useMemo(() => project.cues.filter((c) => alignmentHighlight(c) === "unmatched").length, [project.cues]);
   const canAlign = capabilities.ai?.alignment !== false;
+  const canTimeWords = canAlign && !pendingJob && !busy && !textError && !tapMode;
+  const isTimingLine = (index: number) => timingLines.some((line) =>
+    line.index === index && sameTimingTarget(project.cues[index], line.target));
+  const timingSelected = isTimingLine(selected);
 
   const startReview = () => {
     const index = project.cues.findIndex(timingCount ? needsTimingReview : cueNeedsReview);
@@ -655,9 +667,47 @@ export default function LyricsWorkbench({
     selectCue(index);
   };
 
+  const saveConfirmation = async (index: number, target: Cue, reconfirm: boolean) => {
+    const shouldTime = canTimeWords && canFillWordTiming(target) && !isTimingLine(index);
+    if (!shouldTime && !reconfirm) return;
+    const pending = { index, target };
+    if (shouldTime) setTimingLines((lines) => [...lines, pending]);
+    const stillCurrent = () => mountedRef.current && latestAssetIdRef.current === asset.id &&
+      !jobRef.current && sameTimingTarget(latestProjectRef.current.cues[index], target);
+    try {
+      let saved = await persistEdits();
+      if (!stillCurrent()) return;
+      if (reconfirm && saved === latestProjectRef.current && cueNeedsReview(saved.cues[index])) {
+        commitProject({ ...saved, cues: saved.cues.map((c, i) => i === index ? confirmCue(c) : c) }, undefined, false);
+        saved = await persistEdits();
+      }
+      if (!shouldTime || !stillCurrent() || !canFillWordTiming(saved.cues[index])) return;
+
+      let timed: Cue;
+      try {
+        timed = await post<Cue>(`/assets/${asset.id}/word-timing`, { index, revision: saved.revision });
+      } catch {
+        if (stillCurrent() && canFillWordTiming(latestProjectRef.current.cues[index])) {
+          setMessage(`第 ${index + 1} 句已确认，自动逐字打点未完成，可用「本句逐字打点」重试。`, "info");
+        }
+        return;
+      }
+      const current = latestProjectRef.current;
+      if (!stillCurrent() || !canFillWordTiming(current.cues[index]) || !sameTimingLine(timed, target) || !timed.words?.length) return;
+      const cues = [...current.cues];
+      cues[index] = { ...cues[index], tokens: timed.tokens, words: timed.words, word_timing_source: "aligned", alignment: timed.alignment };
+      commitProject({ ...current, cues }, undefined, false);
+      await persistEdits();
+    } catch (cause) {
+      if (mountedRef.current) setError((cause as Error).message);
+    } finally {
+      if (shouldTime && mountedRef.current) setTimingLines((lines) => lines.filter((line) => line !== pending));
+    }
+  };
+
   const handleConfirmCue = (index: number, shouldSeek = false) => {
     const target = project.cues[index];
-    if (activeJob || !target) return;
+    if (pendingJob || !target || textError) return;
     const needsConfirm = cueNeedsReview(target);
     const nextCues = needsConfirm
       ? project.cues.map((c, i) => (i === index ? confirmCue(c) : c))
@@ -672,6 +722,7 @@ export default function LyricsWorkbench({
     if (nextInFilter < 0 && nextAny >= 0) setFilter("review");
 
     if (!needsConfirm) {
+      void saveConfirmation(index, target, dirtyRef.current);
       selectCue(nextIdx, shouldSeek);
       return;
     }
@@ -683,27 +734,9 @@ export default function LyricsWorkbench({
       setMessage("全曲歌词已校对。");
     }
     if (shouldSeek && nextIdx !== index) {
-      setSeek({ time: nextCues[nextIdx].start, key: Date.now() });
+      setSeek({ time: nextCues[nextIdx].start + settings.lyric_offset, key: Date.now() });
     }
-    if (hadUnsavedEdits) {
-      void (async () => {
-        try {
-          const saved = await persistEdits();
-          if (saved === latestProjectRef.current && saved.cues[index] && cueNeedsReview(saved.cues[index])) {
-            const patched = {
-              ...saved,
-              cues: saved.cues.map((c, i) => (i === index ? confirmCue(c) : c)),
-            };
-            latestProjectRef.current = patched;
-            onProjectChange(patched);
-            markDirty(true);
-            await persistEdits();
-          }
-        } catch (cause) {
-          setError((cause as Error).message);
-        }
-      })();
-    }
+    void saveConfirmation(index, nextCues[index], hadUnsavedEdits);
   };
 
   // Keyboard shortcuts for cue navigation & single-cue playhead marking when not in tap mode or form inputs.
@@ -769,6 +802,18 @@ export default function LyricsWorkbench({
     return lastPassed >= 0 ? lastPassed : visibleCueIndices[0];
   }, [visibleCueIndices, project.cues, lyricTime, filter]);
 
+  const followPlayback = playing && !tapMode && !textError && !rubyAnchor && !toolsAnchor &&
+    !importOpen && !alignScope && !singerDialogOpen && !styleDialogOpen && reflowText === null;
+  useEffect(() => {
+    if (!followPlayback || followCueIndex < 0 || selected === followCueIndex || Date.now() < cueListFollowPausedUntil.current) return;
+    const active = project.cues[followCueIndex];
+    if (lyricTime < active.start || lyricTime >= active.end) return;
+    const focused = document.activeElement;
+    if (focused?.closest(".cue-editor, .cue-inline-tools") &&
+      focused.matches("input, textarea, select, [role=combobox], .word-block-edge:active, .word-block-edge:focus-visible")) return;
+    setSelected(followCueIndex);
+  }, [lyricTime, followPlayback, followCueIndex]);
+
   // Keep right-hand cue list automatically following playback unless user recently scrolled or is typing inline.
   useEffect(() => {
     if (followCueIndex < 0 || tapMode || Date.now() < cueListFollowPausedUntil.current) return;
@@ -810,7 +855,7 @@ export default function LyricsWorkbench({
         }
       }}
     >
-      {error && !(importOpen || alignDialogOpen || singerDialogOpen || styleDialogOpen || reflowText !== null) && (
+      {error && !(importOpen || alignScope || singerDialogOpen || styleDialogOpen || reflowText !== null) && (
         <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError("")}>
           {error}
         </Alert>
@@ -882,7 +927,7 @@ export default function LyricsWorkbench({
             size="small"
             startIcon={<AutoFixHighRounded />}
             disabled={!project.cues.length || Boolean(pendingJob) || tapMode}
-            onClick={() => setAlignDialogOpen(true)}
+            onClick={() => setAlignScope("all")}
           >
             AI 自动打轴
           </Button>
@@ -976,6 +1021,7 @@ export default function LyricsWorkbench({
             settings={settings}
             seek={seek}
             onTime={setTime}
+            onClock={(clock) => setPlaying(clock.playing)}
             keyboardEnabled={!tapMode}
             compact
             splitMixer
@@ -1007,14 +1053,14 @@ export default function LyricsWorkbench({
                     size="small"
                     variant="outlined"
                     color={cue.words?.length ? "secondary" : "default"}
-                    label={cue.words?.length ? `含逐字卡拉OK时间 (${cue.words.length} 词)` : "整句时间轴"}
+                    label={timingSelected ? "逐字打点中…" : cue.words?.length ? `含逐字卡拉OK时间 (${cue.words.length} 词)` : "整句时间轴"}
                   />
                 </Stack>
                 <Button
                   size="small"
                   startIcon={<CheckRounded />}
                   variant={!cueNeedsReview(cue) ? "text" : "outlined"}
-                  disabled={Boolean(activeJob) || !reviewCount}
+                  disabled={Boolean(pendingJob) || Boolean(textError) || !reviewCount}
                   onClick={() => handleConfirmCue(selected, true)}
                 >
                   {!cueNeedsReview(cue)
@@ -1160,6 +1206,15 @@ export default function LyricsWorkbench({
                 >
                   设为当前播放点结束 ({formatTime(time)})
                 </Button>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  disabled={!canTimeWords || timingSelected}
+                  startIcon={<AutoFixHighRounded />}
+                  onClick={() => setAlignScope("words")}
+                >
+                  AI 逐字打点
+                </Button>
               </Stack>
 
               <WordTimingEditor
@@ -1169,7 +1224,8 @@ export default function LyricsWorkbench({
                 end={cue.end}
                 words={cue.words}
                 blocks={cue.timing_blocks}
-                time={time}
+                time={lyricTime}
+                playing={followPlayback}
                 onChange={(timing_blocks: Word[], words: Word[]) =>
                   updateSelectedCue((curr) => ({
                     ...curr,
@@ -1179,7 +1235,7 @@ export default function LyricsWorkbench({
                     alignment: undefined,
                   }))
                 }
-                onSeek={(target) => setSeek({ time: target, key: Date.now() })}
+                onSeek={(target) => setSeek({ time: target + settings.lyric_offset, key: Date.now() })}
               />
             </div>
           )}
@@ -1362,7 +1418,7 @@ export default function LyricsWorkbench({
                   const isHarmony = isHarmonyCue(item);
                   if (!matchesFilter(item, filter)) return null;
                   const isSelected = index === selected;
-                  const warn = timingWarning(item);
+                  const warn = isTimingLine(index) ? "逐字打点中…" : timingWarning(item);
                   const needsConfirm = cueNeedsReview(item);
                   const hasAlignmentWarn = needsTimingReview(item);
                   return (
@@ -1546,8 +1602,18 @@ export default function LyricsWorkbench({
                             <button
                               type="button"
                               data-playback-passthrough=""
+                              className="cue-tool-btn primary"
+                              disabled={!canTimeWords || timingSelected}
+                              title="固定本句起止时间，让 AI 按演唱音频逐字打点"
+                              onClick={() => setAlignScope("words")}
+                            >
+                              本句逐字打点
+                            </button>
+                            <button
+                              type="button"
+                              data-playback-passthrough=""
                               className={`cue-tool-btn review-btn${hasAlignmentWarn ? " accent" : ""}`}
-                              disabled={Boolean(activeJob) || !reviewCount}
+                              disabled={Boolean(pendingJob) || Boolean(textError) || !reviewCount}
                               title={needsConfirm ? "确认本句时间轴已对齐，并跳到下一待校句" : "跳到下一句待校对歌词"}
                               onClick={() => handleConfirmCue(index, false)}
                             >
@@ -1657,7 +1723,7 @@ export default function LyricsWorkbench({
         busy={busy}
         error={error}
         importOpen={importOpen}
-        alignDialogOpen={alignDialogOpen}
+        alignScope={alignScope}
         singerDialogOpen={singerDialogOpen}
         styleDialogOpen={styleDialogOpen}
         reflowText={reflowText}
@@ -1665,13 +1731,13 @@ export default function LyricsWorkbench({
         setError={setError}
         setMessage={(text) => setMessage(text)}
         setImportOpen={setImportOpen}
-        setAlignDialogOpen={setAlignDialogOpen}
+        setAlignScope={setAlignScope}
         setSingerDialogOpen={setSingerDialogOpen}
         setStyleDialogOpen={setStyleDialogOpen}
         setReflowText={setReflowText}
         persistEdits={persistEdits}
         commitProject={commitProject}
-        onReplaceServerProject={(saved) => {
+        onReplaceServerProject={(saved, index = 0) => {
           if (!mountedRef.current || dirtyRef.current || savingRef.current || jobRef.current) {
             throw new Error("工程状态已改变，请先核对当前歌词。");
           }
@@ -1679,9 +1745,9 @@ export default function LyricsWorkbench({
           latestProjectRef.current = saved;
           onProjectChange(saved);
           markDirty(false);
-          setSelected(0);
+          setSelected(index);
           setFilter("all");
-          setTextInput(saved.cues.length ? notation(saved.cues[0]) : "");
+          setTextInput(saved.cues[index] ? notation(saved.cues[index]) : "");
         }}
         onJob={handleJob}
         onOpenSettings={onOpenSettings}

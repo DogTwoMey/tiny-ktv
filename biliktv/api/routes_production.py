@@ -19,7 +19,8 @@ def production(identifier: str, ctx: AppContext = Depends(get_ctx)):
     project = ctx.studio.project(identifier)
     info = describe(Path(ctx.studio.get("asset", identifier)["path"]), project)
     singers = sorted({cue["singer_id"] for cue in project["cues"] if cue.get("singer_id")})
-    return {**info, "revision": project["revision"], "cue_count": len(project["cues"]), "singer_ids": singers}
+    return {**info, "revision": project["revision"], "cue_count": len(project["cues"]), "singer_ids": singers,
+            "stem_by_singer": project.get("singer_analysis", {}).get("stem_by_singer", {})}
 
 
 @router.api_route("/api/assets/{identifier}/tracks/{track_id}/audio", methods=["GET", "HEAD"])

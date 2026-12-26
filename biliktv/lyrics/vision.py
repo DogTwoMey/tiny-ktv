@@ -7,6 +7,7 @@ from difflib import SequenceMatcher
 import importlib.util
 import re
 from statistics import median
+import unicodedata
 
 SAMPLE_FPS = 3.0
 MIN_SCORE = 0.7
@@ -20,7 +21,15 @@ _CREDIT = re.compile(
     r"lyrics?|music|composer|arranger|vocals?|mix(ing)?|produced?\s*by)\s*[:：/／]",
     re.I,
 )
-_LETTER = re.compile(r"[0-9A-Za-z\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+_SCRIPTS = {
+    "ja": "ぁ-ゖァ-ヺ",
+    "ko": "\u1100-\u11ff\uac00-\ud7a3",
+    "zh": "\u3400-\u9fff\uf900-\ufaff",
+    "ru": "\u0400-\u0481\u048a-\u04ff",
+    "th": "\u0e01-\u0e3a\u0e40-\u0e4e",
+    "en": "A-Za-zÀ-ÖØ-öø-ÿĀ-ſ",
+}
+_LETTER = re.compile("[0-9ー" + "".join(_SCRIPTS.values()) + "]")
 
 
 # region API
@@ -152,7 +161,7 @@ def _recognize(engine, image) -> list[TextBox]:
 
 # region Cue assembly
 def normalize(text: str) -> str:
-    return "".join(_LETTER.findall(text)).lower()
+    return "".join(_LETTER.findall(unicodedata.normalize("NFKC", text))).lower()
 
 
 def similar(a: str, b: str) -> float:
@@ -273,12 +282,20 @@ def _segments(frames, lanes: list[float], step: float) -> list[Segment]:
     return result
 
 
+def _script_counts(text: str) -> dict[str, int]:
+    text = unicodedata.normalize("NFKC", text)
+    return {code: len(re.findall(f"[{letters}]", text)) for code, letters in _SCRIPTS.items()}
+
+
 def _script_score(text: str, language: str) -> float:
-    if language == "ja":
-        return len(re.findall(r"[\u3040-\u30ff]", text)) / max(1, len(text))
-    if language == "ko":
-        return len(re.findall(r"[\uac00-\ud7af]", text)) / max(1, len(text))
-    return 0.0
+    counts = _script_counts(text)
+    total = max(1, sum(counts.values()))
+    if language == "auto":
+        distinctive = max(counts[code] for code in ("ja", "ko", "ru", "th"))
+        return distinctive / total if distinctive >= 0.1 * total else 0.0
+    if language in ("fr", "es", "de", "it", "pt"):
+        language = "en"
+    return counts.get(language, 0) / total
 
 
 def _choose_lanes(segments: list[Segment], language: str) -> set[int]:
@@ -293,7 +310,7 @@ def _choose_lanes(segments: list[Segment], language: str) -> set[int]:
 
     def preference(lane: int):
         items = by_lane[lane]
-        script = sum(_script_score(s.text, language) for s in items) / len(items)
+        script = _script_score("\n".join(s.text for s in items), language)
         return (script, median(s.height for s in items), len(items))
 
     chosen: list[int] = []
@@ -350,15 +367,9 @@ def cues_text(cues: list[dict]) -> str:
 
 # Infer the lyric language from recognized script mix (None when nothing conclusive).
 def guess_language(text: str) -> str | None:
-    kana = len(re.findall(r"[\u3040-\u30ff]", text))
-    hangul = len(re.findall(r"[\uac00-\ud7af]", text))
-    han = len(re.findall(r"[\u3400-\u9fff]", text))
-    latin = len(re.findall(r"[A-Za-z]", text))
-    if kana >= 0.1 * max(1, kana + han):
-        return "ja"
-    if hangul > han:
-        return "ko"
-    if han:
-        return "zh"
-    return "en" if latin else None
+    text = re.sub(r"\[(?:[a-z_]+|\d+):[^\]\r\n]*\]|<\d+:\d+(?:\.\d+)?>", "", text, flags=re.I)
+    counts = _script_counts("\n".join(line for line in text.splitlines() if not _CREDIT.match(line)))
+    if counts["ja"] >= 0.1 * (counts["ja"] + counts["zh"]):
+        counts["ja"] += counts["zh"]
+    return max(counts, key=counts.get) if any(counts.values()) else None
 # endregion

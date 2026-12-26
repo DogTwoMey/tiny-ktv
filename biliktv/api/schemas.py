@@ -16,9 +16,18 @@ class TextInput(StrictInput):
     text: str = Field(min_length=1, max_length=16384)
 
 
-class LyricsInput(TextInput):
+class LyricsInput(StrictInput):
+    text: str = Field(min_length=1, max_length=100000)
+    format: Literal["txt", "lrc"] = "txt"
+    revision: str | None = Field(default=None, min_length=1, max_length=128)
     reference: dict | None = None
     trust_master: bool = False
+
+    @model_validator(mode="after")
+    def check_plain_length(self):
+        if self.format == "txt" and len(self.text) > 10000:
+            raise ValueError("纯文本歌词最多 10000 字")
+        return self
 
 
 class UploadInput(StrictInput):
@@ -29,10 +38,16 @@ class PathInput(StrictInput):
     path: str = Field(min_length=1, max_length=4096)
 
 
+class HyperSyncConsent(StrictInput):
+    noncommercial: bool
+    revision: str = Field(min_length=1, max_length=96)
+
+
 class SearchInput(StrictInput):
     song: str = Field(min_length=1, max_length=200)
     artist: str = Field(default="", max_length=100)
     version: str = Field(default="", max_length=120)
+    duration: float = Field(default=0, ge=0, le=86400)
 
     @model_validator(mode="after")
     def non_blank_song(self):
@@ -74,6 +89,7 @@ class ProductionInput(StrictInput):
     format: Literal["video", "audio", "stems", "project"]
     mix: dict = Field(default_factory=dict)
     burn_subtitles: bool = False
+    count_in: dict | None = None
 
 
 class SeparationInput(StrictInput):
@@ -100,6 +116,13 @@ class AlignInput(StrictInput):
     role: Literal["lead", "male", "female", "duet"] | None = None
     cached_only: bool = False
     trust_master: bool | None = None
+    words_only: bool = False
+    revision: str | None = None
+
+
+class WordTimingInput(StrictInput):
+    index: int = Field(ge=0)
+    revision: str = Field(min_length=1, max_length=128)
 
 
 class SingerInput(StrictInput):

@@ -6,13 +6,13 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 import zipfile
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import requests
@@ -57,6 +57,23 @@ WHISPER_WEIGHTS = {
     "large-v3": ("large-v3.pt", 3087371615, "e5b1a55b89c1367dacf97e3e19bfd829a01529dbfdeefa8caeb59b3f1b81dadb"),
 }
 
+HYPERSYNC_REVISION = "b2e501d5fd2ca4e0987a65d12f9951dfa946e3d2"
+HYPERSYNC_LICENSE = f"cc-by-nc-sa-4.0:{HYPERSYNC_REVISION}"
+HYPERSYNC_DIRECTORY = "hypersync-420m-v4"
+HYPERSYNC_URL = f"{HF_OFFICIAL}HyperAGI/HyperSync-420M/resolve/{HYPERSYNC_REVISION}/"
+HYPERSYNC_FILES = (
+    ("audio_config.json", 2103, "574edd985b91198e83c082d017c528860dfa89f6aae2bf1bd80d5b6c9c44a34c"),
+    ("LICENSE.md", 1753, "61a6b35a501e5838523f9ef9810669d50a8cd327d330b6cdb4d655a74ed8ff32"),
+    ("model.safetensors", 1130164864, "cc937770f4a6888cc7b236d53ae0d63d065b96e5584a06d28251bb1e0d84c2e9"),
+    ("model_config.json", 1725, "bb7a6883cab4b09bd83b7a2af7be26e7e46e61d582c23969abdcf8a0fec6d019"),
+    ("README.md", 3176, "882dc8f6abd750f537b7b543f63bbfc983f04f683032dbbae37bafd50e9a083f"),
+    ("text_config.json", 2242, "56a4043f7b6479c8ec30ffc67c3bf5311478e2cb6b7899534ad826d8773de32d"),
+    ("tokenizer/merges.txt", 1671853, "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"),
+    ("tokenizer/tokenizer_config.json", 12666, "3ab80063f8511deb9566e6ad438d17b7a6277fcffd52d92854112f19d36bd81c"),
+    ("tokenizer/vocab.json", 2776833, "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"),
+    ("vocab_map.json", 892238, "e6e7e03790fe8bdb0cb61ceb0248e22522b1c05f9d84dbd54a97f32cd068ba11"),
+)
+
 CATALOG = {
     "vocal": {
         "label": "伴奏 / 人声分离",
@@ -89,6 +106,14 @@ CATALOG = {
         }
         for key, (name, size, digest) in WHISPER_WEIGHTS.items()
     },
+    "hypersync": {
+        "label": "HyperSync-420M v4",
+        "source": "HyperAGI",
+        "group": "alignment",
+        "description": "对齐已有歌词与歌声，生成逐行和逐字时间。",
+        "files": tuple((f"{HYPERSYNC_DIRECTORY}/{name}", HYPERSYNC_URL + name, size, digest)
+                       for name, size, digest in HYPERSYNC_FILES),
+    },
     "3dspeaker-timbre": {
         "label": "同性别音色区分 · ERes2NetV2 + CAM++（推荐）",
         "source": "3D-Speaker",
@@ -106,20 +131,6 @@ CATALOG = {
                 HF_SPEAKER + CAMPPLUS_ONNX,
                 28281164,
                 "aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2",
-            ),
-        ),
-    },
-    "sony-singer-identity": {
-        "label": "多参考声线匹配 · BYOL",
-        "source": "SonyCSLParis",
-        "group": "voice-matching",
-        "description": "使用工程内参考样本匹配多名演唱者身份（高级可选）。",
-        "files": (
-            (
-                "singer-identity/byol/model.ts",
-                "https://huggingface.co/BernardoTorres/singer-identity/resolve/fc91e6ec9fef9913725b0c86ea6edafd3530688c/byol/model.ts",
-                38991345,
-                "e658943ca6ec063cbdafda0b7a8be5ff7b78b66cf9e4aaaddead41edc4d937a0",
             ),
         ),
     },
@@ -162,6 +173,8 @@ def candidate_urls(url: str, name: str | None = None, fallbacks: tuple[str, ...]
 
 # Resolve a cached model file path, falling back to user data when packaged bundle omits weights.
 def model_path(name: str) -> Path:
+    if PACKAGED and name.startswith(HYPERSYNC_DIRECTORY + "/"):
+        return DATA_ROOT / ".models" / name
     bundled = MODEL_ROOT / name
     if PACKAGED and name in _EXPECTED_SIZES:
         if not bundled.is_file() or bundled.stat().st_size != _EXPECTED_SIZES[name]:
@@ -228,6 +241,8 @@ def ensure_file(
     progress=lambda *_: None,
     check=lambda: None,
 ) -> None:
+    if url.startswith(HYPERSYNC_URL) or (name and name.startswith(HYPERSYNC_DIRECTORY + "/")):
+        _require_consent("hypersync")
     path = Path(path)
     progress(0, size, "waiting")
     with model_lock(path, check):
@@ -293,6 +308,7 @@ def ensure_file(
 
 # Download and verify all files belonging to a catalog entry.
 def prepare(identifier: str, **kwargs) -> None:
+    _require_consent(identifier)
     spec = CATALOG[identifier]
     for name, url, size, digest in spec["files"]:
         ensure_file(model_path(name), url, size, digest, name=name, **kwargs)
@@ -302,30 +318,6 @@ def prepare(identifier: str, **kwargs) -> None:
 # region Capability status & download manager
 def dependency_blockers(dependencies: dict[str, bool], kinds) -> list[dict]:
     return [{"code": "missing_dependency", "dependency": kind} for kind in kinds if not dependencies.get(kind, False)]
-
-
-def _identity_ready() -> bool:
-    root = Path(os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT") or model_path("singer-identity/byol/model.ts").parent.parent)
-    if not any((root / name).is_file() for name in ("model.ts", "byol/model.ts")):
-        return False
-    python = os.environ.get("BILIKTV_SINGER_IDENTITY_PYTHON", sys.executable)
-    try:
-        if Path(python).resolve() == Path(sys.executable).resolve():
-            return all(importlib.util.find_spec(name) is not None for name in ("numpy", "soundfile", "torch", "torchaudio"))
-        check = subprocess.run(
-            [python, "-c", "import importlib.util; print(all(importlib.util.find_spec(n) is not None for n in ('numpy','soundfile','torch','torchaudio')))"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return check.returncode == 0 and check.stdout.strip() == "True"
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
-
-
-def identity_status() -> dict:
-    return {"runtime_ready": _identity_ready()}
 
 
 def _timbre_ready() -> bool:
@@ -433,23 +425,31 @@ def requested_models(studio, check: str, target: str) -> list[dict]:
 
     project = studio.project(target)
     folder = Path(studio.get("asset", target)["path"]).parent.resolve()
-    if check == "align":
-        from ..lyrics.alignment import alignment_source
+    if check in ("align", "align-words"):
+        from ..lyrics.alignment import alignment_source, singing_region
 
         generator = project.get("generator")
         model = project.get("transcription_model") or (generator.get("model", "turbo") if isinstance(generator, dict) else "turbo")
-        requirements.append({"id": "align", "model_id": model})
-        if not recipe.get("options", {}).get("cached_only") and alignment_source(project, folder, "lead")[1] == "source":
+        options = recipe.get("options", {})
+        needs_whisper = check == "align-words" or options.get("words_only")
+        if needs_whisper:
+            requirements.append({"id": "align-whisper", "model_id": model})
+        elif hypersync_directory() is not None:
+            eligible = singing_region(project) if project.get("cues") else 12 <= project["duration"] <= 360
+            requirements.append({"id": "align", "model_id": "hypersync"} if eligible else
+                                {"id": "align-whisper", "model_id": model})
+        else:
+            requirements.append({"id": "align", "model_id": model})
+        if not options.get("cached_only") and alignment_source(project, folder, "lead")[1] == "source":
             requirements.append({"id": "separate", "model_id": "vocal"})
     elif check == "references":
         from ..media.singer_identity import load_library
 
-        if not os.environ.get("BILIKTV_SINGER_IDENTITY_ROOT"):
-            manifest = folder / "singer-references" / "library.json"
-            if not manifest.is_file():
-                raise ValueError("请先在工程中准备已确认的身份参考库")
-            encoder = load_library(manifest, folder)["settings"]["encoder"]
-            requirements.append({"id": "singers", "model_id": "sony-singer-identity" if encoder == "sony-byol" else "3dspeaker-timbre"})
+        manifest = folder / "singer-references" / "library.json"
+        if not manifest.is_file():
+            raise ValueError("请先在工程中准备已确认的身份参考库")
+        load_library(manifest, folder)
+        requirements.append({"id": "singers", "model_id": "3dspeaker-timbre"})
     elif check in ("voices", "gender"):
         from ..media.production import stem_paths
 
@@ -469,9 +469,13 @@ def operation_status(models: list[dict], dependencies: dict[str, bool], media_re
         identifier = model["id"]
         if identifier in ("vocal", "karaoke", "gender"):
             names, kinds = ["separate"], ["separation"]
-        elif identifier in ("small", "turbo", "large-v3"):
-            names, kinds = ["transcribe", "align"], []
-        elif identifier in ("3dspeaker-timbre", "sony-singer-identity"):
+        elif identifier in WHISPER_WEIGHTS:
+            names, kinds = ["transcribe", "align", "align-whisper"], []
+        elif identifier == "hypersync":
+            if not model.get("alignment_default"):
+                continue
+            names, kinds = ["align"], []
+        elif identifier == "3dspeaker-timbre":
             names, kinds = ["singers"], ["separation"]
         elif model.get("group") == "harmony":
             names, kinds = ["harmony"], []
@@ -479,7 +483,7 @@ def operation_status(models: list[dict], dependencies: dict[str, bool], media_re
             continue
         downloadable = model.get("download_available", True)
         for name in names:
-            required = ["transcription" if name == "transcribe" else "alignment"] if name in ("transcribe", "align") else kinds
+            required = ["transcription" if name == "transcribe" else "alignment"] if name in ("transcribe", "align", "align-whisper") else kinds
             blockers = dependency_blockers(dependencies, required)
             if model.get("installed") is False and downloadable:
                 blockers.append({"code": "missing_weights", "model_id": identifier})
@@ -510,6 +514,59 @@ def _file_signature(path: Path):
     return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+# endregion
+
+
+# region HyperSync non-commercial use
+def _consent_file() -> Path:
+    return DATA_ROOT / ".local" / "hypersync-consent.json"
+
+
+def hypersync_accepted() -> bool:
+    try:
+        record = json.loads(_consent_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(record, dict) and record.get("noncommercial") is True
+            and record.get("revision") == HYPERSYNC_LICENSE)
+
+
+def _require_consent(identifier):
+    if identifier == "hypersync" and not hypersync_accepted():
+        raise ValueError("请先在设置 → 本地模型中确认 HyperSync-420M v4 仅用于非商业用途。")
+
+
+def _hypersync_runtime():
+    required = ("torch", "torchaudio", "transformers", "safetensors", "tokenizers", "numba",
+                "soundfile", "whisper", "stable_whisper", "huggingface_hub")
+    return all(importlib.util.find_spec(name) is not None for name in required)
+
+
+@lru_cache(maxsize=1)
+def _verified_hypersync(files):
+    return all(sha256(path) == digest for path, digest, _ in files)
+
+
+def hypersync_directory() -> Path | None:
+    if "hypersync" not in CATALOG or not hypersync_accepted() or not _hypersync_runtime():
+        return None
+    files = []
+    try:
+        for name, _, size, digest in CATALOG["hypersync"]["files"]:
+            path = model_path(name)
+            signature = _file_signature(path)
+            if not signature or signature[0] != size or path.is_symlink():
+                return None
+            files.append((path, digest, signature))
+        if files and _verified_hypersync(tuple(files)) and hypersync_accepted():
+            return model_path(HYPERSYNC_DIRECTORY + "/model.safetensors").parent
+    except OSError:
+        return None
+    return None
+# endregion
+
+
+# region Downloads
 class ModelDownloads:
     """Manage one cancellable background model download without loading GPU libraries."""
 
@@ -527,6 +584,27 @@ class ModelDownloads:
         if self.events is not None:
             self.events.publish("models")
 
+    def set_hypersync_consent(self, noncommercial: bool, revision: str) -> dict:
+        if revision != HYPERSYNC_LICENSE or type(noncommercial) is not bool:
+            raise ValueError("请刷新本地模型页面并核对当前许可。")
+        with self.lock:
+            path = _consent_file()
+            if noncommercial:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+                    json.dump({"revision": revision, "noncommercial": True}, tmp)
+                try:
+                    os.replace(tmp.name, path)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+            else:
+                path.unlink(missing_ok=True)
+                if self.active == "hypersync":
+                    self.cancelled.set()
+                    self.states["hypersync"]["stage"] = "cancelling"
+            self._notify()
+            return {"noncommercial_accepted": noncommercial, "license_revision": revision}
+
     def snapshot(self) -> dict:
         with self.lock:
             models, cached = [], {}
@@ -542,6 +620,14 @@ class ModelDownloads:
                 )
                 for (name, *_), sig in zip(spec["files"], signatures):
                     cached[name] = sig[0] if sig else 0
+                extra = timbre_status() if identifier == "3dspeaker-timbre" else {}
+                if identifier == "hypersync":
+                    accepted = hypersync_accepted()
+                    ready = complete and accepted and hypersync_directory() is not None
+                    verified = verified or ready
+                    extra = {"noncommercial_accepted": accepted, "license_revision": HYPERSYNC_LICENSE,
+                             "alignment_default": ready, "runtime_ready": _hypersync_runtime(),
+                             "download_available": accepted}
                 state = dict(self.states.get(identifier, {}))
                 if not state or state["status"] == "ready":
                     state = {
@@ -549,13 +635,6 @@ class ModelDownloads:
                         "completed_bytes": size,
                         "stage": "ready" if complete else "idle",
                     }
-                extra = (
-                    identity_status()
-                    if identifier == "sony-singer-identity"
-                    else timbre_status()
-                    if identifier == "3dspeaker-timbre"
-                    else {}
-                )
                 models.append(
                     {
                         "id": identifier,
@@ -582,6 +661,7 @@ class ModelDownloads:
             raise KeyError(identifier)
         spec = CATALOG[identifier]
         with self.lock:
+            _require_consent(identifier)
             if self.closed:
                 raise DownloadBusy("工作室正在停止")
             if self.active == identifier:
@@ -656,6 +736,8 @@ class ModelDownloads:
 
 # region Offline model pack CLI
 def pack_model(identifier: str, destination: str | Path) -> Path:
+    if identifier == "hypersync":
+        raise ValueError("HyperSync 权重请由使用者在本机确认用途后下载。")
     spec = CATALOG[identifier]
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -692,6 +774,7 @@ def unpack_model(source: str | Path) -> str:
         identifier = manifest.get("model") if isinstance(manifest, dict) and manifest.get("format") == 1 else None
         if identifier not in CATALOG:
             raise ValueError("不支持的模型包")
+        _require_consent(identifier)
         files = CATALOG[identifier]["files"]
         expected = {".models/" + name: (size, digest) for name, _, size, digest in files}
         names = archive.namelist()
@@ -727,7 +810,8 @@ def unpack_model(source: str | Path) -> str:
 
 # Probe remote download URLs and mirrors via 1-byte Range request to confirm availability and byte size.
 def verify_sources(identifier: str | None = None, timeout: float = 12.0) -> list[dict]:
-    targets = [identifier] if identifier else list(CATALOG)
+    _require_consent(identifier)
+    targets = [identifier] if identifier else [k for k in CATALOG if k != "hypersync" or hypersync_accepted()]
     results = []
     for model_id in targets:
         for name, url, expected_size, _ in CATALOG[model_id]["files"]:
